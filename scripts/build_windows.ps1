@@ -60,6 +60,16 @@ foreach ($rel in $ForbiddenRelative) {
     }
 }
 
+$InternalSrcDir = Join-Path $DistBundle "_internal\src"
+if (Test-Path $InternalSrcDir) {
+    $StaleBytecode = Get-ChildItem -Path $InternalSrcDir -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -eq "__pycache__" -or $_.Extension -eq ".pyc"
+    }
+    if ($StaleBytecode) {
+        throw "Clean build check failed! Bytecode cache found in bundled source tree: $($StaleBytecode[0].FullName)"
+    }
+}
+
 $ZipName = "LoreLockStudio-v$Version-Windows.zip"
 $ZipPath = Join-Path $RepoRoot "dist\$ZipName"
 $ShaPath = Join-Path $RepoRoot "dist\$ZipName.sha256"

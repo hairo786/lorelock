@@ -48,8 +48,11 @@ datas = [
     (str(ROOT / "calques.json"), "."),
     (str(ROOT / "calques_ja.json"), "."),
     (str(ROOT / "calques_ko.json"), "."),
-    (str(ROOT / "src"), "src"),
 ]
+for py_file in sorted((ROOT / "src").rglob("*.py")):
+    if "__pycache__" in py_file.parts:
+        continue
+    datas.append((str(py_file), str(py_file.relative_to(ROOT).parent)))
 datas.extend(collect_data_files("certifi"))
 
 a = Analysis(
