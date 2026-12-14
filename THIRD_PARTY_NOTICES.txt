@@ -34,6 +34,9 @@ The standalone Windows package bundles Python and the following open-source libr
 10. pypdf
     License: BSD-3-Clause License
 
+11. defusedxml
+    License: Python Software Foundation License Version 2 (PSF-2.0)
+
 Optional Dependencies (not bundled by default):
 - edge-tts: GNU Lesser General Public License v3.0 (LGPL-3.0).
   Optional neural TTS backend when installed separately via `pip install edge-tts`.

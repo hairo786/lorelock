@@ -60,6 +60,7 @@ async function openAuthPromptModal(authState, onSuccess) {
   if (authModalOpen) return;
   authModalOpen = true;
   const isSetup = Boolean(authState?.needs_setup);
+  const needsSetupToken = isSetup && Boolean(authState?.setup_token_required);
   const title = isSetup ? "Create Admin Account — LoreLock Studio" : "Sign In to LoreLock Studio";
 
   showModal({
@@ -91,6 +92,19 @@ async function openAuthPromptModal(authState, onSuccess) {
           <label class="form-label" for="ll-auth-pass">Password</label>
           <input id="ll-auth-pass" class="input" type="password" autocomplete="${isSetup ? "new-password" : "current-password"}" required minlength="6" />
         </div>
+        ${
+          needsSetupToken
+            ? `
+              <div class="form-group">
+                <label class="form-label" for="ll-auth-setup-token">One-Time Setup Token</label>
+                <input id="ll-auth-setup-token" class="input" autocomplete="off" required placeholder="Paste one-time token from server console" />
+                <p class="text-muted" style="margin:4px 0 0; font-size:12px;">
+                  Shared/remote server setup requires the one-time token printed to the server console (or <code>LORELOCK_SETUP_TOKEN</code>). Alternatively, run <code>python -m src.cli auth init</code> on the server.
+                </p>
+              </div>
+            `
+            : ""
+        }
         <div id="ll-auth-err" class="text-fail" style="font-size:12px; min-height:16px;"></div>
         <div style="display:flex; justify-content:flex-end; gap:8px;">
           <button type="submit" class="btn btn-primary" id="ll-auth-submit">
@@ -104,6 +118,7 @@ async function openAuthPromptModal(authState, onSuccess) {
       const userEl = modalEl.querySelector("#ll-auth-user");
       const passEl = modalEl.querySelector("#ll-auth-pass");
       const dispEl = modalEl.querySelector("#ll-auth-display");
+      const setupTokEl = modalEl.querySelector("#ll-auth-setup-token");
       const errEl = modalEl.querySelector("#ll-auth-err");
       const submitBtn = modalEl.querySelector("#ll-auth-submit");
       userEl?.focus();
@@ -119,6 +134,7 @@ async function openAuthPromptModal(authState, onSuccess) {
             password: String(passEl?.value || ""),
           };
           if (isSetup && dispEl) payload.display_name = String(dispEl.value || "").trim();
+          if (needsSetupToken && setupTokEl) payload.setup_token = String(setupTokEl.value || "").trim();
           const res = await apiPost(endpoint, payload);
           const nextState = {
             auth_enabled: Boolean(res?.auth_enabled ?? true),

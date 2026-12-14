@@ -142,11 +142,11 @@ export async function render(container) {
   let newGuidance = "";
 
   // v5.0 Auth & RBAC state
-  let authStatus = { auth_enabled: false, has_users: false, needs_setup: true, authenticated: false, user: null };
+  let authStatus = { auth_enabled: false, has_users: false, needs_setup: true, setup_token_required: false, authenticated: false, user: null };
   let authUsers = [];
   let workspacesList = [{ id: "default", name: "Default Workspace", book_count: 0, is_default: true }];
   let newWorkspaceForm = { id: "", name: "" };
-  let authSetupForm = { username: "admin", display_name: "Studio Admin", password: "" };
+  let authSetupForm = { username: "admin", display_name: "Studio Admin", password: "", setup_token: "" };
   let newUserForm = { username: "", display_name: "", password: "", role: "reader", workspace: "default" };
   let tokenLabel = "OPDS / CLI Token";
   let lastCreatedToken = "";
@@ -622,6 +622,19 @@ export async function render(container) {
                   <label for="auth-setup-pass">Admin Password (min 6 chars)</label>
                   <input id="auth-setup-pass" class="input" type="password" minlength="6" value="${escapeHtml(authSetupForm.password)}" required />
                 </div>
+                ${
+                  authStatus?.setup_token_required
+                    ? `
+                      <div>
+                        <label for="auth-setup-token">One-Time Setup Token</label>
+                        <input id="auth-setup-token" class="input" autocomplete="off" placeholder="Paste token from server console" value="${escapeHtml(authSetupForm.setup_token)}" required />
+                        <p style="margin:0.25rem 0 0; font-size:0.76rem; color:var(--text-muted, #94a3b8);">
+                          Printed to the server console (or <code>LORELOCK_SETUP_TOKEN</code>). Or run <code>python -m src.cli auth init</code>.
+                        </p>
+                      </div>
+                    `
+                    : ""
+                }
                 <div style="display:flex; align-items:flex-end;">
                   <button type="submit" class="btn btn-primary" ${authBusy ? "disabled" : ""}>Create Admin &amp; Enable Auth</button>
                 </div>
@@ -1058,7 +1071,7 @@ export async function render(container) {
             ${
               secretStorage.backend
                 ? `<span class="badge ${secretStorage.encrypted ? "badge-pass" : "badge-muted"}" title="API keys are stored securely outside plaintext .env">
-                    ${secretStorage.encrypted ? "Encrypted Vault (Windows DPAPI)" : "Protected Key Store (0600)"}
+                    ${secretStorage.encrypted ? "Encrypted Vault (Windows DPAPI)" : "Local Key Store (0600 permissions, not OS-encrypted)"}
                   </span>`
                 : ""
             }
@@ -1479,11 +1492,21 @@ export async function render(container) {
       authSetupForm.username = String(container.querySelector("#auth-setup-user")?.value || "").trim();
       authSetupForm.display_name = String(container.querySelector("#auth-setup-display")?.value || "").trim();
       authSetupForm.password = String(container.querySelector("#auth-setup-pass")?.value || "");
+      const setupTokEl = container.querySelector("#auth-setup-token");
+      authSetupForm.setup_token = setupTokEl ? String(setupTokEl.value || "").trim() : "";
       authBusy = true;
       renderView();
       try {
-        await apiPost("/api/auth/setup", { ...authSetupForm, enable_auth: true });
+        const body = {
+          username: authSetupForm.username,
+          display_name: authSetupForm.display_name,
+          password: authSetupForm.password,
+          enable_auth: true,
+        };
+        if (authSetupForm.setup_token) body.setup_token = authSetupForm.setup_token;
+        await apiPost("/api/auth/setup", body);
         authSetupForm.password = "";
+        authSetupForm.setup_token = "";
         await reloadAuthState();
         showToast("Admin created and authentication enabled.", "success");
       } catch (err) {

@@ -463,9 +463,13 @@ export async function openSimpleApiKeysModal(onSaved = null) {
     },
     defaultProvider: "gemini",
   };
+  let isVaultEncrypted = true;
   try {
     const res = await apiGet("/api/settings/providers");
     provData = normalizeProviders(res);
+    if (res?.secret_storage && typeof res.secret_storage.encrypted === "boolean") {
+      isVaultEncrypted = res.secret_storage.encrypted;
+    }
     syncKeysIndicator(provData.providers);
   } catch {
     // Render modal with empty states so user can still enter a key
@@ -474,7 +478,11 @@ export async function openSimpleApiKeysModal(onSaved = null) {
   const renderModalBody = () => `
     <div style="display:flex; flex-direction:column; gap:14px;">
       <p class="text-secondary" style="margin:0; font-size:13px;">
-        Add at least one AI provider key. Keys are encrypted locally on this PC (Windows DPAPI vault).
+        ${
+          isVaultEncrypted
+            ? "Add at least one AI provider key. Keys are encrypted locally on this PC (Windows DPAPI vault)."
+            : "Add at least one AI provider key. Keys are stored locally in <code>work/_secrets.vault.json</code> with <code>0600</code> file permissions (OS-level encryption is Windows DPAPI only)."
+        }
       </p>
 
       <div class="sm-field">

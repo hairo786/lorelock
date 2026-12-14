@@ -232,10 +232,12 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
         query_params = parse_query_params(self.path)
+        is_opds_path = path_only == "/opds" or path_only.startswith("/opds/")
         self.current_user = studio.auth.resolve_request_user(
             self.headers,
             query_params,
             client_ip=client_ip,
+            allow_query_token=is_opds_path,
         )
         if self.current_user is None and studio.trust_proxy:
             trusted = studio.sso.resolve_trusted_header_user(self.headers, trust_proxy=True)
@@ -3127,19 +3129,26 @@ class LoreLockServer:
             return {"id": "local", "username": "local", "role": "admin", "display_name": "Local Studio"}
         raise UnauthorizedError("Authentication required.")
 
+    def _setup_token_required_for_handler(self, handler: BaseHTTPRequestHandler) -> bool:
+        """Return True if `/api/auth/setup` requires a one-time setup token for `handler`."""
+        client_ip = resolve_client_ip(handler, trust_proxy=self.trust_proxy)
+        is_loopback_client = client_ip.strip().lower().strip("[]") in LOOPBACK_HOSTS
+        configured_token = (os.environ.get("LORELOCK_SETUP_TOKEN") or "").strip()
+        return bool(configured_token) or self._setup_requires_token or not is_loopback_client
+
     def _handle_auth_status(self, handler: BaseHTTPRequestHandler, _params: dict[str, str]) -> None:
         user = getattr(handler, "current_user", None)
-        send_json(handler, 200, self.auth.get_status(current_user=user))
+        status = self.auth.get_status(current_user=user)
+        status["setup_token_required"] = self._setup_token_required_for_handler(handler)
+        send_json(handler, 200, status)
 
     def _handle_auth_setup(self, handler: BaseHTTPRequestHandler, _params: dict[str, str]) -> None:
         payload = read_json_body(handler)
         if not isinstance(payload, dict):
             raise ValueError("Auth setup payload must be a JSON object.")
 
-        client_ip = resolve_client_ip(handler, trust_proxy=self.trust_proxy)
-        is_loopback_client = client_ip.strip().lower().strip("[]") in LOOPBACK_HOSTS
         configured_token = (os.environ.get("LORELOCK_SETUP_TOKEN") or "").strip()
-        needs_token = bool(configured_token) or self._setup_requires_token or not is_loopback_client
+        needs_token = self._setup_token_required_for_handler(handler)
         if needs_token:
             expected = configured_token or self._bootstrap_setup_token
             provided = str(
@@ -3185,7 +3194,7 @@ class LoreLockServer:
             raise ValueError("Login payload must be a JSON object.")
         username = str(payload.get("username") or "").strip()
         password = str(payload.get("password") or "")
-        client_ip = str(handler.client_address[0]) if getattr(handler, "client_address", None) else "local"
+        client_ip = resolve_client_ip(handler, trust_proxy=self.trust_proxy)
 
         user = self.auth.authenticate(username, password, client_ip=client_ip)
         token, sess = self.auth.create_session(user)

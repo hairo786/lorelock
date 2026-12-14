@@ -11,13 +11,14 @@ import re
 import sys
 import threading
 import urllib.parse
-import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+from defusedxml import DefusedXmlException
+import defusedxml.ElementTree as ET
 
 _SRC_DIR = Path(__file__).resolve().parent
 if str(_SRC_DIR) not in sys.path:
@@ -169,7 +170,7 @@ def _resolve_epub_spine_paths(
 
     try:
         container_root = ET.fromstring(container_bytes)
-    except ET.ParseError:
+    except (ET.ParseError, DefusedXmlException):
         return []
 
     opf_raw_path = ""
@@ -189,7 +190,7 @@ def _resolve_epub_spine_paths(
 
     try:
         opf_root = ET.fromstring(opf_bytes)
-    except ET.ParseError:
+    except (ET.ParseError, DefusedXmlException):
         return []
 
     opf_dir = posixpath.dirname(opf_path)

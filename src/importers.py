@@ -12,12 +12,14 @@ import re
 import sys
 import threading
 import urllib.parse
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as _StdET
 import zipfile
 from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+from defusedxml import DefusedXmlException
+import defusedxml.ElementTree as ET
 
 _SRC_DIR = Path(__file__).resolve().parent
 if str(_SRC_DIR) not in sys.path:
@@ -259,12 +261,12 @@ def _decode_bytes_smart(raw_bytes: bytes, declared_charset: str | None = None) -
         return raw_bytes.decode("utf-8", errors="replace")
 
 
-def _extract_docx_paragraph_text(para_elem: ET.Element) -> tuple[str, str]:
+def _extract_docx_paragraph_text(para_elem: _StdET.Element) -> tuple[str, str]:
     """Extract normalized text and paragraph style ID from a `<w:p>` element."""
     style_val = ""
     chunks: list[str] = []
 
-    def _walk_para(node: ET.Element) -> None:
+    def _walk_para(node: _StdET.Element) -> None:
         nonlocal style_val
         lname = xml_localname(node.tag)
         if lname == "ppr":
@@ -296,7 +298,7 @@ def _extract_docx_paragraph_text(para_elem: ET.Element) -> tuple[str, str]:
 
 
 def extract_docx_bytes(data: bytes) -> dict[str, Any]:
-    """Parse a `.docx` archive with stdlib `zipfile` + `ElementTree` into clean chapter text."""
+    """Parse a `.docx` archive with stdlib `zipfile` + `defusedxml` into clean chapter text."""
     zf, lookup = _open_zip_validated(data, "DOCX")
     with zf:
         doc_bytes = read_zip_member_bytes(zf, lookup, "word/document.xml")
@@ -304,7 +306,7 @@ def extract_docx_bytes(data: bytes) -> dict[str, Any]:
             raise ValueError("DOCX archive is missing word/document.xml.")
         try:
             doc_root = ET.fromstring(doc_bytes)
-        except ET.ParseError as exc:
+        except (ET.ParseError, DefusedXmlException) as exc:
             raise ValueError(f"Invalid word/document.xml in DOCX: {exc}") from exc
 
         title = ""
@@ -320,10 +322,10 @@ def extract_docx_bytes(data: bytes) -> dict[str, Any]:
                         title = val
                     elif lname == "creator" and val and not author:
                         author = val
-            except ET.ParseError:
+            except (ET.ParseError, DefusedXmlException):
                 pass
 
-    body_elem: ET.Element | None = None
+    body_elem: _StdET.Element | None = None
     for elem in doc_root.iter():
         if xml_localname(elem.tag) == "body":
             body_elem = elem
@@ -333,7 +335,7 @@ def extract_docx_bytes(data: bytes) -> dict[str, Any]:
     paragraphs: list[str] = []
     heading_chapters = 0
 
-    def _collect_paragraphs(node: ET.Element) -> None:
+    def _collect_paragraphs(node: _StdET.Element) -> None:
         nonlocal heading_chapters
         for child in node:
             lname = xml_localname(child.tag)
@@ -626,7 +628,7 @@ def _parse_epub_opf_info(
         return [], {}, set()
     try:
         container_root = ET.fromstring(container_bytes)
-    except ET.ParseError:
+    except (ET.ParseError, DefusedXmlException):
         return [], {}, set()
 
     opf_raw_path = ""
@@ -645,7 +647,7 @@ def _parse_epub_opf_info(
         return [], {}, set()
     try:
         opf_root = ET.fromstring(opf_bytes)
-    except ET.ParseError:
+    except (ET.ParseError, DefusedXmlException):
         return [], {}, set()
 
     meta_cover_id = ""
@@ -822,7 +824,7 @@ def _html_to_clean_text(raw_html: str) -> str:
     return _extract_soup_prose(soup)
 
 
-def _child_by_localname(parent: ET.Element, name: str) -> ET.Element | None:
+def _child_by_localname(parent: _StdET.Element, name: str) -> _StdET.Element | None:
     """Return the first direct child element matching `name` (case-insensitive localname)."""
     target = name.lower()
     for child in parent:
@@ -831,24 +833,24 @@ def _child_by_localname(parent: ET.Element, name: str) -> ET.Element | None:
     return None
 
 
-def _children_by_localname(parent: ET.Element, name: str) -> list[ET.Element]:
+def _children_by_localname(parent: _StdET.Element, name: str) -> list[_StdET.Element]:
     """Return all direct child elements matching `name` (case-insensitive localname)."""
     target = name.lower()
     return [child for child in parent if xml_localname(child.tag) == target]
 
 
-def _atom_element_html(elem: ET.Element | None) -> str:
+def _atom_element_html(elem: _StdET.Element | None) -> str:
     """Extract HTML/text payload from an Atom `<content>` or `<summary>` element."""
     if elem is None:
         return ""
     ctype = (elem.attrib.get("type") or "").strip().lower()
     if ctype == "xhtml" or len(elem) > 0:
-        inner = "".join(ET.tostring(child, encoding="unicode") for child in elem)
+        inner = "".join(_StdET.tostring(child, encoding="unicode") for child in elem)
         return inner.strip() or (elem.text or "").strip()
     return (elem.text or "").strip()
 
 
-def _detect_atom_or_opds(root: ET.Element, xml_bytes: bytes) -> str:
+def _detect_atom_or_opds(root: _StdET.Element, xml_bytes: bytes) -> str:
     """Distinguish OPDS catalogs from standard Atom 1.0 feeds."""
     head_text = xml_bytes[:4096].decode("utf-8", errors="ignore").lower()
     if "opds-spec.org" in head_text or "profile=opds-catalog" in head_text or "xmlns:opds" in head_text:
@@ -873,14 +875,14 @@ def _resolve_feed_url(href: str, base_url: str) -> str:
 
 
 def parse_feed_xml(xml_bytes: bytes, *, base_url: str = "") -> dict[str, Any]:
-    """Parse public RSS 2.0, Atom 1.0, or OPDS XML feeds via `xml.etree.ElementTree`."""
+    """Parse public RSS 2.0, Atom 1.0, or OPDS XML feeds via `defusedxml.ElementTree`."""
     if not isinstance(xml_bytes, (bytes, bytearray)) or len(xml_bytes) == 0:
         raise ValueError("Feed XML bytes cannot be empty.")
 
     payload = bytes(xml_bytes)
     try:
         root = ET.fromstring(payload)
-    except ET.ParseError as exc:
+    except (ET.ParseError, DefusedXmlException) as exc:
         raise ValueError(f"Invalid feed XML: {exc}") from exc
 
     root_name = xml_localname(root.tag)

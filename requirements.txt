@@ -1,10 +1,11 @@
-google-genai
-pydantic
-python-dotenv
-openai
-anthropic
-beautifulsoup4
-requests
-pypdf
+google-genai==3.6.1
+pydantic==2.14.4
+python-dotenv==1.2.4
+openai==3.60.0
+anthropic==2.14.0
+beautifulsoup4==4.15.0
+requests==2.34.2
+pypdf==7.3.1
+defusedxml==0.7.1
 # Optional neural TTS audiobook backend:
 # edge-tts

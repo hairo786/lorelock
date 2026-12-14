@@ -10,14 +10,15 @@ readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
-  "google-genai",
-  "pydantic",
-  "python-dotenv",
-  "openai",
-  "anthropic",
-  "beautifulsoup4",
-  "requests",
-  "pypdf",
+  "google-genai>=1.0.0",
+  "pydantic>=2.0.0",
+  "python-dotenv>=1.0.0",
+  "openai>=1.50.0",
+  "anthropic>=0.40.0",
+  "beautifulsoup4>=4.12.0",
+  "requests>=2.32.0",
+  "pypdf>=5.0.0",
+  "defusedxml>=0.7.1",
 ]
 
 [project.optional-dependencies]

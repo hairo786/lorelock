@@ -1217,8 +1217,9 @@ class AuthStore:
         query_params: dict[str, list[str]] | None = None,
         *,
         client_ip: str = "local",
+        allow_query_token: bool = True,
     ) -> dict[str, Any] | None:
-        """Resolve an authenticated user from Bearer header, Cookie, query token, or Basic auth."""
+        """Resolve an authenticated user from Bearer header, Cookie, optional query token, or Basic auth."""
         auth_header = (headers.get("Authorization") or "").strip() if headers else ""
         if auth_header:
             lower = auth_header.lower()
@@ -1249,7 +1250,7 @@ class AuthStore:
             if user is not None:
                 return user
 
-        if query_params:
+        if allow_query_token and query_params:
             q_tokens = query_params.get("token")
             if q_tokens and q_tokens[0]:
                 q_tok = q_tokens[0].strip()

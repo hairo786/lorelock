@@ -109,7 +109,7 @@ Open the **Read** tab on any translated book.
 - **Exporting:** From **Translate & Export** (or the Reader / Advanced Studio):
   - **EPUB 3 (`.epub`):** Ready for Kindle (Send to Kindle), Kobo, Apple Books, Calibre, and PocketBook — includes generated cover art and table of contents.
   - **Standalone HTML:** Single-file web book you can open offline in any browser.
-  - **Neural Audiobooks (`M4B` / `MP3 ZIP`):** Available in **Advanced Studio → Reader** using Edge TTS, OpenAI, Gemini, ElevenLabs, or Windows SAPI voices, complete with chapter markers.
+  - **Neural Audiobooks (`M4B` / `MP3 ZIP`):** Available in **Advanced Studio → Reader** using OpenAI, Gemini, ElevenLabs, Windows SAPI, or optional `edge-tts` (which uses Microsoft's online read-aloud service) voices, complete with chapter markers. If using custom voice cloning (such as ElevenLabs custom voices), ensure you have consent from the person whose voice is cloned.
 
 ---
 
@@ -155,8 +155,9 @@ Advanced Studio unlocks five full tabs:
 ## 9. Privacy & Security Guarantees
 
 - **100% Local & Zero Telemetry:** LoreLock Studio has zero telemetry, zero external tracking, and never uploads your books, Story Bibles, or analytics anywhere. The only external network requests LoreLock makes are direct calls to the AI provider API you configure (using your own key).
-- **Encrypted Windows Key Vault:** Your API keys are encrypted at rest via Windows DPAPI (`CryptProtectData`) inside `%LOCALAPPDATA%\LoreLock\work\_secrets.vault.json`.
+- **Encrypted Windows Key Vault:** Your API keys are encrypted at rest via Windows DPAPI (`CryptProtectData`) inside `%LOCALAPPDATA%\LoreLock\work\_secrets.vault.json` (when running from source on Linux/macOS, keys are stored with `0600` file permissions; OS-level encryption is Windows DPAPI only).
 - **Browser Isolation:** The local server validates `Host`, `Origin`, and `Sec-Fetch-Site` headers on API requests and live-editing WebSockets so external websites open in other tabs cannot read or alter your local library.
+- **Shared Server / LAN / Docker Setup:** When exposing LoreLock on a LAN, Docker host, or reverse proxy, creating the first admin user in the browser setup prompt requires entering the **One-Time Setup Token** printed to the server console (or set via `LORELOCK_SETUP_TOKEN`)—or you can run `python -m src.cli auth init` directly on the server before starting. When enabling OPDS Basic-auth for e-readers over LAN, pair it with `--tls` (or an HTTPS reverse proxy) so credentials travel encrypted.
 
 ---
 

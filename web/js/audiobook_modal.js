@@ -107,7 +107,7 @@ export async function openAudiobookModal(slug, title = "") {
       return "Offline backend not yet configured on this machine.";
     }
     if (spec.requires_api_key && spec.api_key_set === false && spec.env_key) {
-      return `Requires ${spec.env_key} in .env.`;
+      return `Requires ${spec.env_key} in Settings (API Key Vault or .env).`;
     }
     if (spec.offline) {
       return "Runs locally offline with no external TTS API calls.";

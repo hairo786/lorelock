@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import importlib
+import io
 import json
+import os
 import socket
 import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +22,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import importers  # noqa: E402
 from server.app import LoreLockServer  # noqa: E402
 from server.auth import AuthStore, UnauthorizedError  # noqa: E402
 from server.security import (  # noqa: E402
@@ -368,6 +373,129 @@ class SecurityHardeningHTTPTests(unittest.TestCase):
             self.assertEqual(st, 201)
             self.assertEqual(res["user"]["role"], "admin")
             self.assertEqual(srv._bootstrap_setup_token, "")
+
+    def test_auth_status_setup_token_flag_never_leaks_token(self) -> None:
+        old_env_tok = os.environ.pop("LORELOCK_SETUP_TOKEN", None)
+        try:
+            with LoreLockServer(root_dir=self.root, host="127.0.0.1", port=0) as srv:
+                st, res = self._raw_request(f"http://127.0.0.1:{srv.port}/api/auth/status")
+                self.assertEqual(st, 200)
+                self.assertFalse(res["setup_token_required"])
+
+            with LoreLockServer(root_dir=self.root, host="0.0.0.0", port=0, lan_mode=True) as srv:
+                st, res = self._raw_request(f"http://127.0.0.1:{srv.port}/api/auth/status")
+                self.assertEqual(st, 200)
+                self.assertTrue(res["setup_token_required"])
+                self.assertTrue(srv._bootstrap_setup_token)
+                self.assertNotIn(srv._bootstrap_setup_token, json.dumps(res))
+
+            os.environ["LORELOCK_SETUP_TOKEN"] = "fixed-env-setup-secret"
+            with LoreLockServer(root_dir=self.root, host="127.0.0.1", port=0) as srv:
+                st, res = self._raw_request(f"http://127.0.0.1:{srv.port}/api/auth/status")
+                self.assertEqual(st, 200)
+                self.assertTrue(res["setup_token_required"])
+                self.assertNotIn("fixed-env-setup-secret", json.dumps(res))
+        finally:
+            if old_env_tok is not None:
+                os.environ["LORELOCK_SETUP_TOKEN"] = old_env_tok
+            else:
+                os.environ.pop("LORELOCK_SETUP_TOKEN", None)
+
+    def test_query_token_restricted_to_opds_routes(self) -> None:
+        with LoreLockServer(root_dir=self.root, host="127.0.0.1", port=0) as srv:
+            srv.auth.setup_initial_admin("admin", "StrongAdminPass1!", enable_auth=True)
+            tok_info = srv.auth.create_api_token("admin", label="OPDS")
+            api_tok = tok_info["token"]
+            base = f"http://127.0.0.1:{srv.port}"
+
+            # ?token= rejected on normal API endpoints when auth is enabled
+            st_api, _ = self._raw_request(
+                f"{base}/api/books?token={urllib.parse.quote(api_tok, safe='')}"
+            )
+            self.assertEqual(st_api, 401)
+
+            # Bearer header works normally on /api/books
+            st_bearer, _ = self._raw_request(
+                f"{base}/api/books",
+                headers={"Authorization": f"Bearer {api_tok}"},
+            )
+            self.assertEqual(st_bearer, 200)
+
+            # ?token= accepted on /opds
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(
+                f"{base}/opds?token={urllib.parse.quote(api_tok, safe='')}",
+                timeout=5,
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                body = resp.read().decode("utf-8", errors="replace")
+                self.assertIn("<feed", body)
+
+    def test_proxy_login_rate_limits_per_forwarded_client_ip(self) -> None:
+        with LoreLockServer(
+            root_dir=self.root,
+            host="127.0.0.1",
+            port=0,
+            trust_proxy=True,
+        ) as srv:
+            srv.auth.setup_initial_admin(
+                "admin",
+                "StrongAdminPass1!",
+                enable_auth=True,
+            )
+            # Clear bootstrap token usage by finishing setup directly via auth store, test login
+            base = f"http://127.0.0.1:{srv.port}"
+            headers_base = {"Content-Type": "application/json", "Origin": base}
+
+            for _ in range(10):
+                st, _ = self._raw_request(
+                    f"{base}/api/auth/login",
+                    method="POST",
+                    headers={**headers_base, "X-Forwarded-For": "203.0.113.10"},
+                    body=json.dumps({"username": "admin", "password": "wrong-password"}).encode("utf-8"),
+                )
+                self.assertEqual(st, 401)
+
+            # 11th failure from attacker IP -> 429
+            st_locked, _ = self._raw_request(
+                f"{base}/api/auth/login",
+                method="POST",
+                headers={**headers_base, "X-Forwarded-For": "203.0.113.10"},
+                body=json.dumps({"username": "admin", "password": "StrongAdminPass1!"}).encode("utf-8"),
+            )
+            self.assertEqual(st_locked, 429)
+
+            # Legitimate user from another forwarded IP is not locked out -> 200
+            st_ok, res_ok = self._raw_request(
+                f"{base}/api/auth/login",
+                method="POST",
+                headers={**headers_base, "X-Forwarded-For": "203.0.113.20"},
+                body=json.dumps({"username": "admin", "password": "StrongAdminPass1!"}).encode("utf-8"),
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(res_ok["user"]["username"], "admin")
+
+    def test_defusedxml_rejects_doctype_entity_expansion(self) -> None:
+        xxe_feed = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<!DOCTYPE feed [<!ENTITY lol "lol">]>'
+            b'<feed xmlns="http://www.w3.org/2005/Atom"><title>&lol;</title></feed>'
+        )
+        with self.assertRaises(ValueError):
+            importers.parse_feed_xml(xxe_feed)
+
+        docx_buf = io.BytesIO()
+        with zipfile.ZipFile(docx_buf, "w") as zf:
+            zf.writestr(
+                "word/document.xml",
+                b'<?xml version="1.0" encoding="utf-8"?>'
+                b'<!DOCTYPE document [<!ENTITY lol "lol">]>'
+                b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                b"<w:body><w:p><w:r><w:t>&lol;</w:t></w:r></w:p></w:body>"
+                b"</w:document>",
+            )
+        with self.assertRaises(ValueError):
+            importers.extract_docx_bytes(docx_buf.getvalue())
 
 
 class BoilerplateReviewTests(unittest.TestCase):
