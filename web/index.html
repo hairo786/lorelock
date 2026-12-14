@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#d4a853" />
+  <title>LoreLock Studio</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles/theme.css" />
+  <link rel="stylesheet" href="/styles/components.css" />
+  <link rel="stylesheet" href="/styles/simple.css" />
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+    <aside class="sidebar" id="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-header">
+        <a href="#/library" class="brand-link" title="LoreLock Studio">
+          <span class="brand-emblem" aria-hidden="true">锁</span>
+          <span class="brand-text">
+            <span class="brand-name">LoreLock Studio</span>
+            <span class="brand-version">v1.0</span>
+          </span>
+        </a>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon sidebar-collapse-btn"
+          id="sidebar-collapse-btn"
+          title="Toggle sidebar"
+          aria-label="Toggle sidebar"
+        >
+          <span class="collapse-glyph" aria-hidden="true">⇤</span>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebar-nav">
+        <div class="nav-group-label">Studio</div>
+        <a href="#/library" class="nav-item" data-route="library" title="My Books, Import Raw &amp; Spend">
+          <span class="nav-icon" aria-hidden="true">▤</span>
+          <span class="nav-label">Library</span>
+        </a>
+        <a href="#/pipeline" class="nav-item" data-route="pipeline" title="Translate Pipeline, QA Audit &amp; Jobs">
+          <span class="nav-icon" aria-hidden="true">⚙</span>
+          <span class="nav-label">Translate</span>
+          <span class="nav-badge hidden" id="nav-jobs-badge">0</span>
+        </a>
+        <a href="#/bible" class="nav-item" data-route="bible" title="Story Bible &amp; Starter Packs">
+          <span class="nav-icon" aria-hidden="true">✦</span>
+          <span class="nav-label">Story Bible</span>
+        </a>
+        <a href="#/reader" class="nav-item" data-route="reader" title="Bilingual Reader &amp; Audiobooks">
+          <span class="nav-icon" aria-hidden="true">☰</span>
+          <span class="nav-label">Reader</span>
+        </a>
+        <a href="#/settings" class="nav-item" data-route="settings" title="Settings &amp; Calques">
+          <span class="nav-icon" aria-hidden="true">⌘</span>
+          <span class="nav-label">Settings</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-footnote">
+          <span class="status-dot" id="sidebar-status-dot"></span>
+          <span class="sidebar-status-text" id="sidebar-status-text">Local Studio</span>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="simple-topbar hidden" id="simple-topbar">
+        <div class="simple-topbar-inner">
+          <a href="#/simple" class="simple-brand" title="LoreLock — My Books">
+            <span class="brand-emblem" aria-hidden="true">锁</span>
+            <span>LoreLock</span>
+          </a>
+          <div class="simple-topbar-actions">
+            <a href="#/simple" class="btn btn-ghost btn-sm" id="simple-books-link">My Books</a>
+            <button type="button" class="btn btn-secondary btn-sm" id="simple-keys-btn" title="Set up AI API Keys">
+              <span>API Keys</span>
+              <span class="sm-dot hidden" id="simple-keys-dot" aria-label="API key needed"></span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              id="simple-theme-btn"
+              title="Switch between Dark Ink and Warm Parchment"
+            >
+              <span id="simple-theme-icon" aria-hidden="true">☀</span>
+              <span id="simple-theme-label">Warm Parchment</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              id="simple-to-advanced-btn"
+              title="Open full LoreLock Studio with all power tools"
+            >
+              Advanced Studio ↗
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <header class="topbar" id="advanced-topbar">
+        <div class="topbar-left">
+          <button
+            type="button"
+            class="btn btn-ghost btn-icon mobile-menu-btn"
+            id="mobile-menu-btn"
+            aria-label="Open navigation"
+            title="Menu"
+          >
+            ☰
+          </button>
+
+          <div class="book-selector-pill" title="Active Novel">
+            <span class="pill-label">Active Book</span>
+            <select id="active-book-select" aria-label="Select active book">
+              <option value="">No book selected</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm cmd-trigger-btn"
+            id="cmd-palette-btn"
+            title="Open Command Palette (Ctrl+K)"
+            aria-label="Search and jump (Ctrl+K)"
+          >
+            <span aria-hidden="true">⌕</span>
+            <span class="cmd-trigger-label">Search</span>
+            <kbd class="cmd-kbd">Ctrl+K</kbd>
+          </button>
+
+          <div class="server-pill" id="server-status-pill" title="Backend connection status">
+            <span class="status-dot" id="server-status-dot"></span>
+            <span class="server-status-label" id="server-status-label">Connecting…</span>
+          </div>
+
+          <div class="server-pill hidden" id="auth-user-pill" title="Signed-in user">
+            <span id="auth-user-label" class="font-mono" style="font-size:12px;"></span>
+            <button type="button" class="btn btn-ghost btn-sm" id="auth-logout-btn" style="padding:2px 6px; font-size:11px;">Sign Out</button>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            id="advanced-to-simple-btn"
+            title="Switch to simplified beginner-friendly view"
+          >
+            Simple Mode
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            id="theme-toggle-btn"
+            title="Switch between Dark Ink and Warm Parchment"
+          >
+            <span id="theme-toggle-icon" aria-hidden="true">☀</span>
+            <span id="theme-toggle-label">Warm Parchment</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            id="new-novel-btn"
+          >
+            + New Novel
+          </button>
+        </div>
+      </header>
+
+      <main id="view-root" class="view-root" tabindex="-1">
+        <div class="loading-pane">
+          <span class="spinner"></span>
+          <span>Initializing LoreLock Studio…</span>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
+  <div id="modal-root" class="modal-root hidden" aria-hidden="true"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

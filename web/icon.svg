@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="LoreLock Studio">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#171c26" />
+      <stop offset="100%" stop-color="#0f1218" />
+    </linearGradient>
+    <linearGradient id="gold-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f0cf85" />
+      <stop offset="55%" stop-color="#d4a853" />
+      <stop offset="100%" stop-color="#a87b28" />
+    </linearGradient>
+  </defs>
+
+  <!-- Deep charcoal ink rounded badge -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bg-grad)" stroke="#d4a853" stroke-opacity="0.32" stroke-width="6" />
+
+  <!-- Subtle inner editorial frame -->
+  <rect x="40" y="40" width="432" height="432" rx="88" fill="none" stroke="#e8ecf4" stroke-opacity="0.06" stroke-width="2" />
+
+  <!-- Lock shackle rising above the book -->
+  <path
+    d="M196 206 V154 C196 119 223 94 256 94 C289 94 316 119 316 154 V206"
+    fill="none"
+    stroke="url(#gold-grad)"
+    stroke-width="28"
+    stroke-linecap="round"
+  />
+
+  <!-- Open editorial book body -->
+  <path
+    d="M108 228 C156 212 212 218 256 244 C300 218 356 212 404 228 V384 C356 368 300 374 256 398 C212 374 156 368 108 384 Z"
+    fill="none"
+    stroke="url(#gold-grad)"
+    stroke-width="22"
+    stroke-linejoin="round"
+  />
+
+  <!-- Book spine & page lines -->
+  <line x1="256" y1="244" x2="256" y2="398" stroke="url(#gold-grad)" stroke-width="14" stroke-linecap="round" />
+  <path d="M144 270 C172 262 204 266 226 278" fill="none" stroke="#d4a853" stroke-opacity="0.65" stroke-width="10" stroke-linecap="round" />
+  <path d="M144 314 C172 306 204 310 226 322" fill="none" stroke="#d4a853" stroke-opacity="0.65" stroke-width="10" stroke-linecap="round" />
+  <path d="M368 270 C340 262 308 266 286 278" fill="none" stroke="#d4a853" stroke-opacity="0.65" stroke-width="10" stroke-linecap="round" />
+  <path d="M368 314 C340 306 308 310 286 322" fill="none" stroke="#d4a853" stroke-opacity="0.65" stroke-width="10" stroke-linecap="round" />
+
+  <!-- Center lock crest medallion -->
+  <circle cx="256" cy="244" r="34" fill="#0f1218" stroke="url(#gold-grad)" stroke-width="10" />
+  <circle cx="256" cy="238" r="9" fill="url(#gold-grad)" />
+  <path d="M251 244 L248 260 H264 L261 244 Z" fill="url(#gold-grad)" />
+</svg>

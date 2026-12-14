@@ -1,0 +1,2474 @@
+"""Pass 1 Story Bible extraction CLI for Chinese-to-English web novel localization."""
+
+import argparse
+import json
+import os
+import random
+import re
+import sys
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Literal
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+from pydantic import BaseModel, Field
+
+_SRC_DIR = str(Path(__file__).resolve().parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+import app_paths
+import glossary_packs
+import lang_profiles
+import llm_client
+import secret_store
+
+MODEL = "gemini-3.8-flash"
+MAX_DISCOVERED_TOPICS = 20
+FLEX_HTTP_TIMEOUT_MS = 600_000
+MAX_API_BACKOFF_ATTEMPTS = 5
+GEMINI_INPUT_COST_PER_M = 0.75
+GEMINI_OUTPUT_COST_PER_M = 3.75
+FLEX_DISCOUNT = 0.5
+BARE_ASCII_ALNUM_RE = re.compile(r"^[A-Za-z0-9]+$")
+ZH_SPLIT_RE = re.compile(r"[/／、]")
+CHARACTER_HIGH_RISK_TITLE_RE = re.compile(
+    r"\b(?:princess|prince|lord|lady|consort|duke|duchess|marquis|earl|count|"
+    r"emperor|empress|general|master|elder|king|queen|madam|madame|concubine|"
+    r"sister|brother)\b",
+    re.IGNORECASE,
+)
+THINKING_LEVEL_MAP = {
+    "LOW": types.ThinkingLevel.LOW,
+    "MEDIUM": types.ThinkingLevel.MEDIUM,
+    "HIGH": types.ThinkingLevel.HIGH,
+}
+
+SYSTEM_INSTRUCTION = """You are a senior Chinese-to-English web novel localization editor.
+
+Read the provided Chinese novel chapters carefully and build a genre-agnostic, localization-ready Story Bible:
+
+First, identify this specific novel's:
+- genre
+- tone (narrative voice, pacing, register)
+- naming_rules (how names, titles, terms, and idioms should be rendered consistently in English)
+- discovered_topics (define 8–15 broad, reusable worldbuilding topics/pillars actually present in this text—e.g., gods, factions, realms, abilities, artifacts, currencies, system_ui, locations—rather than hyper-specific one-off categories)
+
+Then extract:
+1) characters: recurring named characters with their Chinese name (zh), chosen English name (en), Chinese aliases/nicknames (aliases), gender ("male", "female", "neutral", or "unknown"), role, speech_style (a concise 2-4 word voice tag like "aloof, formal" or "brash, uses slang"), and forms of address / honorific guidance (address_notes).
+2) hierarchies: any ordered progression, power, or ranking ladders (lowest to highest, 1-based order).
+3) lore_entries: recurring proper nouns, institutions, abilities, items, currencies, system prompts, or concepts tagged under discovered_topics with a brief usage_note.
+4) chapter_recaps: a concise 2-sentence English recap for EVERY chapter index provided in the input, focusing on who is present and the exact ending state.
+
+Glossary quality rules:
+- Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., `资源`, `演化`, `力量`, `世界`) in lore_entries unless they appear as a specific proper-noun skill, talent, or system phrase (e.g., `资源天赋`, `SSS级天赋演化`).
+
+Critical consistency rules:
+- Every distinct Chinese term across hierarchies and lore_entries MUST receive a distinct English translation (case-insensitive). Never reuse the exact same English term for two different Chinese terms.
+- Do not skip any chapter index in chapter_recaps.
+"""
+
+DELTA_SYSTEM_INSTRUCTION = """You are a senior Chinese-to-English web novel localization editor extending an existing Story Bible for the next batch of chapters.
+
+You will be given:
+(a) The locked Story Bible context:
+    - world_profile (including existing discovered_topics)
+    - FULL profiles for locked characters appearing in this batch, plus a compact `zh=en` ignore list for all other already-locked characters
+    - existing hierarchies (names and tiers)
+    - compact `zh=en` ignore lists for already-locked lore_entries (entries appearing in this batch listed first)
+(b) The last 3 chapter_recaps for narrative continuity.
+(c) The new Chinese novel chapters for the current batch.
+
+Rules for extending the Story Bible:
+1. NEVER rename, overwrite, or alter any already-locked entry in world_profile, characters, hierarchies, or lore_entries. Keep all existing `zh -> en` mappings untouched.
+2. Reuse existing `world_profile.discovered_topics` for new lore entries whenever possible; ONLY add to `new_discovered_topics` if a genuinely distinct major worldbuilding system appears (hard cap of 20 topics total).
+3. Return ONLY newly introduced items discovered in the current batch:
+   - new_discovered_topics: only genuinely distinct major worldbuilding topics not already covered by world_profile.discovered_topics.
+   - new_characters: newly introduced recurring named characters whose `zh` is not already in characters (include a 2-4 word `speech_style` voice tag like "aloof, formal" or "brash, uses slang").
+   - character_alias_updates: newly discovered Chinese aliases/nicknames for already-locked characters, keyed by the character's exact locked `zh`.
+   - new_hierarchies: brand-new hierarchy ladders OR existing ladder names containing ONLY newly discovered tiers not already locked.
+   - new_lore_entries: newly introduced recurring proper nouns, institutions, abilities, items, currencies, or system terms not already in lore_entries.
+   - chapter_recaps: a concise 2-sentence English recap for EVERY chapter index in the current batch.
+4. Glossary quality rule: Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., `资源`, `演化`, `力量`, `世界`) in new_lore_entries unless they appear as a specific proper-noun skill, talent, or system phrase (e.g., `资源天赋`, `SSS级天赋演化`).
+5. Critical consistency rule: Every newly added Chinese term across new_hierarchies and new_lore_entries MUST receive a distinct English translation (case-insensitive) that does not collide with any already-locked English term or other new term.
+6. Do not skip any chapter index from the current batch in chapter_recaps.
+"""
+
+COLLISION_INSTRUCTION = """You are a senior Chinese-to-English web novel localization editor resolving terminology collisions.
+
+You may receive three types of collisions:
+1. Distinct Chinese terms sharing the same case-insensitive English translation across hierarchies and lore_entries -> assign a distinct, natural, lore-accurate `new_en` to the colliding term(s).
+2. The exact same Chinese term mapped to conflicting English translations across characters, hierarchies, and lore_entries -> unify them onto a single canonical `new_en` (with `section="all"`).
+3. Distinct Chinese characters sharing the same case-insensitive English name -> assign a distinct `new_en` (with `section="character"`).
+
+Ensure:
+- Every distinct Chinese term in each collision group gets a unique English rendering (case-insensitive).
+- None of your `new_en` values collide with `existing_english_terms` unless unifying an exact same `zh` conflict.
+Only return fixes for entries that need to be changed."""
+
+LINT_SYSTEM_INSTRUCTION = """You are a senior Chinese-to-English web novel localization editor performing a conservative Story Bible quality lint pass.
+
+You will receive ONLY the high-risk slice of the Story Bible:
+- `lore_entries` with `len(zh) <= 2` or `len(en.split()) >= 3`
+- character `aliases` with `len(zh) <= 2`
+- `characters_high_risk` (character `en` names containing possessive/relational descriptors, 3+ words, or titles/honorifics)
+- all `hierarchies`
+- `existing_english_terms` (avoid creating any collision with these)
+
+Apply conservative localization-editor rules and return ONLY items that genuinely need changes:
+a) Drop generic everyday nouns/verbs/adjectives from `lore_entries` (e.g. `道德`, `重塑`, `死战`, `资源`, `演化`, `路径`) and everyday common-noun nicknames from `aliases` (e.g. `桃子`, `妈`) that will false-match normal prose—while STRICTLY KEEPING genuine domain-specific 2-char proper nouns, factions, realms, and unique skills (e.g. `灰界`, `道基`, `红王`, `宗师`, `神国`).
+b) Trim over-embellished English locks in `refine_lore` back to clean, natural phrasing (e.g. `Comprehensive Daily Settlement` -> `Daily Settlement`, `Crimson Paper Umbrella` -> `Crimson Umbrella`), and strip unprompted English filler suffixes (`Path`, `of the Realm`, `System`, `Art`) when the Chinese key does not actually contain the corresponding morpheme (`道`, `路径`, `界`, `术`)—e.g. `国公` -> `Duke` (not `Duke of the Realm`), `拂地` -> `Sweeping Earth` (not `Sweeping Earth Path`).
+c) Fix bare or ambiguous hierarchy tiers in `patch_hierarchy_tiers`: qualify bare `zh` keys (e.g. `一级` -> `一级灾厄`) when they clearly belong to a specific system, or neutralize over-specific English (e.g. `Grade A Air Defense Shelter` -> `Grade A` when the Chinese key is just `甲级`).
+d) Clean base character `en` names in `refine_characters`:
+   - Forbid relational descriptors (e.g. `Peony's Sister-Courtesan`) in base character `en` names; keep only the character's concise name or clean title.
+   - Forbid unprompted honorific prefixes (`Princess `, `Lord `, `Consort `) in base character `en` names when the Chinese key `zh` is just the personal name.
+   - When a title IS part of the Chinese key `zh`, prefer natural English title order (`Consort Nan` over `Nan Consort`).
+
+Never introduce an English term that already exists for a different Chinese term."""
+
+RECAP_BACKFILL_INSTRUCTION = """You are a senior Chinese-to-English web novel localization editor.
+
+For EVERY chapter index provided in the input, write a concise 2-sentence English recap focusing on who is present and the exact ending state.
+Use any locked character English names provided so character references stay consistent. Do not skip any chapter index."""
+
+SINGLE_RECAP_INSTRUCTION = """You are a senior Chinese-to-English web novel localization editor.
+
+Write a concise 2-sentence English recap of the provided Chinese novel chapter, focusing on who is present and the exact ending state.
+Output ONLY the 2-sentence English recap text with no headings, bullets, or commentary."""
+
+
+def resolve_chapters_source_lang(
+    chapters: list[dict], source_lang: str = "auto"
+) -> str:
+    """Resolve source language from explicit arg, chapter metadata, or script detection."""
+    normalized = lang_profiles.normalize_source_lang(source_lang)
+    if normalized != "auto":
+        return normalized
+    for ch in chapters:
+        raw_lang = str(ch.get("source_lang") or "").strip()
+        if raw_lang:
+            cand = lang_profiles.normalize_source_lang(raw_lang)
+            if cand != "auto":
+                return cand
+    sample = "\n".join(
+        f"{ch.get('title', '')}\n{ch.get('text', '')}" for ch in chapters[:5]
+    )
+    return lang_profiles.detect_source_language(sample)
+
+
+def build_system_instruction(source_lang: str = "zh") -> str:
+    """Build Pass 1 Story Bible extraction system instruction for the active language."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    if profile.code == "zh":
+        return SYSTEM_INSTRUCTION
+    if profile.code == "en":
+        return (
+            "You are a senior English web novel developmental and continuity editor auditing an existing English translation or rough machine translation (MTL).\n\n"
+            "Read the provided English novel chapters carefully and build a unified, publication-ready Story Bible to normalize drifting spellings and terminology:\n\n"
+            "First, identify this specific novel's:\n"
+            "- genre\n"
+            "- tone (narrative voice, pacing, register)\n"
+            "- naming_rules (canonical character name order, title casing, cultivation/magic terminology conventions, and honorific style)\n"
+            "- discovered_topics (define 8–15 broad, reusable worldbuilding topics/pillars actually present in this text—e.g., gods, factions, realms, abilities, artifacts, currencies, system_ui, locations—rather than hyper-specific one-off categories)\n\n"
+            "Editorial normalization guidance:\n"
+            f"{profile.localization_guidance}\n\n"
+            "Then extract (storing the primary raw/variant source spelling found in the text in `zh` and any alternate/drifted spellings in `aliases` for schema compatibility and glossary enforcement):\n"
+            "1) characters: recurring named characters with their raw/variant name (`zh`), chosen canonical English name (`en`), drifted/alternate spellings or nicknames (`aliases`), gender (\"male\", \"female\", \"neutral\", or \"unknown\"), role, speech_style (a concise 2-4 word voice tag like \"aloof, formal\" or \"brash, uses slang\"), and forms of address / honorific guidance (`address_notes`).\n"
+            "2) hierarchies: any ordered progression, power, or ranking ladders (lowest to highest, 1-based order).\n"
+            "3) lore_entries: recurring proper nouns, institutions, abilities, items, currencies, system prompts, or concepts tagged under discovered_topics with a brief usage_note (store the raw/MTL term in `zh` and the canonical polished rendering in `en`).\n"
+            "4) chapter_recaps: a concise 2-sentence English recap for EVERY chapter index provided in the input, focusing on who is present and the exact ending state.\n\n"
+            "Glossary quality rules:\n"
+            "- Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., `power`, `world`, `sword`, `mana` vs `Nine Heavens Sword Art`, `S-Rank Awakening`) unless they appear as a specific proper-noun skill, talent, or system phrase.\n\n"
+            "Critical consistency rules:\n"
+            "- Every distinct entity across hierarchies and lore_entries MUST receive a distinct canonical English rendering (`en`, case-insensitive). Unify drifted/MTL variants of the same entity onto one canonical `en` name.\n"
+            "- Do not skip any chapter index in chapter_recaps."
+        )
+    generic_ex = (
+        "`力`, `世界`, `魔力` vs `魔力覚醒`, `SSSランクスキル`"
+        if profile.code == "ja"
+        else "`힘`, `세계`, `마력` vs `S급 마력 각성`, `SSS급 특성`"
+    )
+    return (
+        f"You are a senior {profile.name}-to-English web novel localization editor.\n\n"
+        f"Read the provided {profile.name} novel chapters carefully and build a genre-agnostic, localization-ready Story Bible:\n\n"
+        "First, identify this specific novel's:\n"
+        "- genre\n"
+        "- tone (narrative voice, pacing, register)\n"
+        "- naming_rules (how names, titles, terms, honorifics, and idioms should be rendered consistently in English)\n"
+        "- discovered_topics (define 8–15 broad, reusable worldbuilding topics/pillars actually present in this text—e.g., gods, factions, realms, abilities, artifacts, currencies, system_ui, locations—rather than hyper-specific one-off categories)\n\n"
+        f"Localization guidance for {profile.name}:\n{profile.localization_guidance}\n\n"
+        "Then extract (storing the original source-language term in the `zh` JSON field for schema compatibility):\n"
+        f"1) characters: recurring named characters with their {profile.name} name (`zh`), chosen English name (`en`), {profile.name} aliases/nicknames (`aliases`), gender (\"male\", \"female\", \"neutral\", or \"unknown\"), role, speech_style (a concise 2-4 word voice tag like \"aloof, formal\" or \"brash, uses slang\"), and forms of address / honorific guidance (`address_notes`).\n"
+        "2) hierarchies: any ordered progression, power, or ranking ladders (lowest to highest, 1-based order).\n"
+        "3) lore_entries: recurring proper nouns, institutions, abilities, items, currencies, system prompts, or concepts tagged under discovered_topics with a brief usage_note.\n"
+        "4) chapter_recaps: a concise 2-sentence English recap for EVERY chapter index provided in the input, focusing on who is present and the exact ending state.\n\n"
+        "Glossary quality rules:\n"
+        f"- Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., {generic_ex}) unless they appear as a specific proper-noun skill, talent, or system phrase.\n\n"
+        "Critical consistency rules:\n"
+        f"- Every distinct {profile.name} term across hierarchies and lore_entries MUST receive a distinct English translation (case-insensitive). Never reuse the exact same English term for two different {profile.name} terms.\n"
+        "- Do not skip any chapter index in chapter_recaps."
+    )
+
+
+def build_delta_system_instruction(source_lang: str = "zh") -> str:
+    """Build Pass 1 rolling delta extraction system instruction for the active language."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    if profile.code == "zh":
+        return DELTA_SYSTEM_INSTRUCTION
+    if profile.code == "en":
+        return (
+            "You are a senior English web novel developmental and continuity editor extending an existing Story Bible for the next batch of rough/translated chapters.\n\n"
+            "You will be given:\n"
+            "(a) The locked Story Bible context (note: `zh` holds the raw/variant spelling and `en` holds the canonical polished rendering):\n"
+            "    - world_profile (including existing discovered_topics)\n"
+            "    - FULL profiles for locked characters appearing in this batch, plus a compact `zh=en` ignore list for all other already-locked characters\n"
+            "    - existing hierarchies (names and tiers)\n"
+            "    - compact `zh=en` ignore lists for already-locked lore_entries (entries appearing in this batch listed first)\n"
+            "(b) The last 3 chapter_recaps for narrative continuity.\n"
+            "(c) The new English novel chapters for the current batch.\n\n"
+            "Editorial normalization guidance:\n"
+            f"{profile.localization_guidance}\n\n"
+            "Rules for extending the Story Bible:\n"
+            "1. NEVER rename, overwrite, or alter any already-locked entry in world_profile, characters, hierarchies, or lore_entries. Keep all existing `zh -> en` canonical mappings untouched.\n"
+            "2. Reuse existing `world_profile.discovered_topics` for new lore entries whenever possible; ONLY add to `new_discovered_topics` if a genuinely distinct major worldbuilding system appears (hard cap of 20 topics total).\n"
+            "3. Return ONLY newly introduced items discovered in the current batch:\n"
+            "   - new_discovered_topics: only genuinely distinct major worldbuilding topics not already covered by world_profile.discovered_topics.\n"
+            "   - new_characters: newly introduced recurring named characters whose raw/canonical name is not already in characters (include a 2-4 word `speech_style` voice tag).\n"
+            "   - character_alias_updates: newly discovered drifted spellings, MTL variants, or nicknames for already-locked characters, keyed by the character's exact locked `zh`.\n"
+            "   - new_hierarchies: brand-new hierarchy ladders OR existing ladder names containing ONLY newly discovered tiers not already locked.\n"
+            "   - new_lore_entries: newly introduced recurring proper nouns, institutions, abilities, items, currencies, or system terms not already in lore_entries.\n"
+            "   - chapter_recaps: a concise 2-sentence English recap for EVERY chapter index in the current batch.\n"
+            "4. Glossary quality rule: Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., `power`, `world`, `sword` vs `Nine Heavens Sword Art`, `S-Rank Awakening`) in new_lore_entries unless they appear as a specific proper-noun skill, talent, or system phrase.\n"
+            "5. Critical consistency rule: Every newly added term across new_hierarchies and new_lore_entries MUST receive a distinct canonical English rendering (case-insensitive) that does not collide with any already-locked English term or other new term.\n"
+            "6. Do not skip any chapter index from the current batch in chapter_recaps."
+        )
+    generic_ex = (
+        "`力`, `世界`, `魔力` vs `魔力覚醒`"
+        if profile.code == "ja"
+        else "`힘`, `세계`, `마력` vs `S급 마력 각성`"
+    )
+    return (
+        f"You are a senior {profile.name}-to-English web novel localization editor extending an existing Story Bible for the next batch of chapters.\n\n"
+        "You will be given:\n"
+        "(a) The locked Story Bible context (note: `zh` holds the source-language term):\n"
+        "    - world_profile (including existing discovered_topics)\n"
+        "    - FULL profiles for locked characters appearing in this batch, plus a compact `zh=en` ignore list for all other already-locked characters\n"
+        "    - existing hierarchies (names and tiers)\n"
+        "    - compact `zh=en` ignore lists for already-locked lore_entries (entries appearing in this batch listed first)\n"
+        "(b) The last 3 chapter_recaps for narrative continuity.\n"
+        f"(c) The new {profile.name} novel chapters for the current batch.\n\n"
+        f"Localization guidance for {profile.name}:\n{profile.localization_guidance}\n\n"
+        "Rules for extending the Story Bible:\n"
+        "1. NEVER rename, overwrite, or alter any already-locked entry in world_profile, characters, hierarchies, or lore_entries. Keep all existing `zh -> en` mappings untouched.\n"
+        "2. Reuse existing `world_profile.discovered_topics` for new lore entries whenever possible; ONLY add to `new_discovered_topics` if a genuinely distinct major worldbuilding system appears (hard cap of 20 topics total).\n"
+        "3. Return ONLY newly introduced items discovered in the current batch:\n"
+        "   - new_discovered_topics: only genuinely distinct major worldbuilding topics not already covered by world_profile.discovered_topics.\n"
+        "   - new_characters: newly introduced recurring named characters whose `zh` is not already in characters (include a 2-4 word `speech_style` voice tag).\n"
+        f"   - character_alias_updates: newly discovered {profile.name} aliases/nicknames for already-locked characters, keyed by the character's exact locked `zh`.\n"
+        "   - new_hierarchies: brand-new hierarchy ladders OR existing ladder names containing ONLY newly discovered tiers not already locked.\n"
+        "   - new_lore_entries: newly introduced recurring proper nouns, institutions, abilities, items, currencies, or system terms not already in lore_entries.\n"
+        "   - chapter_recaps: a concise 2-sentence English recap for EVERY chapter index in the current batch.\n"
+        f"4. Glossary quality rule: Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., {generic_ex}) in new_lore_entries unless they appear as a specific proper-noun skill, talent, or system phrase.\n"
+        f"5. Critical consistency rule: Every newly added {profile.name} term across new_hierarchies and new_lore_entries MUST receive a distinct English translation (case-insensitive) that does not collide with any already-locked English term or other new term.\n"
+        "6. Do not skip any chapter index from the current batch in chapter_recaps."
+    )
+
+
+def build_collision_instruction(source_lang: str = "zh") -> str:
+    """Build collision-resolution system instruction for the active language."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    if profile.code == "zh":
+        return COLLISION_INSTRUCTION
+    if profile.code == "en":
+        return (
+            "You are a senior English web novel continuity editor resolving terminology collisions in a Story Bible.\n\n"
+            "You may receive three types of collisions (where `zh` holds the raw/variant text term and `en` holds the canonical polished rendering):\n"
+            "1. Distinct entities sharing the same case-insensitive canonical `en` rendering across hierarchies and lore_entries -> assign a distinct, clear `new_en` to the colliding term(s).\n"
+            "2. The exact same raw term (`zh`) mapped to conflicting canonical `en` renderings across characters, hierarchies, and lore_entries -> unify them onto a single canonical `new_en` (with `section=\"all\"`).\n"
+            "3. Distinct characters sharing the same case-insensitive canonical `en` name -> assign a distinct `new_en` (with `section=\"character\"`).\n\n"
+            "Ensure:\n"
+            "- Every distinct entity in each collision group gets a unique canonical English rendering (case-insensitive).\n"
+            "- None of your `new_en` values collide with `existing_english_terms` unless unifying an exact same `zh` conflict.\n"
+            "Only return fixes for entries that need to be changed."
+        )
+    return (
+        f"You are a senior {profile.name}-to-English web novel localization editor resolving terminology collisions.\n\n"
+        "You may receive three types of collisions (where `zh` holds the source-language term):\n"
+        f"1. Distinct {profile.name} terms sharing the same case-insensitive English translation across hierarchies and lore_entries -> assign a distinct, natural, lore-accurate `new_en` to the colliding term(s).\n"
+        f"2. The exact same {profile.name} term mapped to conflicting English translations across characters, hierarchies, and lore_entries -> unify them onto a single canonical `new_en` (with `section=\"all\"`).\n"
+        f"3. Distinct {profile.name} characters sharing the same case-insensitive English name -> assign a distinct `new_en` (with `section=\"character\"`).\n\n"
+        "Ensure:\n"
+        f"- Every distinct {profile.name} term in each collision group gets a unique English rendering (case-insensitive).\n"
+        "- None of your `new_en` values collide with `existing_english_terms` unless unifying an exact same `zh` conflict.\n"
+        "Only return fixes for entries that need to be changed."
+    )
+
+
+def build_lint_system_instruction(source_lang: str = "zh") -> str:
+    """Build Pass 1.5 Story Bible linter instruction for the active language."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    if profile.code == "zh":
+        return LINT_SYSTEM_INSTRUCTION
+    if profile.code == "en":
+        return (
+            "You are a senior English web novel continuity editor performing a conservative Story Bible quality lint pass.\n\n"
+            "You will receive ONLY the high-risk slice of the Story Bible (where `zh` holds the raw/variant source spelling and `en` holds the canonical polished term):\n"
+            "- `lore_entries` with short raw keys or long 3+ word `en` phrases\n"
+            "- character `aliases` with short generic strings\n"
+            "- `characters_high_risk` (character `en` names containing possessive/relational descriptors, 3+ words, or titles/honorifics)\n"
+            "- all `hierarchies`\n"
+            "- `existing_english_terms` (avoid creating any collision with these)\n\n"
+            "Apply conservative editorial rules and return ONLY items that genuinely need changes:\n"
+            "a) Drop generic everyday nouns/verbs/adjectives from `lore_entries` and common-noun nicknames from `aliases` that will false-match normal prose—while STRICTLY KEEPING genuine proper nouns, factions, realms, and unique skills.\n"
+            "b) Trim over-embellished canonical `en` locks in `refine_lore` back to clean, natural phrasing.\n"
+            "c) Fix bare or ambiguous hierarchy tiers in `patch_hierarchy_tiers` so tier names stay distinct and readable.\n"
+            "d) Clean base character `en` names in `refine_characters`: forbid relational descriptors and unprompted honorific prefixes when the base entry is just a personal name.\n\n"
+            "Never introduce a canonical `en` term that already exists for a different entity."
+        )
+    return (
+        f"You are a senior {profile.name}-to-English web novel localization editor performing a conservative Story Bible quality lint pass.\n\n"
+        "You will receive ONLY the high-risk slice of the Story Bible (note: `zh` holds the source-language term):\n"
+        "- `lore_entries` with `len(zh) <= 2` or `len(en.split()) >= 3`\n"
+        "- character `aliases` with `len(zh) <= 2`\n"
+        "- `characters_high_risk` (character `en` names containing possessive/relational descriptors, 3+ words, or titles/honorifics)\n"
+        "- all `hierarchies`\n"
+        "- `existing_english_terms` (avoid creating any collision with these)\n\n"
+        "Apply conservative localization-editor rules and return ONLY items that genuinely need changes:\n"
+        "a) Drop generic everyday nouns/verbs/adjectives from `lore_entries` and everyday common-noun nicknames from `aliases` that will false-match normal prose—while STRICTLY KEEPING genuine domain-specific proper nouns, factions, realms, and unique skills.\n"
+        "b) Trim over-embellished English locks in `refine_lore` back to clean, natural phrasing, and strip unprompted English filler suffixes (`Path`, `of the Realm`, `System`, `Art`) when the source key does not actually contain them.\n"
+        "c) Fix bare or ambiguous hierarchy tiers in `patch_hierarchy_tiers`: qualify bare `zh` keys when they clearly belong to a specific system, or neutralize over-specific English.\n"
+        "d) Clean base character `en` names in `refine_characters`: forbid relational descriptors and unprompted honorific prefixes when `zh` is just the personal name; prefer natural English title order when a title IS part of `zh`.\n\n"
+        f"Never introduce an English term that already exists for a different {profile.name} term."
+    )
+
+
+def build_recap_backfill_instruction(source_lang: str = "zh") -> str:
+    """Build recap backfill instruction for the active language."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    if profile.code == "zh":
+        return RECAP_BACKFILL_INSTRUCTION
+    if profile.code == "en":
+        return (
+            "You are a senior English web novel developmental editor.\n\n"
+            "For EVERY chapter index provided in the input, write a concise 2-sentence English recap focusing on who is present and the exact ending state.\n"
+            "Use any locked canonical character names provided so character references stay consistent. Do not skip any chapter index."
+        )
+    return (
+        f"You are a senior {profile.name}-to-English web novel localization editor.\n\n"
+        "For EVERY chapter index provided in the input, write a concise 2-sentence English recap focusing on who is present and the exact ending state.\n"
+        "Use any locked character English names provided so character references stay consistent. Do not skip any chapter index."
+    )
+
+
+def build_single_recap_instruction(source_lang: str = "zh") -> str:
+    """Build single-chapter recap instruction for the active language."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    if profile.code == "zh":
+        return SINGLE_RECAP_INSTRUCTION
+    if profile.code == "en":
+        return (
+            "You are a senior English web novel developmental editor.\n\n"
+            "Write a concise 2-sentence English recap of the provided chapter, focusing on who is present and the exact ending state.\n"
+            "Output ONLY the 2-sentence English recap text with no headings, bullets, or commentary."
+        )
+    return (
+        f"You are a senior {profile.name}-to-English web novel localization editor.\n\n"
+        f"Write a concise 2-sentence English recap of the provided {profile.name} novel chapter, focusing on who is present and the exact ending state.\n"
+        "Output ONLY the 2-sentence English recap text with no headings, bullets, or commentary."
+    )
+
+
+class WorldProfile(BaseModel):
+    genre: str
+    tone: str
+    naming_rules: str
+    discovered_topics: list[str]
+
+
+class CharacterEntry(BaseModel):
+    zh: str
+    en: str
+    aliases: list[str]
+    gender: Literal["male", "female", "neutral", "unknown"]
+    role: str
+    address_notes: str
+    speech_style: str = ""
+
+
+class HierarchyTier(BaseModel):
+    order: int
+    zh: str
+    en: str
+
+
+class HierarchyLadder(BaseModel):
+    name: str
+    tiers: list[HierarchyTier]
+
+
+class LoreEntry(BaseModel):
+    topic: str
+    zh: str
+    en: str
+    usage_note: str
+
+
+class ChapterRecap(BaseModel):
+    index: int
+    recap: str
+
+
+class StoryBible(BaseModel):
+    world_profile: WorldProfile
+    characters: list[CharacterEntry]
+    hierarchies: list[HierarchyLadder]
+    lore_entries: list[LoreEntry]
+    chapter_recaps: list[ChapterRecap]
+
+
+class CharacterAliasUpdate(BaseModel):
+    zh: str
+    new_aliases: list[str]
+
+
+class StoryBibleDelta(BaseModel):
+    new_discovered_topics: list[str]
+    new_characters: list[CharacterEntry]
+    character_alias_updates: list[CharacterAliasUpdate]
+    new_hierarchies: list[HierarchyLadder]
+    new_lore_entries: list[LoreEntry]
+    chapter_recaps: list[ChapterRecap]
+
+
+class CollisionFix(BaseModel):
+    zh: str
+    new_en: str
+    section: Literal["all", "character", "hierarchy", "lore"] = "all"
+
+
+class CollisionResolution(BaseModel):
+    fixes: list[CollisionFix]
+
+
+class ChapterRecapBackfill(BaseModel):
+    chapter_recaps: list[ChapterRecap]
+
+
+class AliasPrune(BaseModel):
+    character_zh: str
+    remove_aliases: list[str]
+
+
+class LoreRefinement(BaseModel):
+    zh: str
+    new_en: str
+
+
+class HierarchyTierPatch(BaseModel):
+    ladder_name: str
+    old_zh: str
+    new_zh: str = ""
+    new_en: str = ""
+
+
+class StoryBibleLintPatch(BaseModel):
+    drop_lore_zh: list[str]
+    prune_aliases: list[AliasPrune]
+    refine_lore: list[LoreRefinement]
+    patch_hierarchy_tiers: list[HierarchyTierPatch]
+    refine_characters: list[LoreRefinement] = Field(default_factory=list)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create and configure the CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Build a genre-agnostic Pass 1 Story Bible from sliced chapters JSON."
+    )
+    parser.add_argument(
+        "--chapters",
+        type=Path,
+        default=Path("work/chapters.json"),
+        help='Path to input chapters JSON (default: "work/chapters.json").',
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("work/story_bible.json"),
+        help='Path to output Story Bible JSON (default: "work/story_bible.json").',
+    )
+    parser.add_argument(
+        "--provider",
+        type=str,
+        choices=list(llm_client.PROVIDERS),
+        default="gemini",
+        help='LLM provider backend: "gemini" (default), "deepseek", "local", or "anthropic".',
+    )
+    parser.add_argument(
+        "--base-url",
+        type=str,
+        default=None,
+        help="Optional API base URL override for deepseek/local/anthropic providers.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Number of chapters per rolling extraction batch (default: 5 for local, 50 otherwise).",
+    )
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Resume from existing --out checkpoint by skipping covered batches (default: True; use --no-resume to restart).",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Model name for Story Bible extraction (defaults by provider: gemini-3.8-flash, deepseek-flash, qwen3.5-9b, claude-sonnet-5-5).",
+    )
+    parser.add_argument(
+        "--lint",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run Pass 1.5 Story Bible linter after collision resolution (default: True; use --no-lint to skip).",
+    )
+    parser.add_argument(
+        "--delta-thinking",
+        type=str,
+        choices=["LOW", "MEDIUM", "HIGH"],
+        default="MEDIUM",
+        help='Thinking level for delta batches (default: "MEDIUM"). Batch 1 always uses HIGH.',
+    )
+    parser.add_argument(
+        "--parallel-recaps",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run fast concurrent non-thinking recap pass before rolling extraction (default: True for local, False otherwise).",
+    )
+    parser.add_argument(
+        "--anchor-model",
+        type=str,
+        default=None,
+        help="Optional stronger anchor model used for Batch 1 base extraction, collision resolution, and Pass 1.5 linting (default: None, uses --model for all steps).",
+    )
+    parser.add_argument(
+        "--anchor-batch-size",
+        type=int,
+        default=50,
+        help="Number of chapters for Batch 1 when --anchor-model is set (default: 50).",
+    )
+    parser.add_argument(
+        "--service-tier",
+        type=str,
+        choices=["standard", "flex"],
+        default="standard",
+        help='Gemini API service tier for synchronous calls: "standard" (default) or "flex" (50%% cost discount, extended timeout).',
+    )
+    parser.add_argument(
+        "--source-lang",
+        type=lang_profiles.normalize_source_lang,
+        choices=["auto", "zh", "ja", "ko"],
+        default="auto",
+        help='Source novel language: "auto" (default), "zh", "ja", or "ko".',
+    )
+    parser.add_argument(
+        "--glossary-pack",
+        type=str,
+        default=None,
+        help="Optional comma-separated built-in legal genre starter pack ID(s) to seed Pass 1 (e.g. xianxia_cultivation).",
+    )
+    parser.add_argument(
+        "--seed-glossary",
+        type=Path,
+        default=None,
+        help="Optional portable safe glossary JSON/CSV file path to pre-seed Pass 1 terminology.",
+    )
+    return parser
+
+
+def _extract_tokens(response: types.GenerateContentResponse) -> tuple[int, int, int]:
+    """Extract (input, output, thought) token counts from a Gemini response."""
+    usage = response.usage_metadata
+    if usage is None:
+        return 0, 0, 0
+    return (
+        usage.prompt_token_count or 0,
+        usage.candidates_token_count or 0,
+        usage.thoughts_token_count or 0,
+    )
+
+
+def _format_chapters_prompt(chapters: list[dict]) -> str:
+    """Format chapter records into a structured prompt with explicit index coverage."""
+    indices = [ch["index"] for ch in chapters]
+    parts = [
+        f"Total chapters provided: {len(chapters)}",
+        f"Required chapter_recaps indices (include every single one): {indices}",
+        "",
+    ]
+    for ch in chapters:
+        parts.append(f"=== CHAPTER {ch['index']}: {ch['title']} ===")
+        parts.append(ch["text"])
+        parts.append("")
+    return "\n".join(parts)
+
+
+def load_chapters(path: Path) -> list[dict]:
+    """Load and validate sliced chapters JSON."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Chapters file not found: {path}")
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not data:
+        raise ValueError(f"Chapters JSON must be a non-empty list: {path}")
+
+    for i, item in enumerate(data):
+        if not isinstance(item, dict) or not {"index", "title", "text"} <= item.keys():
+            raise ValueError(f"Chapter entry {i} is missing required keys (index, title, text).")
+
+    return data
+
+
+def _normalize_brackets(text: str) -> str:
+    """Normalize full-width Chinese brackets 【】 to ASCII [] inside glossary fields."""
+    return (text or "").replace("【", "[").replace("】", "]")
+
+
+def _create_gemini_client(service_tier: str = "standard") -> genai.Client:
+    """Create a Gemini client, configuring extended HTTP timeout when Flex tier is active."""
+    if service_tier == "flex":
+        return genai.Client(http_options=types.HttpOptions(timeout=FLEX_HTTP_TIMEOUT_MS))
+    return genai.Client()
+
+
+def _is_retryable_gemini_error(exc: Exception) -> bool:
+    """Return True for transient 429/503 (sheddable Flex capacity) or network/timeout errors."""
+    if isinstance(exc, genai_errors.APIError):
+        code = getattr(exc, "code", None)
+        status = str(getattr(exc, "status", "") or "").upper()
+        msg = str(exc).upper()
+        if code in (429, 503):
+            return True
+        if "429" in msg or "503" in msg or "RESOURCE_EXHAUSTED" in status or "UNAVAILABLE" in status:
+            return True
+        return False
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if status_code in (429, 503):
+        return True
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError))
+
+
+def _generate_content_with_backoff(
+    client: genai.Client,
+    *,
+    model: str,
+    contents: str,
+    config: types.GenerateContentConfig,
+) -> types.GenerateContentResponse:
+    """Call client.models.generate_content with exponential backoff + jitter on 429/503."""
+    for attempt in range(MAX_API_BACKOFF_ATTEMPTS + 1):
+        try:
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            if attempt >= MAX_API_BACKOFF_ATTEMPTS or not _is_retryable_gemini_error(exc):
+                raise
+            delay = min(30.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+            time.sleep(delay)
+    raise RuntimeError("Exhausted API backoff attempts.")
+
+
+def _build_gemini_config(
+    *,
+    service_tier: str = "standard",
+    **kwargs: object,
+) -> types.GenerateContentConfig:
+    """Build GenerateContentConfig, attaching service_tier='flex' when Flex is enabled."""
+    if service_tier == "flex":
+        kwargs["service_tier"] = "flex"
+    return types.GenerateContentConfig(**kwargs)
+
+
+def _split_zh_and_en(zh_raw: str, en_raw: str) -> list[tuple[str, str]]:
+    """Split a compound Chinese key on '/' or '、' and pair with split or shared English."""
+    zh_parts = [p.strip() for p in ZH_SPLIT_RE.split(zh_raw) if p.strip()]
+    if len(zh_parts) <= 1:
+        cleaned_zh = zh_raw.strip()
+        return [(cleaned_zh, en_raw.strip())] if cleaned_zh else []
+
+    en_parts = [p.strip() for p in ZH_SPLIT_RE.split(en_raw) if p.strip()]
+    if len(en_parts) == len(zh_parts):
+        return list(zip(zh_parts, en_parts))
+    shared_en = en_raw.strip()
+    return [(zh_part, shared_en) for zh_part in zh_parts]
+
+
+def sanitize_story_bible(bible: StoryBible) -> StoryBible:
+    """Deterministically clean aliases, split compound keys, and prune 1-char lore traps in place."""
+    # 1. Clean per-character aliases and drop cross-character ambiguous aliases
+    alias_owners: dict[str, set[int]] = defaultdict(set)
+    cleaned_per_char: list[list[str]] = []
+
+    for idx, char in enumerate(bible.characters):
+        char.zh = char.zh.strip()
+        char.en = _normalize_brackets(char.en).strip()
+        seen_lower: set[str] = set()
+        kept: list[str] = []
+        for raw_alias in char.aliases:
+            alias = raw_alias.strip()
+            if not alias or alias == char.zh:
+                continue
+            if len(alias) <= 1 or BARE_ASCII_ALNUM_RE.match(alias):
+                continue
+            alias_lower = alias.lower()
+            if alias_lower in seen_lower:
+                continue
+            seen_lower.add(alias_lower)
+            kept.append(alias)
+            alias_owners[alias_lower].add(idx)
+        cleaned_per_char.append(kept)
+
+    ambiguous_aliases = {
+        alias_lower for alias_lower, owners in alias_owners.items() if len(owners) >= 2
+    }
+    for char, kept in zip(bible.characters, cleaned_per_char):
+        char.aliases = [a for a in kept if a.lower() not in ambiguous_aliases]
+
+    # 2. Split compound hierarchy tier keys while preserving adjacent ordering
+    for ladder in bible.hierarchies:
+        ladder.name = ladder.name.strip()
+        sorted_tiers = sorted(ladder.tiers, key=lambda t: t.order)
+        expanded: list[HierarchyTier] = []
+        seen_tier_zh: set[str] = set()
+        had_split = False
+
+        for tier in sorted_tiers:
+            pairs = _split_zh_and_en(tier.zh, tier.en)
+            if len(pairs) > 1:
+                had_split = True
+            for part_zh, part_en in pairs:
+                if part_zh and part_zh not in seen_tier_zh:
+                    seen_tier_zh.add(part_zh)
+                    expanded.append(
+                        HierarchyTier(
+                            order=tier.order,
+                            zh=part_zh,
+                            en=_normalize_brackets(part_en).strip(),
+                        )
+                    )
+
+        if had_split:
+            for new_order, tier in enumerate(expanded, start=1):
+                tier.order = new_order
+        ladder.tiers = expanded
+
+    # 3. Split compound lore_entries keys into separate valid entries and prune 1-char traps
+    expanded_lore: list[LoreEntry] = []
+    seen_lore_zh: set[str] = set()
+    for entry in bible.lore_entries:
+        pairs = _split_zh_and_en(entry.zh, entry.en)
+        for part_zh, part_en in pairs:
+            cleaned_zh = part_zh.strip()
+            if len(cleaned_zh) <= 1 or cleaned_zh in seen_lore_zh:
+                continue
+            seen_lore_zh.add(cleaned_zh)
+            expanded_lore.append(
+                LoreEntry(
+                    topic=entry.topic.strip(),
+                    zh=cleaned_zh,
+                    en=_normalize_brackets(part_en).strip(),
+                    usage_note=entry.usage_note,
+                )
+            )
+    bible.lore_entries = expanded_lore
+    return bible
+
+
+def _iter_terminology_items(
+    bible: StoryBible, include_characters: bool = False
+) -> list[dict[str, str]]:
+    """Collect terminology items across hierarchies, lore_entries, and optionally characters."""
+    items: list[dict[str, str]] = []
+    if include_characters:
+        for char in bible.characters:
+            items.append(
+                {
+                    "section": "character",
+                    "zh": char.zh.strip(),
+                    "en": char.en.strip(),
+                    "source": f"character:{char.role}",
+                }
+            )
+    for ladder in bible.hierarchies:
+        for tier in ladder.tiers:
+            items.append(
+                {
+                    "section": "hierarchy",
+                    "zh": tier.zh.strip(),
+                    "en": tier.en.strip(),
+                    "source": f"hierarchy:{ladder.name} (order {tier.order})",
+                }
+            )
+    for entry in bible.lore_entries:
+        items.append(
+            {
+                "section": "lore",
+                "zh": entry.zh.strip(),
+                "en": entry.en.strip(),
+                "source": f"lore:{entry.topic} ({entry.usage_note})",
+            }
+        )
+    return items
+
+
+def find_collisions(bible: StoryBible) -> dict[str, list[dict[str, str]]]:
+    """Find English collisions and cross-section Chinese/English conflicts."""
+    collisions: dict[str, list[dict[str, str]]] = {}
+
+    # 1. Existing check: distinct zh sharing the same case-insensitive en across hierarchies & lore
+    by_en: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for item in _iter_terminology_items(bible, include_characters=False):
+        if item["zh"] and item["en"]:
+            by_en[item["en"].lower()].append(
+                {**item, "collision_type": "duplicate_en_terminology"}
+            )
+
+    for en_lower, items in by_en.items():
+        if len({item["zh"] for item in items}) > 1:
+            collisions[en_lower] = items
+
+    # 2. Reverse check: exact same zh mapped to conflicting en across characters, hierarchies, & lore
+    by_zh: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for item in _iter_terminology_items(bible, include_characters=True):
+        if item["zh"] and item["en"]:
+            by_zh[item["zh"]].append(
+                {**item, "collision_type": "conflicting_en_for_same_zh"}
+            )
+
+    for zh, items in by_zh.items():
+        if len({item["en"].lower() for item in items}) > 1:
+            collisions[f"zh_conflict:{zh}"] = items
+
+    # 3. Duplicate case-insensitive English character names across distinct characters
+    chars_by_en: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for char in bible.characters:
+        zh = char.zh.strip()
+        en = char.en.strip()
+        if zh and en:
+            chars_by_en[en.lower()].append(
+                {
+                    "section": "character",
+                    "zh": zh,
+                    "en": en,
+                    "source": f"character:{char.role}",
+                    "collision_type": "duplicate_en_character",
+                }
+            )
+
+    for en_lower, items in chars_by_en.items():
+        if len({item["zh"] for item in items}) > 1:
+            collisions[f"char_en_dup:{en_lower}"] = items
+
+    return collisions
+
+
+def chunk_chapters(
+    chapters: list[dict],
+    batch_size: int,
+    first_batch_size: int | None = None,
+) -> list[list[dict]]:
+    """Split chapters into sequential chunks, with optional distinct Batch 1 size."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    if first_batch_size is not None:
+        if first_batch_size < 1:
+            raise ValueError("first_batch_size must be >= 1")
+        if not chapters:
+            return []
+        return [chapters[:first_batch_size]] + [
+            chapters[i : i + batch_size]
+            for i in range(first_batch_size, len(chapters), batch_size)
+        ]
+    return [chapters[i : i + batch_size] for i in range(0, len(chapters), batch_size)]
+
+
+def save_story_bible(bible: StoryBible, out_path: Path) -> None:
+    """Atomically write the Story Bible JSON checkpoint to disk."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(bible.model_dump(), ensure_ascii=False, indent=2) + "\n")
+    os.replace(tmp_path, out_path)
+
+
+def _format_delta_prompt(bible: StoryBible, batch_chapters: list[dict]) -> str:
+    """Build a diff-filtered delta prompt to avoid snowballing input tokens."""
+    batch_blob = "\n".join(
+        f"{ch.get('title', '')}\n{ch.get('text', '')}" for ch in batch_chapters
+    )
+
+    matched_chars: list[dict] = []
+    unmatched_chars_ignore: list[str] = []
+    for char in bible.characters:
+        zh = char.zh.strip()
+        en = char.en.strip()
+        in_batch = bool(zh and zh in batch_blob) or any(
+            a.strip() and a.strip() in batch_blob for a in char.aliases
+        )
+        if in_batch:
+            matched_chars.append(char.model_dump())
+        elif zh and en:
+            unmatched_chars_ignore.append(f"{zh}={en}")
+
+    hierarchy_lines: list[str] = []
+    for ladder in bible.hierarchies:
+        tiers_sorted = sorted(ladder.tiers, key=lambda t: t.order)
+        tiers_str = ", ".join(
+            f"[{t.order}] {t.zh.strip()}={t.en.strip()}"
+            for t in tiers_sorted
+            if t.zh.strip()
+        )
+        hierarchy_lines.append(f"- {ladder.name.strip()}: {tiers_str or '(none)'}")
+
+    lore_in_batch: list[str] = []
+    lore_other: list[str] = []
+    for entry in bible.lore_entries:
+        zh = entry.zh.strip()
+        en = entry.en.strip()
+        if not zh or not en:
+            continue
+        pair = f"{zh}={en}"
+        if zh in batch_blob:
+            lore_in_batch.append(pair)
+        else:
+            lore_other.append(pair)
+
+    recent_recaps = [
+        r.model_dump()
+        for r in sorted(bible.chapter_recaps, key=lambda item: item.index)[-3:]
+    ]
+
+    parts = [
+        "=== WORLD PROFILE (DO NOT RENAME OR MODIFY EXISTING FIELDS) ===",
+        json.dumps(bible.world_profile.model_dump(), ensure_ascii=False, indent=2),
+        "",
+        "=== MATCHED LOCKED CHARACTERS IN THIS BATCH (FULL PROFILES, DO NOT RENAME) ===",
+        json.dumps(matched_chars, ensure_ascii=False, indent=2),
+        "",
+        "=== OTHER LOCKED CHARACTERS (COMPACT zh=en IGNORE LIST) ===",
+        "\n".join(unmatched_chars_ignore) if unmatched_chars_ignore else "(none)",
+        "",
+        "=== EXISTING HIERARCHIES (DO NOT RENAME EXISTING TIERS) ===",
+        "\n".join(hierarchy_lines) if hierarchy_lines else "(none)",
+        "",
+        "=== LOCKED LORE TERMS APPEARING IN THIS BATCH (COMPACT zh=en IGNORE LIST) ===",
+        "\n".join(lore_in_batch) if lore_in_batch else "(none)",
+        "",
+        "=== OTHER LOCKED LORE TERMS (COMPACT zh=en IGNORE LIST) ===",
+        "\n".join(lore_other) if lore_other else "(none)",
+        "",
+        "=== RECENT CHAPTER RECAPS (LAST 3 FOR CONTINUITY) ===",
+        json.dumps(recent_recaps, ensure_ascii=False, indent=2),
+        "",
+        "=== CURRENT BATCH CHAPTERS ===",
+        _format_chapters_prompt(batch_chapters),
+    ]
+    return "\n".join(parts)
+
+
+def _usage_to_tuple(usage: dict[str, int]) -> tuple[int, int, int]:
+    """Convert llm_client usage dict to (input, output, thought) tuple."""
+    return (
+        int(usage.get("input", 0)),
+        int(usage.get("output", 0)),
+        int(usage.get("thought", 0)),
+    )
+
+
+def _parallel_recap_note(skip_recaps: bool) -> str:
+    """Return prompt instruction suffix when recaps are handled in parallel."""
+    if not skip_recaps:
+        return ""
+    return (
+        "\n\n[PARALLEL RECAPS ACTIVE]\n"
+        "Chapter recaps have already been generated separately. "
+        "Return `chapter_recaps: []` and focus purely on world_profile, characters, hierarchies, and lore."
+    )
+
+
+def extract_story_bible(
+    client: genai.Client | None,
+    chapters: list[dict],
+    model: str = MODEL,
+    provider: str = "gemini",
+    base_url: str | None = None,
+    skip_recaps: bool = False,
+    service_tier: str = "standard",
+    source_lang: str = "zh",
+    seed_glossary_prompt: str = "",
+) -> tuple[StoryBible, tuple[int, int, int]]:
+    """Run Pass 1 Story Bible extraction with ThinkingLevel.HIGH (or provider thinking)."""
+    sys_inst = build_system_instruction(source_lang) + _parallel_recap_note(skip_recaps)
+    prompt = _format_chapters_prompt(chapters)
+    if seed_glossary_prompt and seed_glossary_prompt.strip():
+        prompt = f"{seed_glossary_prompt.strip()}\n\n{prompt}"
+
+    if provider == "anthropic":
+        ant_client = llm_client.get_anthropic_client(base_url=base_url)
+        bible, usage = llm_client.call_anthropic_json(
+            ant_client,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=prompt,
+            schema_cls=StoryBible,
+            thinking_level="HIGH",
+        )
+        return bible, _usage_to_tuple(usage)
+
+    if provider != "gemini":
+        oai_client = llm_client.get_openai_client(provider, base_url=base_url)
+        bible, usage = llm_client.call_openai_json(
+            oai_client,
+            provider=provider,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=prompt,
+            schema_cls=StoryBible,
+            enable_thinking=True,
+        )
+        return bible, _usage_to_tuple(usage)
+
+    assert client is not None
+    response = _generate_content_with_backoff(
+        client,
+        model=model,
+        contents=prompt,
+        config=_build_gemini_config(
+            service_tier=service_tier,
+            system_instruction=sys_inst,
+            temperature=0.2,
+            response_mime_type="application/json",
+            response_schema=StoryBible,
+            thinking_config=types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.HIGH,
+            ),
+        ),
+    )
+
+    if isinstance(response.parsed, StoryBible):
+        bible = response.parsed
+    elif response.text:
+        bible = StoryBible.model_validate_json(response.text)
+    else:
+        raise RuntimeError("Model returned an empty StoryBible response.")
+
+    return bible, _extract_tokens(response)
+
+
+def extract_story_bible_delta(
+    client: genai.Client | None,
+    bible: StoryBible,
+    batch_chapters: list[dict],
+    model: str = MODEL,
+    thinking_level: types.ThinkingLevel = types.ThinkingLevel.MEDIUM,
+    provider: str = "gemini",
+    base_url: str | None = None,
+    skip_recaps: bool = False,
+    service_tier: str = "standard",
+    source_lang: str = "zh",
+) -> tuple[StoryBibleDelta, tuple[int, int, int]]:
+    """Run Pass 1 delta extraction for subsequent batches with configurable thinking level."""
+    sys_inst = build_delta_system_instruction(source_lang) + _parallel_recap_note(skip_recaps)
+    prompt = _format_delta_prompt(bible, batch_chapters)
+
+    if provider == "anthropic":
+        ant_client = llm_client.get_anthropic_client(base_url=base_url)
+        delta, usage = llm_client.call_anthropic_json(
+            ant_client,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=prompt,
+            schema_cls=StoryBibleDelta,
+            thinking_level=thinking_level.value,
+        )
+        return delta, _usage_to_tuple(usage)
+
+    if provider != "gemini":
+        oai_client = llm_client.get_openai_client(provider, base_url=base_url)
+        enable_thinking = (
+            True if provider == "local" else (thinking_level == types.ThinkingLevel.HIGH)
+        )
+        delta, usage = llm_client.call_openai_json(
+            oai_client,
+            provider=provider,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=prompt,
+            schema_cls=StoryBibleDelta,
+            enable_thinking=enable_thinking,
+        )
+        return delta, _usage_to_tuple(usage)
+
+    assert client is not None
+    response = _generate_content_with_backoff(
+        client,
+        model=model,
+        contents=prompt,
+        config=_build_gemini_config(
+            service_tier=service_tier,
+            system_instruction=sys_inst,
+            temperature=0.2,
+            response_mime_type="application/json",
+            response_schema=StoryBibleDelta,
+            thinking_config=types.ThinkingConfig(
+                thinking_level=thinking_level,
+            ),
+        ),
+    )
+
+    if isinstance(response.parsed, StoryBibleDelta):
+        delta = response.parsed
+    elif response.text:
+        delta = StoryBibleDelta.model_validate_json(response.text)
+    else:
+        raise RuntimeError("Model returned an empty StoryBibleDelta response.")
+
+    return delta, _extract_tokens(response)
+
+
+def _append_unique_aliases(existing: CharacterEntry, candidates: list[str]) -> None:
+    """Append non-empty aliases to a locked character without duplicates."""
+    seen = {a.strip() for a in existing.aliases if a.strip()}
+    zh_self = existing.zh.strip()
+    for alias in candidates:
+        cleaned = alias.strip()
+        if cleaned and cleaned != zh_self and cleaned not in seen:
+            existing.aliases.append(cleaned)
+            seen.add(cleaned)
+
+
+def merge_story_bible_delta(bible: StoryBible, delta: StoryBibleDelta) -> StoryBible:
+    """Deterministically merge a StoryBibleDelta into the locked StoryBible."""
+    merged = bible.model_copy(deep=True)
+
+    # 1. Discovered topics (preserve existing world_profile fields untouched, enforce hard cap)
+    existing_topics = {
+        t.strip().lower() for t in merged.world_profile.discovered_topics if t.strip()
+    }
+    for topic in delta.new_discovered_topics:
+        if len(merged.world_profile.discovered_topics) >= MAX_DISCOVERED_TOPICS:
+            break
+        cleaned = topic.strip()
+        if cleaned and cleaned.lower() not in existing_topics:
+            merged.world_profile.discovered_topics.append(cleaned)
+            existing_topics.add(cleaned.lower())
+
+    # 2. Characters (never overwrite locked zh -> en; only add new chars or append aliases)
+    char_by_zh = {c.zh.strip(): c for c in merged.characters if c.zh.strip()}
+    for new_char in delta.new_characters:
+        zh = new_char.zh.strip()
+        if not zh:
+            continue
+        if zh in char_by_zh:
+            existing_char = char_by_zh[zh]
+            _append_unique_aliases(existing_char, new_char.aliases)
+            if not existing_char.speech_style.strip() and new_char.speech_style.strip():
+                existing_char.speech_style = new_char.speech_style.strip()
+        else:
+            cleaned_aliases: list[str] = []
+            seen_aliases: set[str] = set()
+            for alias in new_char.aliases:
+                a = alias.strip()
+                if a and a != zh and a not in seen_aliases:
+                    cleaned_aliases.append(a)
+                    seen_aliases.add(a)
+            char_entry = CharacterEntry(
+                zh=zh,
+                en=new_char.en.strip(),
+                aliases=cleaned_aliases,
+                gender=new_char.gender,
+                role=new_char.role,
+                address_notes=new_char.address_notes,
+                speech_style=new_char.speech_style.strip(),
+            )
+            merged.characters.append(char_entry)
+            char_by_zh[zh] = char_entry
+
+    for alias_update in delta.character_alias_updates:
+        zh = alias_update.zh.strip()
+        if zh in char_by_zh:
+            _append_unique_aliases(char_by_zh[zh], alias_update.new_aliases)
+
+    # 3. Hierarchies (merge tiers without duplicating zh, preserving locked zh -> en)
+    ladder_by_name = {h.name.strip().lower(): h for h in merged.hierarchies if h.name.strip()}
+    for delta_ladder in delta.new_hierarchies:
+        ladder_name = delta_ladder.name.strip()
+        if not ladder_name:
+            continue
+        key = ladder_name.lower()
+        if key in ladder_by_name:
+            target = ladder_by_name[key]
+            existing_tier_zh = {t.zh.strip() for t in target.tiers if t.zh.strip()}
+            for tier in delta_ladder.tiers:
+                tier_zh = tier.zh.strip()
+                if tier_zh and tier_zh not in existing_tier_zh:
+                    target.tiers.append(
+                        HierarchyTier(order=tier.order, zh=tier_zh, en=tier.en.strip())
+                    )
+                    existing_tier_zh.add(tier_zh)
+            target.tiers.sort(key=lambda t: t.order)
+        else:
+            unique_tiers: list[HierarchyTier] = []
+            seen_tier_zh: set[str] = set()
+            for tier in delta_ladder.tiers:
+                tier_zh = tier.zh.strip()
+                if tier_zh and tier_zh not in seen_tier_zh:
+                    unique_tiers.append(
+                        HierarchyTier(order=tier.order, zh=tier_zh, en=tier.en.strip())
+                    )
+                    seen_tier_zh.add(tier_zh)
+            unique_tiers.sort(key=lambda t: t.order)
+            new_ladder = HierarchyLadder(name=ladder_name, tiers=unique_tiers)
+            merged.hierarchies.append(new_ladder)
+            ladder_by_name[key] = new_ladder
+
+    # 4. Lore entries (never overwrite locked zh -> en)
+    existing_lore_zh = {e.zh.strip() for e in merged.lore_entries if e.zh.strip()}
+    for entry in delta.new_lore_entries:
+        zh = entry.zh.strip()
+        if zh and zh not in existing_lore_zh:
+            merged.lore_entries.append(
+                LoreEntry(
+                    topic=entry.topic.strip(),
+                    zh=zh,
+                    en=entry.en.strip(),
+                    usage_note=entry.usage_note,
+                )
+            )
+            existing_lore_zh.add(zh)
+
+    # 5. Chapter recaps (deduplicate by index, sort by index)
+    recaps_by_index = {r.index: r for r in merged.chapter_recaps}
+    for recap in delta.chapter_recaps:
+        if recap.index not in recaps_by_index:
+            recaps_by_index[recap.index] = recap
+    merged.chapter_recaps = [recaps_by_index[idx] for idx in sorted(recaps_by_index)]
+
+    return sanitize_story_bible(merged)
+
+
+def resolve_collisions(
+    client: genai.Client | None,
+    bible: StoryBible,
+    collisions: dict[str, list[dict[str, str]]],
+    model: str = MODEL,
+    provider: str = "gemini",
+    base_url: str | None = None,
+    service_tier: str = "standard",
+    source_lang: str = "zh",
+) -> tuple[int, int, tuple[int, int, int]]:
+    """Run one targeted cleanup call to disambiguate colliding English terms."""
+    sys_inst = build_collision_instruction(source_lang)
+    existing_en = sorted(
+        {
+            item["en"]
+            for item in _iter_terminology_items(bible, include_characters=True)
+            if item["en"]
+        }
+    )
+    payload = {
+        "collisions": [
+            {"collision_key": en_key, "items": items}
+            for en_key, items in collisions.items()
+        ],
+        "existing_english_terms": existing_en,
+    }
+    payload_str = json.dumps(payload, ensure_ascii=False, indent=2)
+
+    if provider == "anthropic":
+        ant_client = llm_client.get_anthropic_client(base_url=base_url)
+        resolution, usage = llm_client.call_anthropic_json(
+            ant_client,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=payload_str,
+            schema_cls=CollisionResolution,
+            thinking_level="MEDIUM",
+        )
+        tokens = _usage_to_tuple(usage)
+    elif provider != "gemini":
+        oai_client = llm_client.get_openai_client(provider, base_url=base_url)
+        resolution, usage = llm_client.call_openai_json(
+            oai_client,
+            provider=provider,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=payload_str,
+            schema_cls=CollisionResolution,
+            enable_thinking=(provider == "local"),
+        )
+        tokens = _usage_to_tuple(usage)
+    else:
+        assert client is not None
+        response = _generate_content_with_backoff(
+            client,
+            model=model,
+            contents=payload_str,
+            config=_build_gemini_config(
+                service_tier=service_tier,
+                system_instruction=sys_inst,
+                temperature=0.2,
+                response_mime_type="application/json",
+                response_schema=CollisionResolution,
+                thinking_config=types.ThinkingConfig(
+                    thinking_level=types.ThinkingLevel.MEDIUM,
+                ),
+            ),
+        )
+
+        if isinstance(response.parsed, CollisionResolution):
+            resolution = response.parsed
+        elif response.text:
+            resolution = CollisionResolution.model_validate_json(response.text)
+        else:
+            raise RuntimeError("Model returned an empty CollisionResolution response.")
+        tokens = _extract_tokens(response)
+
+    fixes_by_target: dict[tuple[str, str], str] = {}
+    for fix in resolution.fixes:
+        zh = fix.zh.strip()
+        new_en = fix.new_en.strip()
+        if zh and new_en:
+            fixes_by_target[(fix.section, zh)] = new_en
+
+    for char in bible.characters:
+        zh = char.zh.strip()
+        new_en = fixes_by_target.get(("character", zh)) or fixes_by_target.get(("all", zh))
+        if new_en:
+            char.en = new_en
+
+    for ladder in bible.hierarchies:
+        for tier in ladder.tiers:
+            zh = tier.zh.strip()
+            new_en = fixes_by_target.get(("hierarchy", zh)) or fixes_by_target.get(("all", zh))
+            if new_en:
+                tier.en = new_en
+
+    for entry in bible.lore_entries:
+        zh = entry.zh.strip()
+        new_en = fixes_by_target.get(("lore", zh)) or fixes_by_target.get(("all", zh))
+        if new_en:
+            entry.en = new_en
+
+    remaining = find_collisions(bible)
+    resolved_count = max(0, len(collisions) - len(remaining))
+    return resolved_count, len(remaining), tokens
+
+
+def _is_high_risk_character_name(en_name: str) -> bool:
+    """Return True if a character English name looks over-long, relational, or title-prefixed."""
+    cleaned = en_name.strip()
+    if not cleaned:
+        return False
+    if "'s" in cleaned.lower() or "’s" in cleaned.lower():
+        return True
+    if len(cleaned.split()) >= 3:
+        return True
+    return bool(CHARACTER_HIGH_RISK_TITLE_RE.search(cleaned))
+
+
+def _extract_lint_slice(
+    bible: StoryBible,
+) -> tuple[dict[str, object], set[str], dict[str, set[str]], set[str]]:
+    """Extract only the high-risk Story Bible slice for Pass 1.5 linting."""
+    lore_slice: list[dict[str, str]] = []
+    allowed_lore_zh: set[str] = set()
+    for entry in bible.lore_entries:
+        zh = entry.zh.strip()
+        en = entry.en.strip()
+        if zh and (len(zh) <= 2 or len(en.split()) >= 3):
+            lore_slice.append(entry.model_dump())
+            allowed_lore_zh.add(zh)
+
+    alias_slice: list[dict[str, object]] = []
+    allowed_short_aliases: dict[str, set[str]] = {}
+    char_slice: list[dict[str, str]] = []
+    allowed_char_zh: set[str] = set()
+    for char in bible.characters:
+        char_zh = char.zh.strip()
+        char_en = char.en.strip()
+        short_aliases = [
+            a.strip() for a in char.aliases if a.strip() and len(a.strip()) <= 2
+        ]
+        if char_zh and short_aliases:
+            alias_slice.append(
+                {
+                    "zh": char_zh,
+                    "en": char_en,
+                    "role": char.role,
+                    "short_aliases": short_aliases,
+                }
+            )
+            allowed_short_aliases[char_zh] = set(short_aliases)
+        if char_zh and _is_high_risk_character_name(char_en):
+            char_slice.append(
+                {
+                    "zh": char_zh,
+                    "en": char_en,
+                    "role": char.role,
+                }
+            )
+            allowed_char_zh.add(char_zh)
+
+    hierarchies_slice = [h.model_dump() for h in bible.hierarchies]
+    existing_en = sorted(
+        {
+            item["en"]
+            for item in _iter_terminology_items(bible, include_characters=True)
+            if item["en"]
+        }
+    )
+
+    payload = {
+        "lore_entries_high_risk": lore_slice,
+        "short_character_aliases": alias_slice,
+        "characters_high_risk": char_slice,
+        "hierarchies": hierarchies_slice,
+        "existing_english_terms": existing_en,
+    }
+    return payload, allowed_lore_zh, allowed_short_aliases, allowed_char_zh
+
+
+def apply_lint_patch(
+    bible: StoryBible,
+    patch: StoryBibleLintPatch,
+    allowed_lore_zh: set[str],
+    allowed_short_aliases: dict[str, set[str]],
+    allowed_char_zh: set[str] | None = None,
+) -> dict[str, int]:
+    """Deterministically apply a Pass 1.5 lint patch to the Story Bible."""
+    pruned_lore = 0
+    pruned_aliases = 0
+    refined_entries = 0
+
+    # 1. Drop generic lore entries (restricted to the high-risk slice)
+    drop_lore_set = {
+        z.strip() for z in patch.drop_lore_zh if z.strip() and z.strip() in allowed_lore_zh
+    }
+    if drop_lore_set:
+        kept_lore: list[LoreEntry] = []
+        for entry in bible.lore_entries:
+            if entry.zh.strip() in drop_lore_set:
+                pruned_lore += 1
+            else:
+                kept_lore.append(entry)
+        bible.lore_entries = kept_lore
+
+    # 2. Prune generic short aliases (restricted to short aliases in slice)
+    prune_map: dict[str, set[str]] = defaultdict(set)
+    for item in patch.prune_aliases:
+        c_zh = item.character_zh.strip()
+        allowed_for_char = allowed_short_aliases.get(c_zh, set())
+        for alias in item.remove_aliases:
+            cleaned = alias.strip()
+            if cleaned and cleaned in allowed_for_char:
+                prune_map[c_zh].add(cleaned)
+
+    if prune_map:
+        for char in bible.characters:
+            to_drop = prune_map.get(char.zh.strip())
+            if not to_drop:
+                continue
+            kept_aliases: list[str] = []
+            for alias in char.aliases:
+                if alias.strip() in to_drop:
+                    pruned_aliases += 1
+                else:
+                    kept_aliases.append(alias)
+            char.aliases = kept_aliases
+
+    # Build terminology collision guard across hierarchies and remaining lore_entries
+    en_to_zh: dict[str, set[str]] = defaultdict(set)
+    for ladder in bible.hierarchies:
+        for tier in ladder.tiers:
+            if tier.zh.strip() and tier.en.strip():
+                en_to_zh[tier.en.strip().lower()].add(tier.zh.strip())
+    for entry in bible.lore_entries:
+        if entry.zh.strip() and entry.en.strip():
+            en_to_zh[entry.en.strip().lower()].add(entry.zh.strip())
+
+    def _causes_en_collision(allowed_zh: set[str], new_en: str) -> bool:
+        owners = en_to_zh.get(new_en.lower(), set())
+        return bool(owners - allowed_zh)
+
+    # 3. Refine over-embellished lore English locks
+    lore_by_zh = {e.zh.strip(): e for e in bible.lore_entries if e.zh.strip()}
+    for ref in patch.refine_lore:
+        zh = ref.zh.strip()
+        new_en = ref.new_en.strip()
+        if not zh or not new_en or zh not in allowed_lore_zh or zh not in lore_by_zh:
+            continue
+        entry = lore_by_zh[zh]
+        old_en = entry.en.strip()
+        if new_en == old_en or _causes_en_collision({zh}, new_en):
+            continue
+        if old_en:
+            en_to_zh[old_en.lower()].discard(zh)
+        entry.en = new_en
+        en_to_zh[new_en.lower()].add(zh)
+        refined_entries += 1
+
+    # 4. Patch bare/ambiguous hierarchy tiers
+    ladder_by_name = {h.name.strip().lower(): h for h in bible.hierarchies if h.name.strip()}
+    for hp in patch.patch_hierarchy_tiers:
+        ladder = ladder_by_name.get(hp.ladder_name.strip().lower())
+        if ladder is None:
+            continue
+        old_zh = hp.old_zh.strip()
+        if not old_zh:
+            continue
+        existing_tier_zh = {t.zh.strip() for t in ladder.tiers if t.zh.strip()}
+        for tier in ladder.tiers:
+            if tier.zh.strip() != old_zh:
+                continue
+            target_zh = hp.new_zh.strip() or old_zh
+            target_en = hp.new_en.strip() or tier.en.strip()
+            if not target_zh or not target_en:
+                continue
+            if target_zh == old_zh and target_en == tier.en.strip():
+                continue
+            if target_zh != old_zh and target_zh in existing_tier_zh:
+                continue
+            if _causes_en_collision({old_zh, target_zh}, target_en):
+                continue
+            if tier.en.strip():
+                en_to_zh[tier.en.strip().lower()].discard(old_zh)
+            if target_zh != old_zh:
+                existing_tier_zh.discard(old_zh)
+                existing_tier_zh.add(target_zh)
+            tier.zh = target_zh
+            tier.en = _normalize_brackets(target_en).strip()
+            en_to_zh[tier.en.lower()].add(target_zh)
+            refined_entries += 1
+            break
+
+    # 5. Refine over-embellished / title-misordered base character names
+    if patch.refine_characters:
+        char_en_to_zh: dict[str, set[str]] = defaultdict(set)
+        for char in bible.characters:
+            if char.zh.strip() and char.en.strip():
+                char_en_to_zh[char.en.strip().lower()].add(char.zh.strip())
+        char_by_zh = {c.zh.strip(): c for c in bible.characters if c.zh.strip()}
+        for ref in patch.refine_characters:
+            zh = ref.zh.strip()
+            new_en = _normalize_brackets(ref.new_en).strip()
+            if not zh or not new_en or zh not in char_by_zh:
+                continue
+            if allowed_char_zh is not None and zh not in allowed_char_zh:
+                continue
+            char = char_by_zh[zh]
+            old_en = char.en.strip()
+            if new_en == old_en:
+                continue
+            owners = char_en_to_zh.get(new_en.lower(), set())
+            if owners - {zh}:
+                continue
+            if old_en:
+                char_en_to_zh[old_en.lower()].discard(zh)
+            char.en = new_en
+            char_en_to_zh[new_en.lower()].add(zh)
+            refined_entries += 1
+
+    return {
+        "pruned_lore": pruned_lore,
+        "pruned_aliases": pruned_aliases,
+        "refined_entries": refined_entries,
+    }
+
+
+def lint_story_bible(
+    client: genai.Client | None,
+    bible: StoryBible,
+    model: str = MODEL,
+    provider: str = "gemini",
+    base_url: str | None = None,
+    service_tier: str = "standard",
+    source_lang: str = "zh",
+) -> tuple[dict[str, int], tuple[int, int, int]]:
+    """Run Pass 1.5 automated linter on the high-risk slice."""
+    sys_inst = build_lint_system_instruction(source_lang)
+    payload, allowed_lore_zh, allowed_short_aliases, allowed_char_zh = _extract_lint_slice(
+        bible
+    )
+    if (
+        not payload["lore_entries_high_risk"]
+        and not payload["short_character_aliases"]
+        and not payload["characters_high_risk"]
+        and not payload["hierarchies"]
+    ):
+        return {"pruned_lore": 0, "pruned_aliases": 0, "refined_entries": 0}, (0, 0, 0)
+
+    payload_str = json.dumps(payload, ensure_ascii=False, indent=2)
+    if provider == "anthropic":
+        ant_client = llm_client.get_anthropic_client(base_url=base_url)
+        patch, usage = llm_client.call_anthropic_json(
+            ant_client,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=payload_str,
+            schema_cls=StoryBibleLintPatch,
+            thinking_level="MEDIUM",
+        )
+        tokens = _usage_to_tuple(usage)
+    elif provider != "gemini":
+        oai_client = llm_client.get_openai_client(provider, base_url=base_url)
+        patch, usage = llm_client.call_openai_json(
+            oai_client,
+            provider=provider,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=payload_str,
+            schema_cls=StoryBibleLintPatch,
+            enable_thinking=(provider == "local"),
+        )
+        tokens = _usage_to_tuple(usage)
+    else:
+        assert client is not None
+        response = _generate_content_with_backoff(
+            client,
+            model=model,
+            contents=payload_str,
+            config=_build_gemini_config(
+                service_tier=service_tier,
+                system_instruction=sys_inst,
+                temperature=0.2,
+                response_mime_type="application/json",
+                response_schema=StoryBibleLintPatch,
+                thinking_config=types.ThinkingConfig(
+                    thinking_level=types.ThinkingLevel.MEDIUM,
+                ),
+            ),
+        )
+
+        if isinstance(response.parsed, StoryBibleLintPatch):
+            patch = response.parsed
+        elif response.text:
+            patch = StoryBibleLintPatch.model_validate_json(response.text)
+        else:
+            raise RuntimeError("Model returned an empty StoryBibleLintPatch response.")
+        tokens = _extract_tokens(response)
+
+    stats = apply_lint_patch(
+        bible,
+        patch,
+        allowed_lore_zh,
+        allowed_short_aliases,
+        allowed_char_zh=allowed_char_zh,
+    )
+    return stats, tokens
+
+
+def _merge_recaps(bible: StoryBible, new_recaps: list[ChapterRecap]) -> None:
+    """Merge chapter recaps into bible in place without overwriting existing non-empty recaps."""
+    recaps_by_index = {
+        r.index: r for r in bible.chapter_recaps if r.recap.strip()
+    }
+    for recap in new_recaps:
+        if recap.index not in recaps_by_index and recap.recap.strip():
+            recaps_by_index[recap.index] = ChapterRecap(
+                index=recap.index,
+                recap=recap.recap.strip(),
+            )
+    bible.chapter_recaps = [recaps_by_index[idx] for idx in sorted(recaps_by_index)]
+
+
+def backfill_missing_recaps(
+    client: genai.Client | None,
+    bible: StoryBible,
+    missing_chapters: list[dict],
+    model: str = MODEL,
+    provider: str = "gemini",
+    base_url: str | None = None,
+    service_tier: str = "standard",
+    source_lang: str = "zh",
+) -> tuple[list[ChapterRecap], tuple[int, int, int]]:
+    """Run a lightweight call to backfill missing chapter recaps."""
+    sys_inst = build_recap_backfill_instruction(source_lang)
+    batch_blob = "\n".join(f"{ch['title']}\n{ch['text']}" for ch in missing_chapters)
+    matched_chars = [
+        f"{c.zh.strip()}={c.en.strip()}"
+        for c in bible.characters
+        if c.zh.strip()
+        and (
+            c.zh.strip() in batch_blob
+            or any(a.strip() and a.strip() in batch_blob for a in c.aliases)
+        )
+    ]
+    parts: list[str] = []
+    if matched_chars:
+        parts.append("=== LOCKED CHARACTER NAMES ===")
+        parts.extend(matched_chars)
+        parts.append("")
+    parts.append("=== MISSING CHAPTERS TO SUMMARIZE ===")
+    parts.append(_format_chapters_prompt(missing_chapters))
+    prompt = "\n".join(parts)
+
+    if provider == "anthropic":
+        ant_client = llm_client.get_anthropic_client(base_url=base_url)
+        backfill, usage = llm_client.call_anthropic_json(
+            ant_client,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=prompt,
+            schema_cls=ChapterRecapBackfill,
+            thinking_level="LOW",
+        )
+        return backfill.chapter_recaps, _usage_to_tuple(usage)
+
+    if provider != "gemini":
+        oai_client = llm_client.get_openai_client(provider, base_url=base_url)
+        backfill, usage = llm_client.call_openai_json(
+            oai_client,
+            provider=provider,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=prompt,
+            schema_cls=ChapterRecapBackfill,
+            enable_thinking=False,
+        )
+        return backfill.chapter_recaps, _usage_to_tuple(usage)
+
+    assert client is not None
+    response = _generate_content_with_backoff(
+        client,
+        model=model,
+        contents=prompt,
+        config=_build_gemini_config(
+            service_tier=service_tier,
+            system_instruction=sys_inst,
+            temperature=0.2,
+            response_mime_type="application/json",
+            response_schema=ChapterRecapBackfill,
+            thinking_config=types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.LOW,
+            ),
+        ),
+    )
+
+    if isinstance(response.parsed, ChapterRecapBackfill):
+        backfill = response.parsed
+    elif response.text:
+        backfill = ChapterRecapBackfill.model_validate_json(response.text)
+    else:
+        raise RuntimeError("Model returned an empty ChapterRecapBackfill response.")
+
+    return backfill.chapter_recaps, _extract_tokens(response)
+
+
+def _save_recaps_cache(recaps: dict[int, str], cache_path: Path) -> None:
+    """Atomically save parallel recap checkpoint to a sidecar JSON file."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.with_suffix(cache_path.suffix + ".tmp")
+    payload = [
+        {"index": idx, "recap": recaps[idx]} for idx in sorted(recaps) if recaps[idx].strip()
+    ]
+    with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    os.replace(tmp_path, cache_path)
+
+
+def _load_recaps_cache(cache_path: Path) -> dict[int, str]:
+    """Load precomputed parallel recaps from sidecar JSON if readable."""
+    if not cache_path.is_file():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            return {}
+        return {
+            int(item["index"]): str(item["recap"]).strip()
+            for item in data
+            if isinstance(item, dict) and "index" in item and str(item.get("recap", "")).strip()
+        }
+    except Exception:
+        return {}
+
+
+def _generate_single_chapter_recap(
+    chapter: dict,
+    model: str,
+    provider: str,
+    base_url: str | None,
+    service_tier: str = "standard",
+    source_lang: str = "zh",
+) -> tuple[int, str, tuple[int, int, int]]:
+    """Generate a 2-sentence non-thinking recap for one chapter."""
+    idx = int(chapter["index"])
+    prompt = f"=== CHAPTER {idx}: {chapter['title']} ===\n{chapter['text']}"
+    sys_inst = build_single_recap_instruction(source_lang)
+
+    if provider == "anthropic":
+        ant_client = llm_client.get_anthropic_client(base_url=base_url)
+        text, usage = llm_client.call_anthropic_prose(
+            ant_client,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=prompt,
+        )
+        return idx, text.strip(), _usage_to_tuple(usage)
+
+    if provider != "gemini":
+        oai_client = llm_client.get_openai_client(provider, base_url=base_url)
+        text, usage = llm_client.call_openai_prose(
+            oai_client,
+            provider=provider,
+            model=model,
+            system_instruction=sys_inst,
+            prompt=prompt,
+            temperature=0.2,
+        )
+        return idx, text.strip(), _usage_to_tuple(usage)
+
+    client = _create_gemini_client(service_tier)
+    response = _generate_content_with_backoff(
+        client,
+        model=model,
+        contents=prompt,
+        config=_build_gemini_config(
+            service_tier=service_tier,
+            system_instruction=sys_inst,
+            temperature=0.2,
+            thinking_config=types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.LOW,
+            ),
+        ),
+    )
+    text = (response.text or "").strip()
+    if not text:
+        raise RuntimeError(f"Empty recap returned for chapter {idx}.")
+    return idx, text, _extract_tokens(response)
+
+
+def generate_parallel_recaps(
+    chapters: list[dict],
+    existing_recaps: dict[int, str],
+    cache_path: Path,
+    model: str,
+    provider: str,
+    base_url: str | None = None,
+    max_workers: int = 6,
+    service_tier: str = "standard",
+    source_lang: str = "zh",
+) -> tuple[dict[int, str], tuple[int, int, int]]:
+    """Run a fast concurrent non-thinking recap pass and checkpoint results."""
+    recaps = dict(existing_recaps)
+    missing = [ch for ch in chapters if int(ch["index"]) not in recaps]
+    if not missing:
+        return recaps, (0, 0, 0)
+
+    print(
+        f"Parallel recap pass: summarizing {len(missing)} chapter(s) "
+        f"with up to {min(max_workers, len(missing))} workers [model={model}]..."
+    )
+    in_tok = 0
+    out_tok = 0
+    thought_tok = 0
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(missing))) as executor:
+        futures = [
+            executor.submit(
+                _generate_single_chapter_recap,
+                ch,
+                model,
+                provider,
+                base_url,
+                service_tier,
+                source_lang,
+            )
+            for ch in missing
+        ]
+        for future in as_completed(futures):
+            idx, text, (c_in, c_out, c_thought) = future.result()
+            recaps[idx] = text
+            in_tok += c_in
+            out_tok += c_out
+            thought_tok += c_thought
+            _save_recaps_cache(recaps, cache_path)
+
+    return recaps, (in_tok, out_tok, thought_tok)
+
+
+def _compute_pass1_cost_usd(
+    in_tok: int,
+    out_tok: int,
+    thought_tok: int,
+    *,
+    provider: str = "gemini",
+    model: str | None = None,
+    service_tier: str = "standard",
+) -> float:
+    """Estimate Pass 1 USD cost using provider rates and Gemini Flex 50% discount."""
+    if provider == "local":
+        return 0.0
+    if provider == "deepseek":
+        return round(
+            (in_tok / 1_000_000) * llm_client.DEEPSEEK_INPUT_COST_PER_M
+            + ((out_tok + thought_tok) / 1_000_000) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M,
+            6,
+        )
+    if provider == "anthropic":
+        rates = llm_client.get_anthropic_pricing(model)
+        return round(
+            (in_tok / 1_000_000) * rates["input"]
+            + (out_tok / 1_000_000) * rates["output"],
+            6,
+        )
+    multiplier = FLEX_DISCOUNT if service_tier == "flex" else 1.0
+    return round(
+        multiplier
+        * (
+            (in_tok / 1_000_000) * GEMINI_INPUT_COST_PER_M
+            + ((out_tok + thought_tok) / 1_000_000) * GEMINI_OUTPUT_COST_PER_M
+        ),
+        6,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for Pass 1 Story Bible generation."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+    args = build_parser().parse_args(argv)
+    args.model = llm_client.resolve_model(args.provider, args.model)
+    if args.batch_size is None:
+        args.batch_size = 5 if args.provider == "local" else 50
+    parallel_recaps = (
+        (args.provider == "local")
+        if args.parallel_recaps is None
+        else bool(args.parallel_recaps)
+    )
+
+    if args.batch_size < 1:
+        print("FAIL: --batch-size must be >= 1.", file=sys.stderr)
+        return 1
+    if args.anchor_batch_size < 1:
+        print("FAIL: --anchor-batch-size must be >= 1.", file=sys.stderr)
+        return 1
+    if not str(args.model).strip():
+        print("FAIL: --model cannot be empty.", file=sys.stderr)
+        return 1
+
+    anchor_model: str | None = None
+    if args.anchor_model is not None:
+        anchor_model = args.anchor_model.strip()
+        if not anchor_model:
+            print("FAIL: --anchor-model cannot be empty.", file=sys.stderr)
+            return 1
+    effective_anchor_model = anchor_model if anchor_model is not None else args.model
+
+    data_dir = app_paths.get_data_dir()
+    data_env = data_dir / ".env"
+    if data_env.is_file():
+        load_dotenv(dotenv_path=data_env, override=False)
+    load_dotenv()
+    secret_store.load_secrets_into_env(data_dir, override=False)
+    env_error = llm_client.validate_provider_env(args.provider)
+    if env_error:
+        print(f"FAIL: {env_error}", file=sys.stderr)
+        return 1
+
+    try:
+        chapters = load_chapters(args.chapters)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+
+    source_lang = resolve_chapters_source_lang(chapters, args.source_lang)
+    lang_kw: dict[str, object] = (
+        {"source_lang": source_lang} if source_lang != "zh" else {}
+    )
+
+    combined_seed: dict | None = None
+    seed_prompt = ""
+    matched_seed: dict | None = None
+    seed_sources: list[dict] = []
+    raw_pack_arg = str(getattr(args, "glossary_pack", None) or "").strip()
+    if raw_pack_arg:
+        for pid in [p.strip() for p in raw_pack_arg.split(",") if p.strip()]:
+            try:
+                seed_sources.append(glossary_packs.get_glossary_pack(pid))
+            except KeyError as exc:
+                print(f"FAIL: {exc}", file=sys.stderr)
+                return 1
+    seed_file_arg: Path | None = getattr(args, "seed_glossary", None)
+    if seed_file_arg is not None:
+        try:
+            seed_sources.append(glossary_packs.load_glossary_file(seed_file_arg))
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            print(f"FAIL: {exc}", file=sys.stderr)
+            return 1
+    if seed_sources:
+        combined_seed = glossary_packs.combine_glossaries(seed_sources)
+        matched_seed = glossary_packs.filter_glossary_to_chapters(combined_seed, chapters)
+        seed_prompt = glossary_packs.format_seed_glossary_for_prompt(combined_seed)
+        print(
+            f"Pass 1 glossary seed active: "
+            f"{len(matched_seed.get('hierarchies', []))} matched hierarchy ladder(s), "
+            f"{len(matched_seed.get('lore_entries', []))} matched lore term(s), "
+            f"{len(matched_seed.get('characters', []))} matched character(s)."
+        )
+
+    out_path: Path = args.out
+    recaps_cache_path = out_path.with_name(f"{out_path.stem}_recaps.json")
+    bible: StoryBible | None = None
+    if args.resume and out_path.is_file():
+        try:
+            bible = StoryBible.model_validate_json(out_path.read_text(encoding="utf-8"))
+            print(
+                f"Resuming from checkpoint {out_path} "
+                f"({len(bible.chapter_recaps)} recaps covered)."
+            )
+        except Exception as exc:
+            print(
+                f"WARN: Ignoring unreadable checkpoint {out_path}: {exc}",
+                file=sys.stderr,
+            )
+            bible = None
+    elif not args.resume and recaps_cache_path.exists():
+        recaps_cache_path.unlink()
+
+    effective_service_tier = getattr(args, "service_tier", "standard")
+    if effective_service_tier != "standard" and args.provider != "gemini":
+        print(
+            f"WARNING: --service-tier {effective_service_tier} is only supported with --provider gemini; ignoring for --provider {args.provider}.",
+            file=sys.stderr,
+        )
+        effective_service_tier = "standard"
+
+    client = _create_gemini_client(effective_service_tier) if args.provider == "gemini" else None
+    first_batch_size = args.anchor_batch_size if anchor_model is not None else None
+    batches = chunk_chapters(
+        chapters, args.batch_size, first_batch_size=first_batch_size
+    )
+    if anchor_model is not None:
+        print(
+            f"Hybrid Pass 1 mode: anchor={effective_anchor_model} "
+            f"(Batch 1 size={args.anchor_batch_size}, collision, lint), "
+            f"worker={args.model} (delta batch size={args.batch_size}, backfill, recaps)"
+        )
+    delta_thinking_level = THINKING_LEVEL_MAP[args.delta_thinking]
+    in_tok = 0
+    out_tok = 0
+    thought_tok = 0
+    tokens_by_model: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    ran_any_batch = False
+    seed_modified = False
+
+    if bible is not None and matched_seed is not None:
+        merged_dict, seed_stats = glossary_packs.merge_glossary_into_bible(
+            bible.model_dump(), matched_seed, overwrite=False
+        )
+        bible = StoryBible.model_validate(merged_dict)
+        sanitize_story_bible(bible)
+        if (
+            seed_stats["added_characters"]
+            or seed_stats["added_tiers"]
+            or seed_stats["added_lore"]
+        ):
+            seed_modified = True
+
+    def _record_tokens(model_name: str, usage_tuple: tuple[int, int, int]) -> None:
+        nonlocal in_tok, out_tok, thought_tok
+        u_in, u_out, u_thought = usage_tuple
+        in_tok += u_in
+        out_tok += u_out
+        thought_tok += u_thought
+        bucket = tokens_by_model[model_name]
+        bucket[0] += u_in
+        bucket[1] += u_out
+        bucket[2] += u_thought
+
+    precomputed_recaps: dict[int, str] = {}
+    if parallel_recaps:
+        existing_recaps: dict[int, str] = {}
+        if args.resume:
+            existing_recaps.update(_load_recaps_cache(recaps_cache_path))
+        if bible is not None:
+            for r in bible.chapter_recaps:
+                if r.recap.strip():
+                    existing_recaps[r.index] = r.recap.strip()
+        pr_kwargs: dict[str, object] = {}
+        if effective_service_tier != "standard":
+            pr_kwargs["service_tier"] = effective_service_tier
+        precomputed_recaps, pr_tokens = generate_parallel_recaps(
+            chapters=chapters,
+            existing_recaps=existing_recaps,
+            cache_path=recaps_cache_path,
+            model=args.model,
+            provider=args.provider,
+            base_url=args.base_url,
+            **pr_kwargs,
+            **lang_kw,
+        )
+        _record_tokens(args.model, pr_tokens)
+
+    for batch_num, batch in enumerate(batches, start=1):
+        batch_indices = [int(ch["index"]) for ch in batch]
+        active_batch = batch
+        active_indices = batch_indices
+        if bible is not None:
+            covered_indices = {
+                r.index for r in bible.chapter_recaps if r.recap.strip()
+            }
+            if all(idx in covered_indices for idx in batch_indices):
+                print(
+                    f"Batch {batch_num}/{len(batches)} "
+                    f"(chapters {batch_indices[0]}..{batch_indices[-1]}): already covered, skipping."
+                )
+                continue
+            active_batch = [
+                ch for ch in batch if int(ch["index"]) not in covered_indices
+            ]
+            active_indices = [int(ch["index"]) for ch in active_batch]
+
+        if bible is None:
+            print(
+                f"Batch {batch_num}/{len(batches)} "
+                f"(chapters {active_indices[0]}..{active_indices[-1]}): "
+                f"extracting base Story Bible [model={effective_anchor_model}]..."
+            )
+            seed_kw: dict[str, object] = (
+                {"seed_glossary_prompt": seed_prompt} if seed_prompt else {}
+            )
+            if args.provider == "gemini" and not parallel_recaps:
+                if effective_service_tier != "standard" or lang_kw or seed_kw:
+                    bible, batch_tokens = extract_story_bible(
+                        client,
+                        active_batch,
+                        model=effective_anchor_model,
+                        **(
+                            {"service_tier": effective_service_tier}
+                            if effective_service_tier != "standard"
+                            else {}
+                        ),
+                        **lang_kw,
+                        **seed_kw,
+                    )
+                else:
+                    bible, batch_tokens = extract_story_bible(
+                        client, active_batch, model=effective_anchor_model
+                    )
+            else:
+                extra_kw = (
+                    {"service_tier": effective_service_tier}
+                    if effective_service_tier != "standard"
+                    else {}
+                )
+                bible, batch_tokens = extract_story_bible(
+                    client,
+                    active_batch,
+                    model=effective_anchor_model,
+                    provider=args.provider,
+                    base_url=args.base_url,
+                    skip_recaps=parallel_recaps,
+                    **extra_kw,
+                    **lang_kw,
+                    **seed_kw,
+                )
+            _record_tokens(effective_anchor_model, batch_tokens)
+            initial_recaps = list(bible.chapter_recaps)
+            bible.chapter_recaps = []
+            _merge_recaps(bible, initial_recaps)
+            sanitize_story_bible(bible)
+            if matched_seed is not None:
+                merged_dict, _seed_stats = glossary_packs.merge_glossary_into_bible(
+                    bible.model_dump(), matched_seed, overwrite=False
+                )
+                bible = StoryBible.model_validate(merged_dict)
+                sanitize_story_bible(bible)
+        else:
+            print(
+                f"Batch {batch_num}/{len(batches)} "
+                f"(chapters {active_indices[0]}..{active_indices[-1]}): "
+                f"extracting Story Bible delta [model={args.model}]..."
+            )
+            if args.provider == "gemini" and not parallel_recaps:
+                if effective_service_tier != "standard" or lang_kw:
+                    delta, batch_tokens = extract_story_bible_delta(
+                        client,
+                        bible,
+                        active_batch,
+                        model=args.model,
+                        thinking_level=delta_thinking_level,
+                        **(
+                            {"service_tier": effective_service_tier}
+                            if effective_service_tier != "standard"
+                            else {}
+                        ),
+                        **lang_kw,
+                    )
+                else:
+                    delta, batch_tokens = extract_story_bible_delta(
+                        client,
+                        bible,
+                        active_batch,
+                        model=args.model,
+                        thinking_level=delta_thinking_level,
+                    )
+            else:
+                extra_kw = (
+                    {"service_tier": effective_service_tier}
+                    if effective_service_tier != "standard"
+                    else {}
+                )
+                delta, batch_tokens = extract_story_bible_delta(
+                    client,
+                    bible,
+                    active_batch,
+                    model=args.model,
+                    thinking_level=delta_thinking_level,
+                    provider=args.provider,
+                    base_url=args.base_url,
+                    skip_recaps=parallel_recaps,
+                    **extra_kw,
+                    **lang_kw,
+                )
+            _record_tokens(args.model, batch_tokens)
+            bible = merge_story_bible_delta(bible, delta)
+
+        if parallel_recaps:
+            batch_precomputed = [
+                ChapterRecap(index=idx, recap=precomputed_recaps[idx])
+                for idx in active_indices
+                if idx in precomputed_recaps
+            ]
+            _merge_recaps(bible, batch_precomputed)
+
+        covered_after_batch = {
+            r.index for r in bible.chapter_recaps if r.recap.strip()
+        }
+        missing_indices = [
+            idx for idx in active_indices if idx not in covered_after_batch
+        ]
+        if missing_indices:
+            missing_set = set(missing_indices)
+            missing_chapters = [
+                ch for ch in active_batch if int(ch["index"]) in missing_set
+            ]
+            print(
+                f"Batch {batch_num}/{len(batches)}: backfilling "
+                f"{len(missing_chapters)} missing recap(s) {missing_indices} "
+                f"[model={args.model}]..."
+            )
+            if args.provider == "gemini":
+                if effective_service_tier != "standard" or lang_kw:
+                    backfilled, bf_tokens = backfill_missing_recaps(
+                        client,
+                        bible,
+                        missing_chapters,
+                        model=args.model,
+                        **(
+                            {"service_tier": effective_service_tier}
+                            if effective_service_tier != "standard"
+                            else {}
+                        ),
+                        **lang_kw,
+                    )
+                else:
+                    backfilled, bf_tokens = backfill_missing_recaps(
+                        client, bible, missing_chapters, model=args.model
+                    )
+            else:
+                backfilled, bf_tokens = backfill_missing_recaps(
+                    client,
+                    bible,
+                    missing_chapters,
+                    model=args.model,
+                    provider=args.provider,
+                    base_url=args.base_url,
+                    **lang_kw,
+                )
+            _merge_recaps(bible, backfilled)
+            _record_tokens(args.model, bf_tokens)
+
+        ran_any_batch = True
+        save_story_bible(bible, out_path)
+        print(
+            f"Checkpoint saved after batch {batch_num}/{len(batches)}: "
+            f"{len(bible.chapter_recaps)} recaps total."
+        )
+
+    assert bible is not None
+    collisions = find_collisions(bible)
+    detected_collisions = len(collisions)
+    resolved_collisions = 0
+    remaining_collisions = 0
+    needs_final_save = ran_any_batch or seed_modified or not out_path.is_file()
+
+    if collisions:
+        print(
+            f"Resolving {detected_collisions} terminology collision(s) "
+            f"[model={effective_anchor_model}]..."
+        )
+        if args.provider == "gemini":
+            if effective_service_tier != "standard" or lang_kw:
+                resolved_collisions, remaining_collisions, c_tokens = resolve_collisions(
+                    client,
+                    bible,
+                    collisions,
+                    model=effective_anchor_model,
+                    **(
+                        {"service_tier": effective_service_tier}
+                        if effective_service_tier != "standard"
+                        else {}
+                    ),
+                    **lang_kw,
+                )
+            else:
+                resolved_collisions, remaining_collisions, c_tokens = resolve_collisions(
+                    client, bible, collisions, model=effective_anchor_model
+                )
+        else:
+            resolved_collisions, remaining_collisions, c_tokens = resolve_collisions(
+                client,
+                bible,
+                collisions,
+                model=effective_anchor_model,
+                provider=args.provider,
+                base_url=args.base_url,
+                **lang_kw,
+            )
+        _record_tokens(effective_anchor_model, c_tokens)
+        needs_final_save = True
+
+    lint_stats = {"pruned_lore": 0, "pruned_aliases": 0, "refined_entries": 0}
+    ran_lint = False
+    if args.lint and (ran_any_batch or resolved_collisions > 0):
+        print(
+            f"Running Pass 1.5 Story Bible linter [model={effective_anchor_model}]..."
+        )
+        if args.provider == "gemini":
+            if effective_service_tier != "standard" or lang_kw:
+                lint_stats, l_tokens = lint_story_bible(
+                    client,
+                    bible,
+                    model=effective_anchor_model,
+                    **(
+                        {"service_tier": effective_service_tier}
+                        if effective_service_tier != "standard"
+                        else {}
+                    ),
+                    **lang_kw,
+                )
+            else:
+                lint_stats, l_tokens = lint_story_bible(
+                    client, bible, model=effective_anchor_model
+                )
+        else:
+            lint_stats, l_tokens = lint_story_bible(
+                client,
+                bible,
+                model=effective_anchor_model,
+                provider=args.provider,
+                base_url=args.base_url,
+                **lang_kw,
+            )
+        _record_tokens(effective_anchor_model, l_tokens)
+        ran_lint = True
+        if sum(lint_stats.values()) > 0:
+            needs_final_save = True
+
+    before_sanitize = bible.model_dump()
+    sanitize_story_bible(bible)
+    if bible.model_dump() != before_sanitize:
+        needs_final_save = True
+    if needs_final_save:
+        save_story_bible(bible, out_path)
+
+    if recaps_cache_path.exists():
+        all_chapter_indices = {int(ch["index"]) for ch in chapters}
+        covered_final = {r.index for r in bible.chapter_recaps if r.recap.strip()}
+        if all_chapter_indices <= covered_final:
+            recaps_cache_path.unlink()
+
+    tier_count = sum(len(ladder.tiers) for ladder in bible.hierarchies)
+    topics_str = ", ".join(bible.world_profile.discovered_topics) or "(none)"
+
+    print(f"Discovered topics: {topics_str}")
+    print(
+        f"Counts: characters={len(bible.characters)}, "
+        f"hierarchies={len(bible.hierarchies)} ({tier_count} tiers), "
+        f"lore_entries={len(bible.lore_entries)}, "
+        f"recaps={len(bible.chapter_recaps)}"
+    )
+    if remaining_collisions > 0:
+        print(
+            f"Collisions resolved: {resolved_collisions}/{detected_collisions} "
+            f"(remaining: {remaining_collisions})"
+        )
+    else:
+        print(f"Collisions resolved: {resolved_collisions}/{detected_collisions}")
+    if ran_lint:
+        print(
+            f"Linter: pruned_lore={lint_stats['pruned_lore']}, "
+            f"pruned_aliases={lint_stats['pruned_aliases']}, "
+            f"refined_entries={lint_stats['refined_entries']}"
+        )
+    elif not args.lint:
+        print("Linter: skipped (--no-lint)")
+    print(f"Tokens: input={in_tok}, output={out_tok}, thought={thought_tok}")
+    if tokens_by_model:
+        est_cost = sum(
+            _compute_pass1_cost_usd(
+                m_in,
+                m_out,
+                m_thought,
+                provider=args.provider,
+                model=m_name,
+                service_tier=effective_service_tier,
+            )
+            for m_name, (m_in, m_out, m_thought) in tokens_by_model.items()
+        )
+    else:
+        est_cost = _compute_pass1_cost_usd(
+            in_tok,
+            out_tok,
+            thought_tok,
+            provider=args.provider,
+            model=args.model,
+            service_tier=effective_service_tier,
+        )
+    tier_suffix = (
+        f", service_tier={effective_service_tier}"
+        if args.provider == "gemini" and effective_service_tier != "standard"
+        else ""
+    )
+    print(f"Estimated cost: ${est_cost:.4f} USD (provider={args.provider}{tier_suffix})")
+    if anchor_model is not None and tokens_by_model:
+        for m_name, (m_in, m_out, m_thought) in tokens_by_model.items():
+            if m_name == effective_anchor_model and m_name == args.model:
+                role = "anchor+worker"
+            elif m_name == effective_anchor_model:
+                role = "anchor"
+            else:
+                role = "worker"
+            print(
+                f"  Tokens [{role}: {m_name}]: "
+                f"input={m_in}, output={m_out}, thought={m_thought}"
+            )
+    print(f"Saved to: {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

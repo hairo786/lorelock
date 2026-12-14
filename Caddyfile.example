@@ -1,0 +1,18 @@
+# Example Caddy reverse-proxy configuration for automatic Let's Encrypt HTTPS.
+# Replace `lorelock.example.com` with your real domain name before launching
+# `docker compose --profile https up -d`.
+
+lorelock.example.com {
+	encode gzip zstd
+
+	reverse_proxy lorelock:8765 {
+		# Disable response buffering so SSE job & collaboration streams arrive in real time
+		flush_interval -1
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+		# Strip client-supplied SSO proxy headers so only Caddy/Tailscale can assert them
+		header_up -Tailscale-User-Login
+		header_up -Tailscale-User-Name
+		header_up -Remote-User
+	}
+}

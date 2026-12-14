@@ -1,0 +1,39 @@
+LoreLock Studio v1.0.0 — Third-Party Software Notices
+======================================================
+
+LoreLock Studio is licensed under the MIT License (see LICENSE).
+The standalone Windows package bundles Python and the following open-source libraries:
+
+1. CPython (Python 3.12)
+   License: Python Software Foundation License Version 2 (PSF-2.0)
+
+2. google-genai
+   License: Apache License 2.0
+
+3. openai
+   License: Apache License 2.0
+
+4. anthropic
+   License: MIT License
+
+5. pydantic / pydantic-core
+   License: MIT License
+
+6. python-dotenv
+   License: BSD-3-Clause License
+
+7. beautifulsoup4 / soupsieve
+   License: MIT License
+
+8. requests / urllib3 / idna / charset-normalizer
+   License: Apache-2.0 / MIT / BSD-3-Clause
+
+9. certifi
+   License: Mozilla Public License 2.0 (MPL-2.0)
+
+10. pypdf
+    License: BSD-3-Clause License
+
+Optional Dependencies (not bundled by default):
+- edge-tts: GNU Lesser General Public License v3.0 (LGPL-3.0).
+  Optional neural TTS backend when installed separately via `pip install edge-tts`.

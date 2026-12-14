@@ -1,0 +1,24 @@
+# Secrets & environment
+.env
+
+# Python virtual environment & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+
+# Personal book catalog & local workspace data (never commit)
+catalog.json
+catalog.json.bak
+raw/
+work/
+library/
+tools/
+
+# Logs & OS artifacts
+debug.log
+*.log
+.DS_Store
+
+# PyInstaller build artifacts
+build/
+dist/

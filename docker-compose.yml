@@ -1,0 +1,48 @@
+services:
+  lorelock:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lorelock-studio
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"
+    env_file:
+      - .env
+    volumes:
+      - ./raw:/app/raw
+      - ./work:/app/work
+      - ./library:/app/library
+    command:
+      [
+        "python",
+        "-m",
+        "src.cli",
+        "serve",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8765",
+        "--require-auth",
+        "--trust-proxy"
+      ]
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: lorelock-caddy
+    restart: unless-stopped
+    profiles:
+      - https
+    depends_on:
+      - lorelock
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

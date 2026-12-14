@@ -1,0 +1,939 @@
+"""Shared multi-provider LLM client helpers (Gemini, DeepSeek, local OpenAI-compatible, Anthropic)."""
+
+import json
+import os
+import random
+import re
+import threading
+import time
+from typing import Any, TypeVar
+
+import anthropic
+from anthropic import Anthropic
+import openai
+from openai import OpenAI
+from pydantic import BaseModel, ValidationError
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover - httpx ships with openai, fallback stays float
+    httpx = None  # type: ignore[assignment]
+
+PROVIDERS = ("gemini", "deepseek", "local", "anthropic")
+
+DEFAULT_MODELS: dict[str, str] = {
+    "gemini": "gemini-3.8-flash",
+    "deepseek": "deepseek-flash",
+    "local": "qwen3.5-9b",
+    "anthropic": "claude-sonnet-5-5",
+}
+
+DEFAULT_BASE_URLS: dict[str, str] = {
+    "deepseek": "https://api.deepseek.com",
+    "local": "http://127.0.0.1:8080/v1",
+}
+
+DEEPSEEK_INPUT_COST_PER_M = 0.15
+DEEPSEEK_CACHED_INPUT_COST_PER_M = 0.003
+DEEPSEEK_OUTPUT_COST_PER_M = 0.60
+
+ANTHROPIC_PROSE_MAX_TOKENS = 8192
+ANTHROPIC_JSON_MAX_TOKENS = 32768
+ANTHROPIC_STREAMING_TOKEN_THRESHOLD = 16384
+ANTHROPIC_JSON_RETRY_MAX_TOKENS = 65536
+MAX_ANTHROPIC_TRUNCATION_RETRIES = 2
+
+ANTHROPIC_EFFORT_MAP: dict[str, str] = {
+    "LOW": "low",
+    "MEDIUM": "medium",
+    "HIGH": "high",
+}
+ANTHROPIC_EFFORT_STEP_DOWN: dict[str, str] = {
+    "high": "medium",
+    "medium": "low",
+    "low": "low",
+}
+
+ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
+    "claude-haiku-5-5": {
+        "input": 0.10,
+        "output": 0.50,
+        "batch_input": 0.05,
+        "batch_output": 0.25,
+        "cache_write": 0.125,
+        "batch_cache_write": 0.0625,
+        "cache_read": 0.01,
+        "batch_cache_read": 0.005,
+    },
+    "claude-sonnet-5-5": {
+        "input": 2.00,
+        "output": 10.00,
+        "batch_input": 1.00,
+        "batch_output": 5.00,
+        "cache_write": 2.50,
+        "batch_cache_write": 1.25,
+        "cache_read": 0.10,
+        "batch_cache_read": 0.05,
+    },
+    "claude-opus-5-5": {
+        "input": 4.00,
+        "output": 20.00,
+        "batch_input": 2.00,
+        "batch_output": 10.00,
+        "cache_write": 5.00,
+        "batch_cache_write": 2.50,
+        "cache_read": 0.40,
+        "batch_cache_read": 0.20,
+    },
+}
+
+MAX_API_BACKOFF_ATTEMPTS = 5
+DEEPSEEK_REQUEST_TIMEOUT_SECONDS = 150.0
+LOCAL_REQUEST_TIMEOUT_SECONDS = 600.0
+OPENAI_CONNECT_TIMEOUT_SECONDS = 15.0
+OPENAI_SDK_MAX_RETRIES = 1
+
+THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+FENCE_START_RE = re.compile(r"^```[a-zA-Z0-9_-]*\n")
+FENCE_END_RE = re.compile(r"\n```$")
+
+T = TypeVar("T", bound=BaseModel)
+
+_thread_local = threading.local()
+
+
+def resolve_model(provider: str, model: str | None) -> str:
+    """Resolve explicit --model or provider default."""
+    if model is not None and str(model).strip():
+        return str(model).strip()
+    if provider not in DEFAULT_MODELS:
+        raise ValueError(f"Unsupported provider: {provider}")
+    return DEFAULT_MODELS[provider]
+
+
+def resolve_base_url(provider: str, base_url: str | None) -> str | None:
+    """Resolve explicit --base-url or provider default for OpenAI-compatible backends."""
+    if base_url is not None and str(base_url).strip():
+        return str(base_url).strip()
+    return DEFAULT_BASE_URLS.get(provider)
+
+
+def validate_provider_env(provider: str) -> str | None:
+    """Return an error string if required API key env var is missing, else None."""
+    if provider == "gemini":
+        if not os.getenv("GEMINI_API_KEY"):
+            return "GEMINI_API_KEY is missing. Set it in .env or environment variables."
+    elif provider == "deepseek":
+        if not os.getenv("DEEPSEEK_API_KEY"):
+            return "DEEPSEEK_API_KEY is missing. Set it in .env or environment variables."
+    elif provider == "anthropic":
+        if not os.getenv("ANTHROPIC_API_KEY"):
+            return "ANTHROPIC_API_KEY is missing. Set it in .env or environment variables."
+    elif provider == "local":
+        return None
+    else:
+        return f"Unsupported provider: {provider}"
+    return None
+
+
+def resolve_openai_timeout(provider: str) -> Any:
+    """Resolve per-request HTTP timeout for DeepSeek vs. local OpenAI-compatible endpoints."""
+    default_s = (
+        DEEPSEEK_REQUEST_TIMEOUT_SECONDS
+        if provider == "deepseek"
+        else LOCAL_REQUEST_TIMEOUT_SECONDS
+    )
+    raw_override = os.getenv("LORELOCK_OPENAI_TIMEOUT_SECONDS", "").strip()
+    read_s = default_s
+    if raw_override:
+        try:
+            parsed = float(raw_override)
+            if parsed > 0:
+                read_s = parsed
+        except ValueError:
+            pass
+    if httpx is not None:
+        return httpx.Timeout(
+            timeout=read_s,
+            connect=min(OPENAI_CONNECT_TIMEOUT_SECONDS, read_s),
+        )
+    return float(read_s)
+
+
+def get_openai_client(
+    provider: str,
+    base_url: str | None = None,
+    api_key: str | None = None,
+) -> OpenAI:
+    """Return a thread-local cached OpenAI client for deepseek or local."""
+    resolved_url = resolve_base_url(provider, base_url)
+    if api_key is not None:
+        resolved_key = api_key
+    elif provider == "deepseek":
+        resolved_key = os.getenv("DEEPSEEK_API_KEY", "")
+    else:
+        resolved_key = os.getenv("LOCAL_API_KEY") or "local-no-key"
+
+    timeout_cfg = resolve_openai_timeout(provider)
+    timeout_key = float(getattr(timeout_cfg, "read", timeout_cfg) or 0.0)
+    cache: dict[tuple[str, str | None, str, float], OpenAI] = getattr(
+        _thread_local, "openai_clients", {}
+    )
+    cache_key = (provider, resolved_url, resolved_key, timeout_key)
+    client = cache.get(cache_key)
+    if client is None:
+        client = OpenAI(
+            api_key=resolved_key,
+            base_url=resolved_url,
+            timeout=timeout_cfg,
+            max_retries=OPENAI_SDK_MAX_RETRIES,
+        )
+        cache[cache_key] = client
+        _thread_local.openai_clients = cache
+    return client
+
+
+def _enforce_strict_schema_node(node: Any) -> Any:
+    """Recursively ensure OpenAI strict json_schema constraints on an object schema."""
+    if not isinstance(node, dict):
+        return node
+
+    if node.get("type") == "object" or "properties" in node:
+        props = node.get("properties")
+        if isinstance(props, dict):
+            node["required"] = list(props.keys())
+            for prop_schema in props.values():
+                _enforce_strict_schema_node(prop_schema)
+        node["additionalProperties"] = False
+
+    if "items" in node:
+        _enforce_strict_schema_node(node["items"])
+
+    for composite_key in ("anyOf", "oneOf", "allOf"):
+        variants = node.get(composite_key)
+        if isinstance(variants, list):
+            for variant in variants:
+                _enforce_strict_schema_node(variant)
+
+    for defs_key in ("$defs", "definitions"):
+        defs = node.get(defs_key)
+        if isinstance(defs, dict):
+            for def_schema in defs.values():
+                _enforce_strict_schema_node(def_schema)
+
+    return node
+
+
+def build_strict_json_schema(schema_cls: type[BaseModel]) -> dict[str, Any]:
+    """Build a Pydantic JSON schema normalized for OpenAI strict json_schema mode."""
+    schema = schema_cls.model_json_schema()
+    return _enforce_strict_schema_node(schema)
+
+
+def strip_thinking_and_fences(raw_text: str) -> str:
+    """Remove <think> blocks, normalize line endings, and strip outer markdown fences."""
+    text = THINK_TAG_RE.sub("", raw_text or "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if text.startswith("```"):
+        text = FENCE_START_RE.sub("", text, count=1)
+        text = FENCE_END_RE.sub("", text, count=1).strip()
+    return text
+
+
+def _read_field(obj: Any, *keys: str) -> Any:
+    """Read the first non-None attribute or dict key from obj."""
+    if obj is None:
+        return None
+    for key in keys:
+        if isinstance(obj, dict) and key in obj and obj[key] is not None:
+            return obj[key]
+        val = getattr(obj, key, None)
+        if val is not None:
+            return val
+    return None
+
+
+def extract_openai_usage(response: Any) -> dict[str, int]:
+    """Extract normalized token counts (input, output, thought, cached_input)."""
+    usage = _read_field(response, "usage")
+    if usage is None:
+        return {"input": 0, "output": 0, "thought": 0, "cached_input": 0}
+
+    prompt_tokens = int(_read_field(usage, "prompt_tokens") or 0)
+    completion_tokens = int(_read_field(usage, "completion_tokens") or 0)
+
+    comp_details = _read_field(usage, "completion_tokens_details")
+    thought_tokens = int(
+        _read_field(comp_details, "reasoning_tokens")
+        or _read_field(usage, "reasoning_tokens")
+        or 0
+    )
+
+    prompt_details = _read_field(usage, "prompt_tokens_details")
+    cached_tokens = int(
+        _read_field(prompt_details, "cached_tokens")
+        or _read_field(usage, "prompt_cache_hit_tokens")
+        or 0
+    )
+
+    return {
+        "input": prompt_tokens,
+        "output": completion_tokens,
+        "thought": thought_tokens,
+        "cached_input": cached_tokens,
+    }
+
+
+def _merge_usage(acc: dict[str, int], delta: dict[str, int]) -> dict[str, int]:
+    """Sum two usage dicts cleanly."""
+    merged = {
+        "input": acc.get("input", 0) + delta.get("input", 0),
+        "output": acc.get("output", 0) + delta.get("output", 0),
+        "thought": acc.get("thought", 0) + delta.get("thought", 0),
+        "cached_input": acc.get("cached_input", 0) + delta.get("cached_input", 0),
+    }
+    if "cache_write_input" in acc or "cache_write_input" in delta:
+        merged["cache_write_input"] = acc.get("cache_write_input", 0) + delta.get(
+            "cache_write_input", 0
+        )
+    return merged
+
+
+def _is_retryable_openai_error(exc: Exception) -> bool:
+    """Return True for transient 429/5xx or network/timeout errors."""
+    if isinstance(
+        exc,
+        (
+            openai.RateLimitError,
+            openai.APIConnectionError,
+            openai.APITimeoutError,
+            openai.InternalServerError,
+        ),
+    ):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and (status_code == 429 or status_code >= 500):
+        return True
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError))
+
+
+def _is_bad_request_error(exc: Exception) -> bool:
+    """Return True when an endpoint rejects optional parameters with HTTP 400."""
+    if isinstance(exc, openai.BadRequestError):
+        return True
+    return getattr(exc, "status_code", None) == 400
+
+
+def _create_chat_completion_with_backoff(
+    client: OpenAI, **kwargs: Any
+) -> Any:
+    """Call client.chat.completions.create with exponential backoff + jitter."""
+    for attempt in range(MAX_API_BACKOFF_ATTEMPTS + 1):
+        try:
+            return client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            if attempt >= MAX_API_BACKOFF_ATTEMPTS or not _is_retryable_openai_error(exc):
+                raise
+            delay = min(30.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+            print(
+                f"[API Retry {attempt + 1}/{MAX_API_BACKOFF_ATTEMPTS}] "
+                f"{type(exc).__name__} on {kwargs.get('model', 'model')} — retrying in {delay:.1f}s...",
+                flush=True,
+            )
+            time.sleep(delay)
+    raise RuntimeError("Exhausted API backoff attempts.")
+
+
+def _extract_choice_text(response: Any) -> str:
+    """Extract assistant message content from an OpenAI chat completion response."""
+    choices = getattr(response, "choices", None) or []
+    if not choices:
+        return ""
+    message = getattr(choices[0], "message", None)
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif hasattr(item, "text"):
+                parts.append(str(item.text))
+        return "".join(parts)
+    return ""
+
+
+def call_openai_json(
+    client: OpenAI,
+    *,
+    provider: str,
+    model: str,
+    system_instruction: str,
+    prompt: str,
+    schema_cls: type[T],
+    enable_thinking: bool | None = None,
+    temperature: float = 0.2,
+) -> tuple[T, dict[str, int]]:
+    """Call an OpenAI-compatible endpoint expecting Pydantic-validated structured JSON."""
+    schema = build_strict_json_schema(schema_cls)
+    response_format: dict[str, Any] = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": schema_cls.__name__,
+            "schema": schema,
+            "strict": True,
+        },
+    }
+
+    if provider == "local":
+        use_thinking = True if enable_thinking is None else bool(enable_thinking)
+    else:
+        use_thinking = False if enable_thinking is None else bool(enable_thinking)
+
+    def _run_once(
+        think_flag: bool,
+        use_extra_body: bool = True,
+        use_json_object_fallback: bool = False,
+    ) -> tuple[str, dict[str, int]]:
+        sys_msg = system_instruction
+        fmt = response_format
+        if use_json_object_fallback:
+            fmt = {"type": "json_object"}
+            sys_msg = (
+                f"{system_instruction}\n\n"
+                f"Return ONLY valid JSON matching this schema:\n"
+                f"{json.dumps(schema, ensure_ascii=False)}"
+            )
+
+        req: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": temperature,
+            "response_format": fmt,
+        }
+        if use_extra_body:
+            if provider == "local":
+                req["extra_body"] = {
+                    "chat_template_kwargs": {"enable_thinking": think_flag}
+                }
+            elif provider == "deepseek":
+                req["extra_body"] = {
+                    "thinking": {"type": "enabled" if think_flag else "disabled"}
+                }
+
+        try:
+            resp = _create_chat_completion_with_backoff(client, **req)
+        except Exception as exc:
+            if _is_bad_request_error(exc):
+                if use_extra_body and provider == "deepseek":
+                    return _run_once(
+                        think_flag,
+                        use_extra_body=False,
+                        use_json_object_fallback=use_json_object_fallback,
+                    )
+                if not use_json_object_fallback:
+                    return _run_once(
+                        think_flag,
+                        use_extra_body=use_extra_body,
+                        use_json_object_fallback=True,
+                    )
+            raise
+
+        raw_text = _extract_choice_text(resp)
+        return strip_thinking_and_fences(raw_text), extract_openai_usage(resp)
+
+    total_usage = {"input": 0, "output": 0, "thought": 0, "cached_input": 0}
+    cleaned_text, usage1 = _run_once(use_thinking)
+    total_usage = _merge_usage(total_usage, usage1)
+
+    try:
+        if not cleaned_text:
+            raise ValueError("Model returned an empty JSON response.")
+        parsed = schema_cls.model_validate_json(cleaned_text)
+        return parsed, total_usage
+    except (ValidationError, ValueError) as first_err:
+        if provider == "local" and use_thinking:
+            cleaned_retry, usage2 = _run_once(False)
+            total_usage = _merge_usage(total_usage, usage2)
+            if not cleaned_retry:
+                raise RuntimeError(
+                    "Model returned an empty JSON response on non-thinking retry."
+                ) from first_err
+            parsed_retry = schema_cls.model_validate_json(cleaned_retry)
+            return parsed_retry, total_usage
+        raise
+
+
+def call_openai_prose(
+    client: OpenAI,
+    *,
+    provider: str,
+    model: str,
+    system_instruction: str,
+    prompt: str,
+    temperature: float | None = None,
+) -> tuple[str, dict[str, int]]:
+    """Call an OpenAI-compatible endpoint for non-thinking prose or recap generation."""
+
+    def _build_req(use_extra_body: bool) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        if temperature is not None:
+            req["temperature"] = temperature
+        if use_extra_body:
+            if provider == "local":
+                req["extra_body"] = {
+                    "chat_template_kwargs": {"enable_thinking": False}
+                }
+            elif provider == "deepseek":
+                req["extra_body"] = {"thinking": {"type": "disabled"}}
+        return req
+
+    try:
+        resp = _create_chat_completion_with_backoff(client, **_build_req(True))
+    except Exception as exc:
+        if provider == "deepseek" and _is_bad_request_error(exc):
+            resp = _create_chat_completion_with_backoff(client, **_build_req(False))
+        else:
+            raise
+
+    text = strip_thinking_and_fences(_extract_choice_text(resp))
+    if not text:
+        raise RuntimeError("Model returned an empty prose response.")
+    return text, extract_openai_usage(resp)
+
+
+ANTHROPIC_CONTENT_FILTER_MARKERS = (
+    "content filtering policy",
+    "blocked by content",
+    "output blocked",
+)
+
+
+def _collect_error_text(obj: Any, *, _depth: int = 0) -> str:
+    """Recursively collect error text from exceptions, dicts, and SDK error objects."""
+    if obj is None or _depth > 4:
+        return ""
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, dict):
+        parts = [_collect_error_text(v, _depth=_depth + 1) for v in obj.values()]
+        return " ".join(p for p in parts if p)
+    parts: list[str] = []
+    for attr in ("message", "api_message", "body", "error"):
+        val = getattr(obj, attr, None)
+        if val is not None and val is not obj:
+            text = _collect_error_text(val, _depth=_depth + 1)
+            if text:
+                parts.append(text)
+    raw_str = str(obj)
+    if raw_str:
+        parts.append(raw_str)
+    return " ".join(parts)
+
+
+def is_anthropic_content_filter_message(obj: Any) -> bool:
+    """Return True if an Anthropic error payload or message indicates a content-filter block."""
+    lower = _collect_error_text(obj).lower()
+    return any(marker in lower for marker in ANTHROPIC_CONTENT_FILTER_MARKERS)
+
+
+def is_anthropic_content_filter_error(exc: Exception) -> bool:
+    """Return True when an HTTP 400 / BadRequestError is an Anthropic content-filter block."""
+    is_400 = isinstance(exc, anthropic.BadRequestError) or getattr(exc, "status_code", None) == 400
+    if not is_400:
+        return False
+    return is_anthropic_content_filter_message(exc)
+
+
+class AnthropicRefusalError(RuntimeError):
+    """Raised when Claude refuses via stop_reason == 'refusal' or HTTP 400 content filter."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: dict[str, int] | None = None,
+        text: str = "",
+        reason: str = "stop_reason='refusal'",
+    ) -> None:
+        super().__init__(message)
+        self.usage = dict(
+            usage
+            or {
+                "input": 0,
+                "output": 0,
+                "thought": 0,
+                "cached_input": 0,
+            }
+        )
+        self.text = text
+        self.reason = reason
+
+
+def get_anthropic_pricing(model: str | None) -> dict[str, float]:
+    """Return per-1M-token USD pricing for a Claude 5.5 model family."""
+    lower = (model or "").lower()
+    if "haiku" in lower:
+        return ANTHROPIC_PRICING["claude-haiku-5-5"]
+    if "opus" in lower:
+        return ANTHROPIC_PRICING["claude-opus-5-5"]
+    return ANTHROPIC_PRICING["claude-sonnet-5-5"]
+
+
+def get_anthropic_client(
+    api_key: str | None = None,
+    base_url: str | None = None,
+) -> Anthropic:
+    """Return a thread-local cached native Anthropic client."""
+    resolved_key = api_key if api_key is not None else os.getenv("ANTHROPIC_API_KEY", "")
+    resolved_url = str(base_url).strip() if base_url and str(base_url).strip() else None
+
+    cache: dict[tuple[str, str | None], Anthropic] = getattr(
+        _thread_local, "anthropic_clients", {}
+    )
+    cache_key = (resolved_key, resolved_url)
+    client = cache.get(cache_key)
+    if client is None:
+        kwargs: dict[str, Any] = {"api_key": resolved_key}
+        if resolved_url is not None:
+            kwargs["base_url"] = resolved_url
+        client = Anthropic(**kwargs)
+        cache[cache_key] = client
+        _thread_local.anthropic_clients = cache
+    return client
+
+
+def build_anthropic_system_blocks(
+    system_instruction: str,
+    cached_context: str | None = None,
+) -> list[dict[str, Any]]:
+    """Wrap static system instructions (and optional per-book reference) in ephemeral Prompt Caching blocks."""
+    extra = str(cached_context or "").strip()
+    if not extra:
+        return [
+            {
+                "type": "text",
+                "text": system_instruction,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+    return [
+        {"type": "text", "text": system_instruction},
+        {
+            "type": "text",
+            "text": extra,
+            "cache_control": {"type": "ephemeral"},
+        },
+    ]
+
+
+def build_anthropic_prose_params(
+    *,
+    model: str,
+    system_instruction: str,
+    prompt: str,
+    max_tokens: int = ANTHROPIC_PROSE_MAX_TOKENS,
+    cached_context: str | None = None,
+) -> dict[str, Any]:
+    """Build Claude 5.5 prose/recap request parameters without sampling or budget keys."""
+    params: dict[str, Any] = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "system": build_anthropic_system_blocks(
+            system_instruction, cached_context=cached_context
+        ),
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    lower = model.lower()
+    if "haiku" in lower:
+        params["thinking"] = {"type": "disabled"}
+    elif "opus" in lower:
+        params["output_config"] = {"effort": "low"}
+    else:
+        params["thinking"] = {"type": "between_tools"}
+    return params
+
+
+def extract_anthropic_text(response: Any) -> str:
+    """Join all content blocks with type == 'text', skipping leading thinking blocks."""
+    content = _read_field(response, "content") or []
+    parts: list[str] = []
+    for block in content:
+        if _read_field(block, "type") == "text":
+            block_text = _read_field(block, "text")
+            if block_text is not None:
+                parts.append(str(block_text))
+    return "".join(parts)
+
+
+def extract_anthropic_usage(response: Any) -> dict[str, int]:
+    """Normalize Anthropic usage into {input, output, thought, cached_input}."""
+    usage = _read_field(response, "usage")
+    if usage is None:
+        return {"input": 0, "output": 0, "thought": 0, "cached_input": 0}
+
+    raw_in = int(_read_field(usage, "input_tokens") or 0)
+    cache_read = int(_read_field(usage, "cache_read_input_tokens") or 0)
+    cache_write = int(_read_field(usage, "cache_creation_input_tokens") or 0)
+    out_tok = int(_read_field(usage, "output_tokens") or 0)
+
+    normalized: dict[str, int] = {
+        "input": raw_in + cache_write + cache_read,
+        "output": out_tok,
+        "thought": 0,
+        "cached_input": cache_read,
+    }
+    if cache_write > 0:
+        normalized["cache_write_input"] = cache_write
+    return normalized
+
+
+def _is_retryable_anthropic_error(exc: Exception) -> bool:
+    """Return True for transient Anthropic 429/529/5xx or network/timeout errors."""
+    if isinstance(exc, AnthropicRefusalError) or is_anthropic_content_filter_error(exc):
+        return False
+    if isinstance(
+        exc,
+        (
+            anthropic.RateLimitError,
+            anthropic.APIConnectionError,
+            anthropic.APITimeoutError,
+            anthropic.InternalServerError,
+        ),
+    ):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and (
+        status_code == 429 or status_code == 529 or status_code >= 500
+    ):
+        return True
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError))
+
+
+def _call_anthropic_with_backoff(fn: Any, **kwargs: Any) -> Any:
+    """Execute an Anthropic SDK call with exponential backoff + jitter."""
+    for attempt in range(MAX_API_BACKOFF_ATTEMPTS + 1):
+        try:
+            return fn(**kwargs)
+        except Exception as exc:
+            if is_anthropic_content_filter_error(exc):
+                raise AnthropicRefusalError(
+                    f"Anthropic request blocked by content filtering policy (HTTP 400): {exc}",
+                    reason="http_400_content_filter",
+                ) from exc
+            if attempt >= MAX_API_BACKOFF_ATTEMPTS or not _is_retryable_anthropic_error(exc):
+                raise
+            delay = min(30.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+            time.sleep(delay)
+    raise RuntimeError("Exhausted API backoff attempts.")
+
+
+def call_anthropic_prose(
+    client: Anthropic,
+    *,
+    model: str,
+    system_instruction: str,
+    prompt: str,
+    max_tokens: int = ANTHROPIC_PROSE_MAX_TOKENS,
+    cached_context: str | None = None,
+) -> tuple[str, dict[str, int]]:
+    """Call Claude 5.5 for prose translation, surgery, or recaps with Prompt Caching."""
+    params = build_anthropic_prose_params(
+        model=model,
+        system_instruction=system_instruction,
+        prompt=prompt,
+        max_tokens=max_tokens,
+        cached_context=cached_context,
+    )
+    try:
+        resp = _call_anthropic_with_backoff(client.messages.create, **params)
+    except Exception as exc:
+        if is_anthropic_content_filter_error(exc):
+            raise AnthropicRefusalError(
+                f"Anthropic prose request blocked by content filtering policy (HTTP 400): {exc}",
+                reason="http_400_content_filter",
+            ) from exc
+        raise
+    usage = extract_anthropic_usage(resp)
+    text = strip_thinking_and_fences(extract_anthropic_text(resp))
+
+    if _read_field(resp, "stop_reason") == "refusal":
+        raise AnthropicRefusalError(
+            "Anthropic prose request refused (stop_reason='refusal').",
+            usage=usage,
+            text=text,
+        )
+    if not text:
+        raise RuntimeError("Model returned an empty prose response.")
+    return text, usage
+
+
+def _resolve_anthropic_effort(thinking_level: Any) -> str | None:
+    """Map thinking_level ('LOW'/'MEDIUM'/'HIGH' or enum) to Anthropic effort string."""
+    if thinking_level is None:
+        return None
+    raw = thinking_level.value if hasattr(thinking_level, "value") else thinking_level
+    key = str(raw).strip().upper()
+    if not key:
+        return None
+    if key not in ANTHROPIC_EFFORT_MAP:
+        raise ValueError(f"Unsupported Anthropic thinking_level: {thinking_level!r}")
+    return ANTHROPIC_EFFORT_MAP[key]
+
+
+def _is_truncated_json_error(exc: Exception) -> bool:
+    """Return True when a JSON/ValidationError indicates truncated or EOF JSON."""
+    if isinstance(exc, json.JSONDecodeError):
+        return True
+    if isinstance(exc, ValidationError):
+        for err in exc.errors():
+            err_type = str(err.get("type", "")).lower()
+            err_msg = str(err.get("msg", "")).lower()
+            if err_type == "json_invalid" or any(
+                marker in err_msg for marker in ("eof", "unterminated", "truncated")
+            ):
+                return True
+    return False
+
+
+def call_anthropic_json(
+    client: Anthropic,
+    *,
+    model: str,
+    system_instruction: str,
+    prompt: str,
+    schema_cls: type[T],
+    max_tokens: int = ANTHROPIC_JSON_MAX_TOKENS,
+    thinking_level: str | Any | None = None,
+) -> tuple[T, dict[str, int]]:
+    """Call Claude 5.5 with adaptive thinking + structured JSON output + Prompt Caching."""
+    current_max_tokens = int(max_tokens)
+    current_effort = _resolve_anthropic_effort(thinking_level)
+    total_usage: dict[str, int] = {
+        "input": 0,
+        "output": 0,
+        "thought": 0,
+        "cached_input": 0,
+    }
+
+    def _advance_truncation_retry(retry_idx: int) -> None:
+        nonlocal current_max_tokens, current_effort
+        current_max_tokens = max(current_max_tokens, ANTHROPIC_JSON_RETRY_MAX_TOKENS)
+        if retry_idx >= 1:
+            current_effort = (
+                ANTHROPIC_EFFORT_STEP_DOWN.get(current_effort, "low")
+                if current_effort is not None
+                else "low"
+            )
+
+    def _dispatch_json_call(params: dict[str, Any]) -> Any:
+        stream_fn = getattr(client.messages, "stream", None)
+        if current_max_tokens > ANTHROPIC_STREAMING_TOKEN_THRESHOLD and callable(stream_fn):
+            def _run_stream(**kw: Any) -> Any:
+                with stream_fn(**kw) as stream:
+                    return stream.get_final_message()
+
+            return _call_anthropic_with_backoff(
+                _run_stream,
+                output_format=schema_cls,
+                **params,
+            )
+
+        parse_fn = getattr(client.messages, "parse", None)
+        if callable(parse_fn):
+            return _call_anthropic_with_backoff(
+                parse_fn,
+                output_format=schema_cls,
+                **params,
+            )
+
+        schema = (
+            anthropic.transform_schema(schema_cls.model_json_schema())
+            if hasattr(anthropic, "transform_schema")
+            else build_strict_json_schema(schema_cls)
+        )
+        create_params = dict(params)
+        existing_cfg = dict(create_params.get("output_config") or {})
+        existing_cfg["format"] = {"type": "json_schema", "schema": schema}
+        create_params["output_config"] = existing_cfg
+        return _call_anthropic_with_backoff(
+            client.messages.create,
+            **create_params,
+        )
+
+    for retry_idx in range(MAX_ANTHROPIC_TRUNCATION_RETRIES + 1):
+        base_params: dict[str, Any] = {
+            "model": model,
+            "max_tokens": current_max_tokens,
+            "system": build_anthropic_system_blocks(system_instruction),
+            "messages": [{"role": "user", "content": prompt}],
+            "thinking": {"type": "adaptive"},
+        }
+        if current_effort is not None:
+            base_params["output_config"] = {"effort": current_effort}
+
+        try:
+            resp = _dispatch_json_call(base_params)
+            usage = extract_anthropic_usage(resp)
+            total_usage = _merge_usage(total_usage, usage)
+            raw_text = extract_anthropic_text(resp)
+            stop_reason = _read_field(resp, "stop_reason")
+
+            if stop_reason == "refusal":
+                raise AnthropicRefusalError(
+                    "Anthropic JSON request refused (stop_reason='refusal').",
+                    usage=total_usage,
+                    text=raw_text,
+                )
+
+            if stop_reason == "max_tokens":
+                if retry_idx < MAX_ANTHROPIC_TRUNCATION_RETRIES:
+                    _advance_truncation_retry(retry_idx)
+                    continue
+                raise RuntimeError(
+                    f"Anthropic JSON response truncated at max_tokens={current_max_tokens} "
+                    f"after {MAX_ANTHROPIC_TRUNCATION_RETRIES} retries."
+                )
+
+            parsed_output = getattr(resp, "parsed_output", None)
+            if isinstance(parsed_output, schema_cls):
+                return parsed_output, total_usage
+
+            cleaned = strip_thinking_and_fences(raw_text)
+            if not cleaned:
+                raise ValueError("Model returned an empty JSON response.")
+            return schema_cls.model_validate_json(cleaned), total_usage
+        except (ValidationError, json.JSONDecodeError) as exc:
+            if _is_truncated_json_error(exc) and retry_idx < MAX_ANTHROPIC_TRUNCATION_RETRIES:
+                _advance_truncation_retry(retry_idx)
+                continue
+            raise
+        except AnthropicRefusalError as exc:
+            if any(total_usage.values()) and not any(exc.usage.values()):
+                raise AnthropicRefusalError(
+                    str(exc),
+                    usage=total_usage,
+                    text=exc.text,
+                    reason=getattr(exc, "reason", "stop_reason='refusal'"),
+                ) from exc
+            raise
+        except Exception as exc:
+            if is_anthropic_content_filter_error(exc):
+                raise AnthropicRefusalError(
+                    f"Anthropic JSON request blocked by content filtering policy (HTTP 400): {exc}",
+                    usage=total_usage,
+                    reason="http_400_content_filter",
+                ) from exc
+            raise
+
+    raise RuntimeError("Exhausted Anthropic JSON truncation retries.")

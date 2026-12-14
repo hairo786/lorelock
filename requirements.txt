@@ -1,0 +1,10 @@
+google-genai
+pydantic
+python-dotenv
+openai
+anthropic
+beautifulsoup4
+requests
+pypdf
+# Optional neural TTS audiobook backend:
+# edge-tts

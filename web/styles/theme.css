@@ -1,0 +1,195 @@
+/* LoreLock Studio v3.0 — Editorial Theme System (Dark Ink default + Warm Parchment light) */
+
+:root {
+  color-scheme: dark;
+
+  /* Core Surfaces (Dark Ink) */
+  --bg-canvas: #0f1218;
+  --bg-surface: #171c26;
+  --bg-elevated: #222938;
+  --bg-hover: #2a3346;
+  --bg-input: #11151d;
+  --bg-terminal: #0a0d12;
+
+  /* Borders */
+  --border-subtle: rgba(232, 236, 244, 0.08);
+  --border-strong: rgba(232, 236, 244, 0.16);
+  --border-focus: rgba(212, 168, 83, 0.65);
+
+  /* Ink & Text */
+  --text-primary: #e8ecf4;
+  --text-secondary: #a4aec0;
+  --text-muted: #707b90;
+  --text-inverse: #0f1218;
+
+  /* Editorial Accents */
+  --accent-gold: #d4a853;
+  --accent-gold-hover: #e0b868;
+  --accent-gold-dim: rgba(212, 168, 83, 0.14);
+  --accent-blue: #5c9ce6;
+  --accent-blue-dim: rgba(92, 156, 230, 0.15);
+
+  /* Semantic Status */
+  --status-pass: #3fb97a;
+  --status-pass-dim: rgba(63, 185, 122, 0.15);
+  --status-fail: #e05d6f;
+  --status-fail-dim: rgba(224, 93, 111, 0.15);
+  --status-warn: #e5a93c;
+  --status-warn-dim: rgba(229, 169, 60, 0.15);
+  --status-muted-dim: rgba(164, 174, 192, 0.12);
+
+  /* Shadows */
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.38);
+  --shadow-lg: 0 18px 46px rgba(0, 0, 0, 0.56);
+
+  /* Radii & Spacing */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* Layout Dimensions */
+  --sidebar-width: 248px;
+  --sidebar-collapsed-width: 68px;
+  --topbar-height: 60px;
+
+  /* Offline Typography Stacks */
+  --font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-serif: "Charter", "Georgia", "Cambria", "Songti SC", "SimSun", serif;
+  --font-mono: "Cascadia Code", "Consolas", "SFMono-Regular", "Liberation Mono", monospace;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Core Surfaces (Warm Parchment) */
+  --bg-canvas: #f6f3ec;
+  --bg-surface: #fffdf8;
+  --bg-elevated: #efeae0;
+  --bg-hover: #e6dfd1;
+  --bg-input: #ffffff;
+  --bg-terminal: #171c26;
+
+  /* Borders */
+  --border-subtle: rgba(30, 36, 48, 0.09);
+  --border-strong: rgba(30, 36, 48, 0.18);
+  --border-focus: rgba(182, 127, 29, 0.65);
+
+  /* Ink & Text */
+  --text-primary: #1e2430;
+  --text-secondary: #4e586a;
+  --text-muted: #788296;
+  --text-inverse: #fffdf8;
+
+  /* Editorial Accents */
+  --accent-gold: #b67f1d;
+  --accent-gold-hover: #9e6b12;
+  --accent-gold-dim: rgba(182, 127, 29, 0.13);
+  --accent-blue: #2f6db8;
+  --accent-blue-dim: rgba(47, 109, 184, 0.12);
+
+  /* Semantic Status */
+  --status-pass: #238654;
+  --status-pass-dim: rgba(35, 134, 84, 0.13);
+  --status-fail: #c43b4d;
+  --status-fail-dim: rgba(196, 59, 77, 0.13);
+  --status-warn: #b57714;
+  --status-warn-dim: rgba(181, 119, 20, 0.14);
+  --status-muted-dim: rgba(78, 88, 106, 0.1);
+
+  /* Shadows */
+  --shadow-sm: 0 1px 3px rgba(30, 36, 48, 0.06);
+  --shadow-md: 0 6px 18px rgba(30, 36, 48, 0.08);
+  --shadow-lg: 0 18px 46px rgba(30, 36, 48, 0.16);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: var(--accent-blue);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+h1, h2, h3, h4 {
+  margin: 0;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.font-serif {
+  font-family: var(--font-serif);
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+.cjk {
+  font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+
+.text-muted { color: var(--text-muted); }
+.text-secondary { color: var(--text-secondary); }
+.text-gold { color: var(--accent-gold); }
+.text-blue { color: var(--accent-blue); }
+.text-pass { color: var(--status-pass); }
+.text-fail { color: var(--status-fail); }
+.text-warn { color: var(--status-warn); }
+
+.hidden {
+  display: none !important;
+}
+
+/* Custom Scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+::selection {
+  background: var(--accent-gold-dim);
+  color: var(--text-primary);
+}

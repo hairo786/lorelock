@@ -1,0 +1,1873 @@
+/**
+ * LoreLock Studio - Settings, API Keys & Anti-Calque Dictionary Editor View.
+ */
+
+import {
+  apiDelete,
+  apiGet,
+  apiPost,
+  apiPut,
+  escapeHtml,
+  showToast,
+} from "../api.js";
+
+const PROVIDER_CARDS = [
+  {
+    id: "gemini",
+    name: "Google Gemini",
+    envVar: "GEMINI_API_KEY",
+    description: "Powers gemini-3.8-flash and Gemini Batch / Flex translation & Pass 1 extraction.",
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic Claude",
+    envVar: "ANTHROPIC_API_KEY",
+    description: "Powers Claude Sonnet 5.5 anchor extraction, Haiku 5.5 translation, and Literary Escalation.",
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    envVar: "DEEPSEEK_API_KEY",
+    description: "Low-cost OpenAI-compatible translation and Subtext Scout backend.",
+  },
+  {
+    id: "openai",
+    name: "OpenAI (TTS Audiobooks)",
+    envVar: "OPENAI_API_KEY",
+    description: "Optional neural speech synthesis backend (gpt-4o-mini-tts / tts-1) for MP3 & M4B audiobooks.",
+  },
+];
+
+const CALQUE_LANGS = [
+  { id: "zh", label: "Chinese (ZH)", placeholderTerm: "画蛇添足", placeholderGuide: "overdo it / ruin by adding flourishes" },
+  { id: "ja", label: "Japanese (JA)", placeholderTerm: "仕方ない", placeholderGuide: "it can't be helped / had no choice" },
+  { id: "ko", label: "Korean (KO)", placeholderTerm: "상태창", placeholderGuide: "Status Window" },
+];
+
+function normalizeProvidersResponse(res) {
+  const providerStates = {
+    gemini: { configured: false, masked: "" },
+    anthropic: { configured: false, masked: "" },
+    deepseek: { configured: false, masked: "" },
+    openai: { configured: false, masked: "" },
+  };
+  const defaults = {
+    budget_cap_usd: 95.0,
+    default_provider: "anthropic",
+    default_service_tier: "standard",
+  };
+  const secretStorage = {
+    backend: String(res?.secret_storage?.backend || ""),
+    encrypted: Boolean(res?.secret_storage?.encrypted),
+  };
+
+  if (!res || typeof res !== "object") {
+    return { providerStates, defaults, secretStorage };
+  }
+
+  const rawProviders = res.providers || res;
+  if (Array.isArray(rawProviders)) {
+    for (const item of rawProviders) {
+      const id = String(item?.id || item?.provider || item?.name || "").toLowerCase();
+      if (providerStates[id]) {
+        providerStates[id] = {
+          configured: Boolean(item.configured ?? item.is_configured ?? item.masked),
+          masked: item.masked || item.masked_key || "",
+        };
+      }
+    }
+  } else if (rawProviders && typeof rawProviders === "object") {
+    for (const id of Object.keys(providerStates)) {
+      const entry = rawProviders[id] || rawProviders[id.toUpperCase()] || rawProviders[PROVIDER_CARDS.find((c) => c.id === id).envVar];
+      if (entry && typeof entry === "object") {
+        providerStates[id] = {
+          configured: Boolean(entry.configured ?? entry.is_configured ?? entry.masked),
+          masked: entry.masked || entry.masked_key || "",
+        };
+      } else if (typeof entry === "string" && entry) {
+        providerStates[id] = { configured: true, masked: entry };
+      }
+    }
+  }
+
+  const defSource = res.defaults || res.studio || res;
+  if (defSource.budget_cap_usd !== undefined && defSource.budget_cap_usd !== null) {
+    defaults.budget_cap_usd = Number(defSource.budget_cap_usd);
+  }
+  if (defSource.default_provider) {
+    defaults.default_provider = String(defSource.default_provider);
+  }
+  if (defSource.default_service_tier) {
+    defaults.default_service_tier = String(defSource.default_service_tier);
+  }
+
+  return { providerStates, defaults, secretStorage };
+}
+
+function normalizeCalquesResponse(res) {
+  if (res && typeof res === "object" && res.calques && typeof res.calques === "object" && !Array.isArray(res.calques)) {
+    return { wrapped: true, dict: { ...res.calques } };
+  }
+  if (res && typeof res === "object" && !Array.isArray(res)) {
+    return { wrapped: false, dict: { ...res } };
+  }
+  return { wrapped: false, dict: {} };
+}
+
+export async function render(container) {
+  let aborted = false;
+
+  let providerStates = {
+    gemini: { configured: false, masked: "" },
+    anthropic: { configured: false, masked: "" },
+    deepseek: { configured: false, masked: "" },
+    openai: { configured: false, masked: "" },
+  };
+  let defaults = {
+    budget_cap_usd: 95.0,
+    default_provider: "anthropic",
+    default_service_tier: "standard",
+  };
+  let secretStorage = { backend: "", encrypted: false };
+  const keyInputs = { gemini: "", anthropic: "", deepseek: "", openai: "" };
+  const keyVisible = { gemini: false, anthropic: false, deepseek: false, openai: false };
+
+  let activeCalqueLang = "zh";
+  let calquesWrapped = false;
+  let calqueEntries = []; // Array of { id, key, value }
+  let nextEntryId = 1;
+  let calqueSearch = "";
+  let calqueDirty = false;
+  let newIdiom = "";
+  let newGuidance = "";
+
+  // v5.0 Auth & RBAC state
+  let authStatus = { auth_enabled: false, has_users: false, needs_setup: true, authenticated: false, user: null };
+  let authUsers = [];
+  let workspacesList = [{ id: "default", name: "Default Workspace", book_count: 0, is_default: true }];
+  let newWorkspaceForm = { id: "", name: "" };
+  let authSetupForm = { username: "admin", display_name: "Studio Admin", password: "" };
+  let newUserForm = { username: "", display_name: "", password: "", role: "reader", workspace: "default" };
+  let tokenLabel = "OPDS / CLI Token";
+  let lastCreatedToken = "";
+  let lastResetTokenInfo = null;
+  let authBusy = false;
+
+  // v6.0 System, Security, Database & Offline state
+  let tlsState = null;
+  let tlsHostnamesInput = "";
+  let tlsBusy = false;
+  let oidcConfig = null;
+  let winSchedulerState = null;
+  let winSchedulerInterval = "60";
+  let winSchedulerBusy = false;
+  let dbStatus = null;
+  let dbSyncBusy = false;
+  let offlineStatus = null;
+  let offlineQueue = null;
+  let offlineBusy = false;
+
+  let activeSettingsTab = "ai"; // "ai" | "calques" | "system"
+  let calquesLoaded = false;
+  let calquesLoading = false;
+  let systemLoaded = false;
+  let systemLoading = false;
+
+  let savingProviderId = "";
+  let removingProviderId = "";
+  let savingDefaults = false;
+  let savingCalques = false;
+  let runningSmokeFor = "";
+
+  function getFilteredCalques() {
+    const q = calqueSearch.trim().toLowerCase();
+    if (!q) return calqueEntries;
+    return calqueEntries.filter(
+      (row) => row.key.toLowerCase().includes(q) || row.value.toLowerCase().includes(q)
+    );
+  }
+
+  function renderCalqueTable() {
+    const tbody = container.querySelector("#calque-table-body");
+    const countEl = container.querySelector("#calque-count");
+    const dirtyBadge = container.querySelector("#calque-dirty-badge");
+    if (dirtyBadge) {
+      dirtyBadge.style.display = calqueDirty ? "inline-flex" : "none";
+    }
+
+    const filtered = getFilteredCalques();
+    if (countEl) {
+      countEl.textContent = calqueSearch.trim()
+        ? `Showing ${filtered.length} of ${calqueEntries.length} rules`
+        : `${calqueEntries.length} rules`;
+    }
+    if (!tbody) return;
+
+    if (filtered.length === 0) {
+      tbody.innerHTML = `
+        <tr>
+          <td colspan="3" style="text-align:center; color:var(--text-muted, #94a3b8); padding:1rem;">
+            ${calqueEntries.length === 0 ? "No anti-calque rules defined yet." : "No rules match your search."}
+          </td>
+        </tr>
+      `;
+      return;
+    }
+
+    tbody.innerHTML = filtered
+      .map(
+        (row) => `
+          <tr data-calque-id="${row.id}">
+            <td style="width:28%; font-weight:600; vertical-align:middle;">
+              <input
+                type="text"
+                class="input calque-key-input"
+                data-entry-id="${row.id}"
+                value="${escapeHtml(row.key)}"
+                aria-label="Chinese idiom"
+                style="width:100%; font-weight:600;"
+              />
+            </td>
+            <td style="vertical-align:middle;">
+              <input
+                type="text"
+                class="input calque-value-input"
+                data-entry-id="${row.id}"
+                value="${escapeHtml(row.value)}"
+                aria-label="Natural English guidance"
+                style="width:100%;"
+              />
+            </td>
+            <td style="width:90px; text-align:right; vertical-align:middle;">
+              <button
+                class="btn btn-danger calque-delete-btn"
+                data-entry-id="${row.id}"
+                style="padding:0.3rem 0.65rem; font-size:0.8rem;"
+              >
+                Delete
+              </button>
+            </td>
+          </tr>
+        `
+      )
+      .join("");
+
+    tbody.querySelectorAll(".calque-key-input").forEach((input) => {
+      input.addEventListener("input", (e) => {
+        const id = Number(e.target.getAttribute("data-entry-id"));
+        const entry = calqueEntries.find((item) => item.id === id);
+        if (entry) {
+          entry.key = e.target.value;
+          markCalquesDirty();
+        }
+      });
+    });
+
+    tbody.querySelectorAll(".calque-value-input").forEach((input) => {
+      input.addEventListener("input", (e) => {
+        const id = Number(e.target.getAttribute("data-entry-id"));
+        const entry = calqueEntries.find((item) => item.id === id);
+        if (entry) {
+          entry.value = e.target.value;
+          markCalquesDirty();
+        }
+      });
+    });
+
+    tbody.querySelectorAll(".calque-delete-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = Number(btn.getAttribute("data-entry-id"));
+        calqueEntries = calqueEntries.filter((item) => item.id !== id);
+        calqueDirty = true;
+        renderCalqueTable();
+      });
+    });
+  }
+
+  function markCalquesDirty() {
+    calqueDirty = true;
+    const dirtyBadge = container.querySelector("#calque-dirty-badge");
+    if (dirtyBadge) dirtyBadge.style.display = "inline-flex";
+  }
+
+  async function saveProviderKey(providerId) {
+    const newKey = keyInputs[providerId].trim();
+    if (!newKey) {
+      showToast("Enter a new API key first — leaving blank keeps the existing key untouched.", "info");
+      return;
+    }
+
+    savingProviderId = providerId;
+    renderView();
+
+    try {
+      const payload = {
+        providers: {
+          [providerId]: newKey,
+        },
+        [providerId]: newKey,
+      };
+      const res = await apiPut("/api/settings/providers", payload);
+      if (aborted) return;
+
+      keyInputs[providerId] = "";
+      if (res && typeof res === "object") {
+        const normalized = normalizeProvidersResponse(res);
+        providerStates = normalized.providerStates;
+        secretStorage = normalized.secretStorage;
+      } else {
+        await reloadProviders();
+      }
+      showToast(`Saved ${providerId.toUpperCase()} API key.`, "success");
+    } catch (err) {
+      if (!aborted) {
+        showToast(`Failed to save ${providerId} key: ${err?.message || err}`, "error");
+      }
+    } finally {
+      if (!aborted) {
+        savingProviderId = "";
+        renderView();
+      }
+    }
+  }
+
+  async function removeProviderKey(providerId) {
+    if (removingProviderId || savingProviderId) return;
+    removingProviderId = providerId;
+    renderView();
+    try {
+      const res = await apiDelete(`/api/settings/providers/${encodeURIComponent(providerId)}`);
+      if (aborted) return;
+      keyInputs[providerId] = "";
+      if (res && typeof res === "object") {
+        const normalized = normalizeProvidersResponse(res);
+        providerStates = normalized.providerStates;
+        secretStorage = normalized.secretStorage;
+      }
+      const card = PROVIDER_CARDS.find((c) => c.id === providerId);
+      showToast(`Removed API key for ${card ? card.name : providerId.toUpperCase()}.`, "info");
+    } catch (err) {
+      if (!aborted) {
+        showToast(`Failed to remove ${providerId} key: ${err?.message || err}`, "error");
+      }
+    } finally {
+      if (!aborted) {
+        removingProviderId = "";
+        renderView();
+      }
+    }
+  }
+
+  async function saveStudioDefaults() {
+    savingDefaults = true;
+    renderView();
+
+    try {
+      const payload = {
+        budget_cap_usd: Math.max(0, Number(defaults.budget_cap_usd) || 0),
+        default_provider: defaults.default_provider,
+        default_service_tier: defaults.default_service_tier,
+      };
+      const res = await apiPut("/api/settings/providers", payload);
+      if (aborted) return;
+      if (res && typeof res === "object") {
+        const normalized = normalizeProvidersResponse(res);
+        providerStates = normalized.providerStates;
+        defaults = normalized.defaults;
+      }
+      showToast("Saved studio defaults.", "success");
+    } catch (err) {
+      if (!aborted) {
+        showToast(`Failed to save defaults: ${err?.message || err}`, "error");
+      }
+    } finally {
+      if (!aborted) {
+        savingDefaults = false;
+        renderView();
+      }
+    }
+  }
+
+  async function runSmokeTest(providerId) {
+    if (runningSmokeFor) return;
+    runningSmokeFor = providerId;
+    renderView();
+
+    try {
+      const res = await apiPost("/api/jobs", {
+        type: "smoke",
+        provider: providerId,
+      });
+      if (aborted) return;
+      const jobId = res?.id || res?.job_id || res?.job?.id;
+      showToast(`Started ${providerId} smoke test.`, "success");
+      if (jobId) {
+        window.location.hash = `#/jobs/${encodeURIComponent(jobId)}`;
+      }
+    } catch (err) {
+      if (!aborted) {
+        showToast(`Smoke test failed to launch: ${err?.message || err}`, "error");
+      }
+    } finally {
+      if (!aborted) {
+        runningSmokeFor = "";
+        renderView();
+      }
+    }
+  }
+
+  async function saveAllCalques() {
+    const dict = {};
+    for (const row of calqueEntries) {
+      const k = row.key.trim();
+      const v = row.value.trim();
+      if (!k) {
+        showToast("All anti-calque rules must have a non-empty Chinese idiom key.", "warning");
+        return;
+      }
+      if (!v) {
+        showToast(`Guidance for "${k}" cannot be empty.`, "warning");
+        return;
+      }
+      if (Object.prototype.hasOwnProperty.call(dict, k)) {
+        showToast(`Duplicate idiom key "${k}" found. Please keep keys unique.`, "warning");
+        return;
+      }
+      dict[k] = v;
+    }
+
+    savingCalques = true;
+    renderView();
+
+    try {
+      const payload = calquesWrapped ? { calques: dict } : dict;
+      const res = await apiPut(`/api/calques?lang=${encodeURIComponent(activeCalqueLang)}`, payload);
+      if (aborted) return;
+      if (res && typeof res === "object" && Object.keys(res).length > 0) {
+        const parsed = normalizeCalquesResponse(res);
+        calquesWrapped = parsed.wrapped;
+        calqueEntries = Object.entries(parsed.dict).map(([key, value]) => ({
+          id: nextEntryId++,
+          key,
+          value: String(value ?? ""),
+        }));
+      }
+      calqueDirty = false;
+      showToast(`Saved ${Object.keys(dict).length} ${activeCalqueLang.toUpperCase()} anti-calque rules.`, "success");
+    } catch (err) {
+      if (!aborted) {
+        showToast(`Failed to save calques: ${err?.message || err}`, "error");
+      }
+    } finally {
+      if (!aborted) {
+        savingCalques = false;
+        renderView();
+      }
+    }
+  }
+
+  async function reloadProviders() {
+    const res = await apiGet("/api/settings/providers");
+    if (aborted) return;
+    const parsed = normalizeProvidersResponse(res);
+    providerStates = parsed.providerStates;
+    defaults = parsed.defaults;
+  }
+
+  async function loadCalquesForLang(lang) {
+    activeCalqueLang = lang;
+    calqueDirty = false;
+    try {
+      const calquesRes = await apiGet(`/api/calques?lang=${encodeURIComponent(lang)}`);
+      if (aborted) return;
+      const parsedCalques = normalizeCalquesResponse(calquesRes);
+      calquesWrapped = parsedCalques.wrapped;
+      calqueEntries = Object.entries(parsedCalques.dict).map(([key, value]) => ({
+        id: nextEntryId++,
+        key,
+        value: String(value ?? ""),
+      }));
+    } catch (err) {
+      if (!aborted) showToast(`Failed to load ${lang.toUpperCase()} calques: ${err?.message || err}`, "error");
+    }
+    renderView();
+  }
+
+  async function reloadAuthState() {
+    try {
+      const [st, wsRes] = await Promise.all([
+        apiGet("/api/auth/status"),
+        apiGet("/api/workspaces").catch(() => null),
+      ]);
+      if (aborted) return;
+      authStatus = st || authStatus;
+      if (wsRes && Array.isArray(wsRes.workspaces)) {
+        workspacesList = wsRes.workspaces;
+      }
+      if (!authStatus.auth_enabled || authStatus.user?.role === "admin") {
+        try {
+          const uRes = await apiGet("/api/auth/users");
+          if (!aborted) authUsers = Array.isArray(uRes?.users) ? uRes.users : [];
+        } catch {
+          authUsers = [];
+        }
+      } else {
+        authUsers = [];
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function settleResult(settled) {
+    if (settled.status === "fulfilled") {
+      return settled.value ?? {};
+    }
+    return {
+      _error: settled.reason?.message || "Unavailable",
+      _status: settled.reason?.status || 0,
+    };
+  }
+
+  async function loadV6SystemData() {
+    const [oidcRes] = await Promise.allSettled([
+      apiGet("/api/auth/oidc/config"),
+    ]);
+    if (aborted) return;
+    oidcConfig = settleResult(oidcRes);
+  }
+
+  function formatSizeBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function renderUnavailableNotice(state, fallbackLabel) {
+    const status = state?._status;
+    const msg =
+      status === 401 || status === 403
+        ? "Administrator privileges are required to view or manage this section."
+        : state?._error || fallbackLabel;
+    return `<p style="margin:0; font-size:0.83rem; color:var(--text-muted, #94a3b8);">${escapeHtml(msg)}</p>`;
+  }
+
+  function renderOidcSummary() {
+    if (!oidcConfig || oidcConfig._error) {
+      return `
+        <div style="padding:0.65rem 0.85rem; border-radius:6px; border:1px solid var(--border-subtle, #334155); font-size:0.82rem;">
+          <strong>OIDC SSO Status:</strong>
+          <span style="color:var(--text-muted, #94a3b8);">${escapeHtml(oidcConfig?._error || "Not loaded")}</span>
+        </div>
+      `;
+    }
+    const enabled = Boolean(oidcConfig.oidc_enabled);
+    const trusted = Boolean(oidcConfig.trusted_header_enabled);
+    return `
+      <div style="padding:0.65rem 0.85rem; border-radius:6px; border:1px solid var(--border-subtle, #334155); font-size:0.82rem; display:flex; flex-direction:column; gap:0.35rem;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+          <div>
+            <strong>OIDC Single Sign-On</strong>
+            ${oidcConfig.provider_name ? `<span style="color:var(--text-muted, #94a3b8);"> · Provider: <code>${escapeHtml(oidcConfig.provider_name)}</code></span>` : ""}
+          </div>
+          <span class="badge ${enabled ? "badge-pass" : "badge-muted"}">${enabled ? "OIDC Configured" : "OIDC Disabled"}</span>
+        </div>
+        <div style="color:var(--text-muted, #94a3b8); display:flex; flex-wrap:wrap; gap:0.75rem;">
+          ${enabled && oidcConfig.redirect_uri ? `<span>Redirect URI: <code>${escapeHtml(oidcConfig.redirect_uri)}</code></span>` : "<span>Set <code>LORELOCK_OIDC_*</code> env vars to enable OIDC login.</span>"}
+          <span>Trusted Proxy Header: <code>${trusted ? escapeHtml(oidcConfig.trusted_header_name || "enabled") : "off"}</code></span>
+          ${enabled && oidcConfig.authorize_endpoint ? `<a href="${escapeHtml(oidcConfig.authorize_endpoint)}" style="color:var(--accent-gold, #fbbf24);">Sign in with SSO &rarr;</a>` : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAuthSection() {
+    const isEnabled = Boolean(authStatus?.auth_enabled);
+    const needsSetup = Boolean(authStatus?.needs_setup);
+    const isAdmin = !isEnabled || authStatus?.user?.role === "admin";
+
+    return `
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem; margin-bottom:0.85rem;">
+          <div>
+            <h2 style="margin:0; font-size:1.05rem;">Security &amp; Multi-User Access (RBAC)</h2>
+            <p style="margin:0.2rem 0 0; font-size:0.83rem; color:var(--text-muted, #94a3b8);">
+              Protect LAN &amp; OPDS access with scrypt-hashed accounts (<code>admin</code>, <code>editor</code>, <code>reader</code>), OIDC SSO, and personal API tokens.
+            </p>
+          </div>
+          <span class="badge ${isEnabled ? "badge-pass" : "badge-muted"}">
+            ${isEnabled ? "Auth Enabled" : "Local Single-User Mode"}
+          </span>
+        </div>
+
+        <div style="margin-bottom:0.85rem;">
+          ${renderOidcSummary()}
+        </div>
+
+        ${
+          needsSetup
+            ? `
+              <form id="auth-setup-form" class="form-grid" style="margin-top:0.5rem;">
+                <div>
+                  <label for="auth-setup-user">Initial Admin Username</label>
+                  <input id="auth-setup-user" class="input" value="${escapeHtml(authSetupForm.username)}" required />
+                </div>
+                <div>
+                  <label for="auth-setup-display">Display Name</label>
+                  <input id="auth-setup-display" class="input" value="${escapeHtml(authSetupForm.display_name)}" />
+                </div>
+                <div>
+                  <label for="auth-setup-pass">Admin Password (min 6 chars)</label>
+                  <input id="auth-setup-pass" class="input" type="password" minlength="6" value="${escapeHtml(authSetupForm.password)}" required />
+                </div>
+                <div style="display:flex; align-items:flex-end;">
+                  <button type="submit" class="btn btn-primary" ${authBusy ? "disabled" : ""}>Create Admin &amp; Enable Auth</button>
+                </div>
+              </form>
+            `
+            : !isAdmin
+            ? `<p style="font-size:0.85rem; color:var(--text-muted, #94a3b8); margin:0;">Signed in as <strong>${escapeHtml(authStatus?.user?.username || "")}</strong> (${escapeHtml(authStatus?.user?.role || "")}). Administrator privileges are required to manage users.</p>`
+            : `
+              <div style="display:flex; flex-direction:column; gap:1rem;">
+                <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.75rem;">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="auth-toggle-enabled" ${isEnabled ? "checked" : ""} ${authBusy ? "disabled" : ""} />
+                    <span>Require login for API, Studio UI &amp; OPDS feeds</span>
+                  </label>
+                </div>
+
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Username</th>
+                        <th>Display Name</th>
+                        <th>Role</th>
+                        <th>Workspace</th>
+                        <th>Active</th>
+                        <th style="text-align:right;">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${authUsers
+                        .map(
+                          (u) => `
+                            <tr>
+                              <td class="font-mono">${escapeHtml(u.username)}</td>
+                              <td>${escapeHtml(u.display_name || u.username)}</td>
+                              <td>
+                                <select class="select auth-role-select" data-username="${escapeHtml(u.username)}" style="padding:0.25rem 0.45rem; font-size:0.82rem;">
+                                  ${["reader", "editor", "admin"]
+                                    .map((r) => `<option value="${r}" ${u.role === r ? "selected" : ""}>${r}</option>`)
+                                    .join("")}
+                                </select>
+                              </td>
+                              <td>
+                                <select class="select auth-ws-select font-mono" data-username="${escapeHtml(u.username)}" style="padding:0.25rem 0.45rem; font-size:0.82rem;">
+                                  ${Array.from(new Set([...workspacesList.map((w) => w.id), u.workspace || "default"]))
+                                    .map((wsId) => `<option value="${escapeHtml(wsId)}" ${(u.workspace || "default") === wsId ? "selected" : ""}>${escapeHtml(wsId)}</option>`)
+                                    .join("")}
+                                </select>
+                              </td>
+                              <td>${u.active ? "Yes" : "No"}</td>
+                              <td style="text-align:right; white-space:nowrap;">
+                                <button type="button" class="btn btn-secondary auth-reset-token-user" data-username="${escapeHtml(u.username)}" ${authBusy ? "disabled" : ""} style="padding:0.25rem 0.55rem; font-size:0.78rem; margin-right:0.35rem;">Reset Token</button>
+                                <button type="button" class="btn btn-danger auth-delete-user" data-username="${escapeHtml(u.username)}" ${authBusy ? "disabled" : ""} style="padding:0.25rem 0.6rem; font-size:0.78rem;">Delete</button>
+                              </td>
+                            </tr>
+                          `
+                        )
+                        .join("")}
+                    </tbody>
+                  </table>
+                </div>
+
+                ${
+                  lastResetTokenInfo
+                    ? `<div style="padding:0.65rem 0.85rem; border-radius:6px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); font-size:0.82rem;"><strong>One-Time Reset Token for <code>${escapeHtml(lastResetTokenInfo.username)}</code>:</strong> <code class="font-mono">${escapeHtml(lastResetTokenInfo.reset_token)}</code> <span style="color:var(--text-muted, #94a3b8);">(expires ${escapeHtml(lastResetTokenInfo.expires_at || "in 30m")})</span></div>`
+                    : ""
+                }
+
+                <form id="auth-add-user-form" class="form-grid">
+                  <div>
+                    <label for="auth-new-user">New Username</label>
+                    <input id="auth-new-user" class="input" value="${escapeHtml(newUserForm.username)}" placeholder="e.g. reader1" required />
+                  </div>
+                  <div>
+                    <label for="auth-new-display">Display Name</label>
+                    <input id="auth-new-display" class="input" value="${escapeHtml(newUserForm.display_name)}" placeholder="Reader Name" />
+                  </div>
+                  <div>
+                    <label for="auth-new-role">Role</label>
+                    <select id="auth-new-role" class="select">
+                      <option value="reader" ${newUserForm.role === "reader" ? "selected" : ""}>reader</option>
+                      <option value="editor" ${newUserForm.role === "editor" ? "selected" : ""}>editor</option>
+                      <option value="admin" ${newUserForm.role === "admin" ? "selected" : ""}>admin</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="auth-new-ws">Workspace</label>
+                    <select id="auth-new-ws" class="select font-mono">
+                      ${workspacesList
+                        .map((w) => `<option value="${escapeHtml(w.id)}" ${newUserForm.workspace === w.id ? "selected" : ""}>${escapeHtml(w.id)}</option>`)
+                        .join("")}
+                    </select>
+                  </div>
+                  <div style="display:flex; gap:0.5rem; align-items:flex-end;">
+                    <div style="flex:1;">
+                      <label for="auth-new-pass">Password</label>
+                      <input id="auth-new-pass" class="input" type="password" minlength="6" value="${escapeHtml(newUserForm.password)}" required />
+                    </div>
+                    <button type="submit" class="btn btn-secondary" ${authBusy ? "disabled" : ""}>Add User</button>
+                  </div>
+                </form>
+
+                <div style="padding-top:0.75rem; border-top:1px solid var(--border-subtle, #334155); display:flex; flex-direction:column; gap:0.65rem;">
+                  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+                    <strong style="font-size:0.9rem;">Workspaces / Tenant Groups</strong>
+                    <span style="font-size:0.78rem; color:var(--text-muted, #94a3b8);">Isolate catalog, search, OPDS &amp; reader access per user group.</span>
+                  </div>
+                  <div style="display:flex; flex-wrap:wrap; gap:0.45rem;">
+                    ${workspacesList
+                      .map(
+                        (w) => `
+                          <span class="badge ${w.is_default ? "badge-muted" : "badge-info"}" style="display:inline-flex; align-items:center; gap:6px; padding:0.3rem 0.55rem;">
+                            <span class="font-mono">${escapeHtml(w.id)}</span>
+                            <span>(${escapeHtml(String(w.book_count ?? 0))})</span>
+                            ${
+                              w.is_default
+                                ? ""
+                                : `<button type="button" class="btn btn-ghost btn-sm ws-delete-btn" data-ws-id="${escapeHtml(w.id)}" style="padding:0 3px; font-size:0.8rem;" title="Delete workspace">&times;</button>`
+                            }
+                          </span>
+                        `
+                      )
+                      .join("")}
+                  </div>
+                  <form id="ws-create-form" style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:flex-end;">
+                    <div style="flex:1; min-width:140px;">
+                      <label for="ws-new-id" style="font-size:0.78rem;">Workspace ID</label>
+                      <input id="ws-new-id" class="input font-mono" value="${escapeHtml(newWorkspaceForm.id)}" placeholder="e.g. team_alpha" required />
+                    </div>
+                    <div style="flex:1.4; min-width:160px;">
+                      <label for="ws-new-name" style="font-size:0.78rem;">Display Name</label>
+                      <input id="ws-new-name" class="input" value="${escapeHtml(newWorkspaceForm.name)}" placeholder="Team Alpha" />
+                    </div>
+                    <button type="submit" class="btn btn-secondary" ${authBusy ? "disabled" : ""}>Add Workspace</button>
+                  </form>
+                </div>
+
+                <div style="display:flex; flex-wrap:wrap; align-items:flex-end; gap:0.5rem; padding-top:0.5rem; border-top:1px solid var(--border-subtle, #334155);">
+                  <div style="flex:1; min-width:200px;">
+                    <label for="auth-token-label" style="font-size:0.8rem;">Personal API / OPDS Token Label</label>
+                    <input id="auth-token-label" class="input" value="${escapeHtml(tokenLabel)}" />
+                  </div>
+                  <button type="button" class="btn btn-secondary" id="auth-create-token-btn" ${authBusy ? "disabled" : ""}>Generate API Token</button>
+                </div>
+                ${
+                  lastCreatedToken
+                    ? `<div style="padding:0.65rem 0.85rem; border-radius:6px; background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.35); font-size:0.82rem;"><strong>New API Token (copy now):</strong> <code class="font-mono">${escapeHtml(lastCreatedToken)}</code></div>`
+                    : ""
+                }
+              </div>
+            `
+        }
+      </div>
+    `;
+  }
+
+  function renderTlsCard() {
+    const err = tlsState?._error;
+    const cert = tlsState?.certificate;
+    const sans = Array.isArray(cert?.sans) ? cert.sans.join(", ") : "";
+    return `
+      <div class="card" style="display:flex; flex-direction:column; gap:0.75rem;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+          <div>
+            <h3 style="margin:0; font-size:1rem;">HTTPS / TLS Certificate</h3>
+            <p style="margin:0.15rem 0 0; font-size:0.8rem; color:var(--text-muted, #94a3b8);">
+              Transport encryption, reverse-proxy trust, and API rate limiting.
+            </p>
+          </div>
+          ${
+            err
+              ? `<span class="badge badge-muted">Restricted</span>`
+              : `<span class="badge ${tlsState?.tls_enabled ? "badge-pass" : "badge-muted"}">${escapeHtml(String(tlsState?.scheme || "http").toUpperCase())}</span>`
+          }
+        </div>
+        ${
+          err
+            ? renderUnavailableNotice(tlsState, "TLS status unavailable.")
+            : `
+              <div style="display:flex; flex-wrap:wrap; gap:0.4rem; font-size:0.78rem;">
+                <span class="badge ${tlsState?.tls_enabled ? "badge-pass" : "badge-muted"}">tls_enabled: ${tlsState?.tls_enabled ? "true" : "false"}</span>
+                <span class="badge ${tlsState?.trust_proxy ? "badge-info" : "badge-muted"}">trust_proxy: ${tlsState?.trust_proxy ? "true" : "false"}</span>
+                <span class="badge badge-muted">rate_limit_rpm: ${escapeHtml(String(tlsState?.rate_limit_rpm ?? "—"))}</span>
+                <span class="badge ${tlsState?.cert_exists ? "badge-pass" : "badge-muted"}">cert_exists: ${tlsState?.cert_exists ? "yes" : "no"}</span>
+              </div>
+              ${
+                cert
+                  ? `
+                    <div style="font-size:0.79rem; padding:0.55rem 0.7rem; border-radius:6px; background:var(--bg-elevated, rgba(15,23,42,0.5)); border:1px solid var(--border-subtle, #334155); display:flex; flex-direction:column; gap:0.25rem;">
+                      <div><strong>Subject:</strong> <code class="font-mono">${escapeHtml(cert.subject || "—")}</code></div>
+                      <div><strong>Expires:</strong> <code class="font-mono">${escapeHtml(cert.not_after || "—")}</code></div>
+                      <div><strong>SANs:</strong> <code class="font-mono">${escapeHtml(sans || "—")}</code></div>
+                      <div style="word-break:break-all;"><strong>SHA-256:</strong> <code class="font-mono">${escapeHtml(cert.fingerprint_sha256 || "—")}</code></div>
+                    </div>
+                  `
+                  : `<div style="font-size:0.8rem; color:var(--text-muted, #94a3b8);">No local TLS certificate found in <code>work/_tls/</code> yet.</div>`
+              }
+              <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:flex-end; margin-top:auto;">
+                <div style="flex:1; min-width:180px;">
+                  <label for="v6-tls-hostnames" style="font-size:0.78rem;">Extra Hostnames / IPs (optional, comma-separated)</label>
+                  <input id="v6-tls-hostnames" class="input font-mono" value="${escapeHtml(tlsHostnamesInput)}" placeholder="e.g. lorelock.local, 192.168.1.50" />
+                </div>
+                <button type="button" class="btn btn-primary" id="v6-tls-generate-btn" ${tlsBusy ? "disabled" : ""}>
+                  ${tlsBusy ? "Generating..." : "Generate Self-Signed TLS Cert"}
+                </button>
+              </div>
+            `
+        }
+      </div>
+    `;
+  }
+
+  function renderWindowsTaskRow(label, task, targetKey) {
+    const installed = Boolean(task?.installed);
+    const badgeCls = installed ? "badge-pass" : "badge-muted";
+    return `
+      <div style="padding:0.55rem 0.7rem; border-radius:6px; background:var(--bg-elevated, rgba(15,23,42,0.5)); border:1px solid var(--border-subtle, #334155); display:flex; flex-direction:column; gap:0.35rem;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.4rem;">
+          <div>
+            <strong style="font-size:0.84rem;">${escapeHtml(label)}</strong>
+            <code class="font-mono" style="font-size:0.74rem; margin-left:0.35rem;">${escapeHtml(task?.task_name || "")}</code>
+          </div>
+          <span class="badge ${badgeCls}">${installed ? escapeHtml(task?.status || "Installed") : "Not Installed"}</span>
+        </div>
+        <div style="font-size:0.76rem; color:var(--text-muted, #94a3b8); display:flex; flex-wrap:wrap; gap:0.65rem;">
+          <span>Next: <code>${escapeHtml(task?.next_run_time || "—")}</code></span>
+          <span>Last: <code>${escapeHtml(task?.last_run_time || "—")}</code></span>
+        </div>
+        ${task?.error && !installed ? `<div style="font-size:0.74rem; color:var(--text-muted, #94a3b8);">${escapeHtml(task.error)}</div>` : ""}
+        <div style="display:flex; flex-wrap:wrap; gap:0.4rem; align-items:center; margin-top:0.2rem;">
+          ${
+            targetKey === "tracker"
+              ? `
+                <label for="v6-win-interval" style="font-size:0.76rem; margin:0;">Interval (min):</label>
+                <input id="v6-win-interval" type="number" min="1" class="input font-mono" value="${escapeHtml(winSchedulerInterval)}" style="width:76px; padding:0.2rem 0.45rem; font-size:0.8rem;" />
+                <button type="button" class="btn btn-primary btn-sm" id="v6-win-tracker-install" ${winSchedulerBusy ? "disabled" : ""}>Install</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="v6-win-tracker-run" ${winSchedulerBusy || !installed ? "disabled" : ""}>Run Now</button>
+                <button type="button" class="btn btn-danger btn-sm" id="v6-win-tracker-remove" ${winSchedulerBusy || !installed ? "disabled" : ""}>Remove</button>
+              `
+              : `
+                <button type="button" class="btn btn-primary btn-sm" id="v6-win-server-install" ${winSchedulerBusy ? "disabled" : ""}>Install</button>
+                <button type="button" class="btn btn-danger btn-sm" id="v6-win-server-remove" ${winSchedulerBusy || !installed ? "disabled" : ""}>Remove</button>
+              `
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderWindowsSchedulerCard() {
+    const err = winSchedulerState?._error;
+    return `
+      <div class="card" style="display:flex; flex-direction:column; gap:0.75rem;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+          <div>
+            <h3 style="margin:0; font-size:1rem;">Windows Task Scheduler</h3>
+            <p style="margin:0.15rem 0 0; font-size:0.8rem; color:var(--text-muted, #94a3b8);">
+              Background ongoing-novel polling and auto-start Studio server tasks.
+            </p>
+          </div>
+          ${
+            err
+              ? `<span class="badge badge-muted">Restricted</span>`
+              : `<span class="badge ${winSchedulerState?.windows_available ? "badge-pass" : "badge-muted"}">${winSchedulerState?.windows_available ? "Windows Ready" : escapeHtml(String(winSchedulerState?.platform || "Unavailable"))}</span>`
+          }
+        </div>
+        ${
+          err
+            ? renderUnavailableNotice(winSchedulerState, "Windows scheduler status unavailable.")
+            : `
+              <div style="display:flex; flex-direction:column; gap:0.6rem;">
+                ${renderWindowsTaskRow("Background Tracker", winSchedulerState?.tracker_task || { task_name: "LoreLockOngoingTracker" }, "tracker")}
+                ${renderWindowsTaskRow("Sign-In Server", winSchedulerState?.server_task || { task_name: "LoreLockStudioServer" }, "server")}
+              </div>
+            `
+        }
+      </div>
+    `;
+  }
+
+  function renderDbCard() {
+    const err = dbStatus?._error;
+    const counts = dbStatus?.counts || {};
+    return `
+      <div class="card" style="display:flex; flex-direction:column; gap:0.75rem;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+          <div>
+            <h3 style="margin:0; font-size:1rem;">SQLite WAL &amp; FTS5 Search Index</h3>
+            <p style="margin:0.15rem 0 0; font-size:0.8rem; color:var(--text-muted, #94a3b8);">
+              Workspace full-text search index, chapter revisions, comments, and queue persistence.
+            </p>
+          </div>
+          ${
+            err
+              ? `<span class="badge badge-muted">Unavailable</span>`
+              : `<span class="badge ${dbStatus?.wal_active ? "badge-pass" : "badge-warn"}">${dbStatus?.wal_active ? "WAL Active" : escapeHtml(String(dbStatus?.journal_mode || "Non-WAL"))}</span>`
+          }
+        </div>
+        ${
+          err
+            ? renderUnavailableNotice(dbStatus, "Database status unavailable.")
+            : `
+              <div style="display:flex; flex-wrap:wrap; gap:0.4rem; font-size:0.78rem;">
+                <span class="badge badge-muted">journal_mode: ${escapeHtml(String(dbStatus?.journal_mode || "—"))}</span>
+                <span class="badge badge-muted">size: ${escapeHtml(formatSizeBytes(dbStatus?.size_bytes))}</span>
+              </div>
+              <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(95px, 1fr)); gap:0.45rem; font-size:0.79rem;">
+                ${[
+                  ["Books", counts.books],
+                  ["Chapters", counts.chapters],
+                  ["Revisions", counts.revisions],
+                  ["Comments", counts.comments],
+                  ["Offline Queue", counts.offline_queue],
+                ]
+                  .map(
+                    ([k, v]) => `
+                      <div style="padding:0.4rem 0.55rem; border-radius:6px; background:var(--bg-elevated, rgba(15,23,42,0.5)); border:1px solid var(--border-subtle, #334155);">
+                        <div style="font-size:0.7rem; color:var(--text-muted, #94a3b8);">${escapeHtml(k)}</div>
+                        <div class="font-mono" style="font-weight:700;">${escapeHtml(String(v ?? 0))}</div>
+                      </div>
+                    `
+                  )
+                  .join("")}
+              </div>
+              <div style="display:flex; justify-content:flex-end; margin-top:auto;">
+                <button type="button" class="btn btn-primary" id="v6-db-sync-btn" ${dbSyncBusy ? "disabled" : ""}>
+                  ${dbSyncBusy ? "Syncing..." : "Sync Workspace -> SQLite FTS5"}
+                </button>
+              </div>
+            `
+        }
+      </div>
+    `;
+  }
+
+  function renderOfflineCard() {
+    const err = offlineStatus?._error && offlineQueue?._error;
+    const endpoints = Array.isArray(offlineStatus?.local_endpoints) ? offlineStatus.local_endpoints : [];
+    const ttsEngines = Array.isArray(offlineStatus?.offline_tts_engines) ? offlineStatus.offline_tts_engines : [];
+    const queueItems = Array.isArray(offlineQueue?.items) ? offlineQueue.items : [];
+    const pendingCount =
+      offlineQueue && !offlineQueue._error && typeof offlineQueue.count === "number"
+        ? queueItems.filter((i) => i?.status === "queued").length || offlineQueue.count
+        : offlineStatus?.pending_offline_queue ?? 0;
+
+    return `
+      <div class="card" style="display:flex; flex-direction:column; gap:0.75rem;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+          <div>
+            <h3 style="margin:0; font-size:1rem;">Offline &amp; Local AI Readiness</h3>
+            <p style="margin:0.15rem 0 0; font-size:0.8rem; color:var(--text-muted, #94a3b8);">
+              Local OpenAI-compatible LLMs, offline TTS engines, and deferred job queue.
+            </p>
+          </div>
+          ${
+            err
+              ? `<span class="badge badge-muted">Unavailable</span>`
+              : `<span class="badge ${offlineStatus?.offline_ready ? "badge-pass" : "badge-muted"}">${offlineStatus?.local_llm_ready ? "Local LLM Ready" : offlineStatus?.offline_tts_ready ? "Offline TTS Ready" : "Cloud Only"}</span>`
+          }
+        </div>
+        ${
+          err
+            ? renderUnavailableNotice(offlineStatus, "Offline readiness unavailable.")
+            : `
+              <div style="display:flex; flex-direction:column; gap:0.4rem;">
+                <div style="font-size:0.78rem; font-weight:600;">Local LLM Endpoints</div>
+                ${
+                  endpoints.length === 0
+                    ? `<div style="font-size:0.78rem; color:var(--text-muted, #94a3b8);">No local endpoints probed yet.</div>`
+                    : endpoints
+                        .map((ep) => {
+                          const models = Array.isArray(ep.models) ? ep.models : [];
+                          return `
+                            <div style="padding:0.4rem 0.6rem; border-radius:6px; background:var(--bg-elevated, rgba(15,23,42,0.5)); border:1px solid var(--border-subtle, #334155); font-size:0.77rem;">
+                              <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem;">
+                                <span><strong>${escapeHtml(ep.name || "local")}</strong> <code class="font-mono">${escapeHtml(ep.base_url || "")}</code></span>
+                                <span class="badge ${ep.reachable ? "badge-pass" : "badge-muted"}">${ep.reachable ? `Online (${escapeHtml(String(ep.latency_ms ?? 0))}ms)` : "Offline"}</span>
+                              </div>
+                              ${
+                                ep.reachable
+                                  ? `<div style="margin-top:0.2rem; color:var(--text-muted, #94a3b8);">Models: ${models.length ? models.slice(0, 6).map((m) => `<code>${escapeHtml(m)}</code>`).join(", ") + (models.length > 6 ? ` +${models.length - 6} more` : "") : "none listed"}</div>`
+                                  : ""
+                              }
+                            </div>
+                          `;
+                        })
+                        .join("")
+                }
+              </div>
+
+              <div style="display:flex; flex-wrap:wrap; gap:0.4rem; align-items:center; font-size:0.78rem;">
+                <strong>Offline TTS:</strong>
+                ${
+                  ttsEngines.length
+                    ? ttsEngines.map((e) => `<span class="badge badge-info">${escapeHtml(e.id || e.label)}</span>`).join("")
+                    : `<span style="color:var(--text-muted, #94a3b8);">None detected</span>`
+                }
+                <span class="badge ${pendingCount > 0 ? "badge-warn" : "badge-muted"}" style="margin-left:auto;">Pending Queue: ${escapeHtml(String(pendingCount))}</span>
+              </div>
+
+              <div style="display:flex; flex-wrap:wrap; justify-content:flex-end; gap:0.5rem; margin-top:auto;">
+                <button type="button" class="btn btn-secondary" id="v6-offline-probe-btn" ${offlineBusy ? "disabled" : ""}>
+                  ${offlineBusy ? "Working..." : "Re-Probe Local LLMs"}
+                </button>
+                <button type="button" class="btn btn-primary" id="v6-offline-flush-btn" ${offlineBusy ? "disabled" : ""}>
+                  Flush Offline Queue
+                </button>
+              </div>
+            `
+        }
+      </div>
+    `;
+  }
+
+  function renderV6SystemSection() {
+    return `
+      <div>
+        <h2 style="margin:0 0 0.65rem; font-size:1.05rem;">System, Security &amp; Database</h2>
+        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap:1rem;">
+          ${renderTlsCard()}
+          ${renderWindowsSchedulerCard()}
+          ${renderDbCard()}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAiSection() {
+    return `
+        <!-- Provider & API Key Manager -->
+        <div>
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.65rem;">
+            <h2 style="margin:0; font-size:1.05rem;">Provider & API Key Manager</h2>
+            ${
+              secretStorage.backend
+                ? `<span class="badge ${secretStorage.encrypted ? "badge-pass" : "badge-muted"}" title="API keys are stored securely outside plaintext .env">
+                    ${secretStorage.encrypted ? "Encrypted Vault (Windows DPAPI)" : "Protected Key Store (0600)"}
+                  </span>`
+                : ""
+            }
+          </div>
+          <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap:1rem;">
+            ${PROVIDER_CARDS.map((card) => {
+              const state = providerStates[card.id] || { configured: false, masked: "" };
+              const badgeStyle = state.configured
+                ? "background:rgba(16,185,129,0.16); color:#34d399; border:1px solid rgba(16,185,129,0.4);"
+                : "background:rgba(100,116,139,0.18); color:#94a3b8; border:1px solid rgba(100,116,139,0.35);";
+              const isSaving = savingProviderId === card.id;
+              const isRemoving = removingProviderId === card.id;
+              const isTesting = runningSmokeFor === card.id;
+
+              return `
+                <div class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:0.75rem;">
+                  <div>
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+                      <h3 style="margin:0; font-size:1rem;">${escapeHtml(card.name)}</h3>
+                      <span class="badge" style="${badgeStyle}">
+                        ${state.configured ? "Configured" : "Not Configured"}
+                      </span>
+                    </div>
+                    <div style="font-size:0.76rem; color:var(--text-muted, #94a3b8); margin-top:0.2rem;">
+                      <code>${escapeHtml(card.envVar)}</code> · Current:
+                      <code>${escapeHtml(state.masked || (state.configured ? "••••••" : "Not set"))}</code>
+                    </div>
+                    <p style="font-size:0.82rem; color:var(--text-muted, #94a3b8); margin:0.5rem 0 0.75rem;">
+                      ${escapeHtml(card.description)}
+                    </p>
+
+                    <label for="key-input-${card.id}" style="font-size:0.82rem; display:block; margin-bottom:0.3rem;">
+                      Enter / Rotate Key (leave blank to keep existing)
+                    </label>
+                    <div style="display:flex; gap:0.4rem;">
+                      <input
+                        id="key-input-${card.id}"
+                        class="input"
+                        data-provider-key="${card.id}"
+                        type="${keyVisible[card.id] ? "text" : "password"}"
+                        value="${escapeHtml(keyInputs[card.id])}"
+                        autocomplete="off"
+                        placeholder="Leave blank to keep existing key"
+                        style="flex:1;"
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-secondary"
+                        data-toggle-key-vis="${card.id}"
+                        style="padding:0.3rem 0.6rem; font-size:0.78rem;"
+                      >
+                        ${keyVisible[card.id] ? "Hide" : "Show"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.25rem;">
+                    <button
+                      class="btn btn-primary"
+                      data-save-provider="${card.id}"
+                      ${isSaving || isRemoving ? "disabled" : ""}
+                    >
+                      ${isSaving ? "Saving..." : "Save"}
+                    </button>
+                    <button
+                      class="btn btn-danger"
+                      data-remove-provider="${card.id}"
+                      ${!state.configured || isSaving || isRemoving ? "disabled" : ""}
+                    >
+                      ${isRemoving ? "Removing..." : "Remove"}
+                    </button>
+                    ${
+                      card.id !== "openai"
+                        ? `<button
+                            class="btn btn-secondary"
+                            data-smoke-test="${card.id}"
+                            ${runningSmokeFor ? "disabled" : ""}
+                          >
+                            ${isTesting ? "Starting..." : "Run Smoke Test"}
+                          </button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+
+        <!-- Studio Defaults Card -->
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem; margin-bottom:0.85rem;">
+            <div>
+              <h2 style="margin:0; font-size:1.05rem;">Studio Defaults</h2>
+              <p style="margin:0.2rem 0 0; font-size:0.83rem; color:var(--text-muted, #94a3b8);">
+                Default budget cap, translation provider, and Gemini service tier preloaded in the Pipeline view.
+              </p>
+            </div>
+            <button class="btn btn-primary" id="btn-save-defaults" ${savingDefaults ? "disabled" : ""}>
+              ${savingDefaults ? "Saving..." : "Save Defaults"}
+            </button>
+          </div>
+          <div class="form-grid">
+            <div>
+              <label for="def-budget-cap">Budget Cap USD</label>
+              <input
+                id="def-budget-cap"
+                class="input"
+                type="number"
+                min="0"
+                step="0.5"
+                value="${escapeHtml(String(defaults.budget_cap_usd))}"
+              />
+            </div>
+            <div>
+              <label for="def-provider">Default Provider</label>
+              <select id="def-provider" class="select">
+                ${["anthropic", "gemini", "deepseek"]
+                  .map(
+                    (p) =>
+                      `<option value="${p}" ${defaults.default_provider === p ? "selected" : ""}>${p}</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>
+            <div>
+              <label for="def-service-tier">Default Service Tier</label>
+              <select id="def-service-tier" class="select">
+                <option value="standard" ${defaults.default_service_tier === "standard" ? "selected" : ""}>standard</option>
+                <option value="flex" ${defaults.default_service_tier === "flex" ? "selected" : ""}>flex</option>
+              </select>
+            </div>
+          </div>
+        </div>
+    `;
+  }
+
+  function renderCalquesSection() {
+    if (calquesLoading && !calquesLoaded) {
+      return `<div class="card">Loading Anti-Calque dictionary...</div>`;
+    }
+    const activeLangMeta = CALQUE_LANGS.find((l) => l.id === activeCalqueLang) || CALQUE_LANGS[0];
+    return `
+        <!-- Anti-Calque Dictionary Editor -->
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem; margin-bottom:0.85rem;">
+            <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap;">
+              <h2 style="margin:0; font-size:1.05rem;">Anti-Calque Dictionary Editor</h2>
+              <span id="calque-count" style="font-size:0.82rem; color:var(--text-muted, #94a3b8);"></span>
+              <span
+                id="calque-dirty-badge"
+                class="badge"
+                style="display:${calqueDirty ? "inline-flex" : "none"}; background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.4);"
+              >
+                Unsaved changes
+              </span>
+            </div>
+            <button class="btn btn-primary" id="btn-save-calques" ${savingCalques ? "disabled" : ""}>
+              ${savingCalques ? "Saving..." : "Save All Changes"}
+            </button>
+          </div>
+
+          <div class="tabs" role="tablist" aria-label="Calque Dictionary Language" style="margin-bottom:0.85rem;">
+            ${CALQUE_LANGS.map(
+              (lang) => `
+                <button
+                  type="button"
+                  class="tab-btn ${activeCalqueLang === lang.id ? "active" : ""}"
+                  data-calque-lang="${lang.id}"
+                >
+                  ${escapeHtml(lang.label)}
+                </button>
+              `
+            ).join("")}
+          </div>
+
+          <!-- Search + Add New Rule -->
+          <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:0.65rem; margin-bottom:0.85rem;">
+            <div>
+              <label for="calque-search" style="font-size:0.8rem;">Search Dictionary</label>
+              <input
+                id="calque-search"
+                class="input"
+                type="text"
+                value="${escapeHtml(calqueSearch)}"
+                placeholder="Filter by source idiom or English guidance..."
+              />
+            </div>
+            <div>
+              <label for="calque-new-idiom" style="font-size:0.8rem;">Source Idiom / Term (${escapeHtml(activeCalqueLang.toUpperCase())})</label>
+              <input
+                id="calque-new-idiom"
+                class="input"
+                type="text"
+                value="${escapeHtml(newIdiom)}"
+                placeholder="e.g. ${escapeHtml(activeLangMeta.placeholderTerm)}"
+              />
+            </div>
+            <div style="display:flex; gap:0.5rem; align-items:flex-end;">
+              <div style="flex:1;">
+                <label for="calque-new-guidance" style="font-size:0.8rem;">Natural English Guidance</label>
+                <input
+                  id="calque-new-guidance"
+                  class="input"
+                  type="text"
+                  value="${escapeHtml(newGuidance)}"
+                  placeholder="e.g. ${escapeHtml(activeLangMeta.placeholderGuide)}"
+                />
+              </div>
+              <button class="btn btn-secondary" id="btn-add-calque" type="button">Add Rule</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Source Idiom / Term</th>
+                  <th>Natural English Guidance</th>
+                  <th style="text-align:right;">Action</th>
+                </tr>
+              </thead>
+              <tbody id="calque-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+    `;
+  }
+
+  function renderView() {
+    if (aborted) return;
+    const bodyHtml =
+      activeSettingsTab === "calques"
+        ? renderCalquesSection()
+        : activeSettingsTab === "system"
+        ? systemLoading && !systemLoaded
+          ? `<div class="card">Loading Security &amp; System diagnostics...</div>`
+          : renderAuthSection()
+        : renderAiSection();
+
+    container.innerHTML = `
+      <div class="settings-view" style="display:flex; flex-direction:column; gap:1rem;">
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
+            <div>
+              <h1 style="margin:0; font-size:1.3rem;">Settings & Anti-Calque Dictionary</h1>
+              <p style="margin:0.25rem 0 0; font-size:0.86rem; color:var(--text-muted, #94a3b8);">
+                Manage provider API keys, default studio pipeline settings, anti-calque rules, and system security.
+              </p>
+            </div>
+          </div>
+          <div class="tabs" role="tablist" aria-label="Settings Sections" style="margin-top:0.85rem; display:flex; gap:0.45rem; flex-wrap:wrap;">
+            <button type="button" role="tab" class="tab-btn ${activeSettingsTab === "ai" ? "active" : ""}" data-settings-tab="ai">AI &amp; Defaults</button>
+            <button type="button" role="tab" class="tab-btn ${activeSettingsTab === "calques" ? "active" : ""}" data-settings-tab="calques">Anti-Calques</button>
+            <button type="button" role="tab" class="tab-btn ${activeSettingsTab === "system" ? "active" : ""}" data-settings-tab="system">Security &amp; System</button>
+          </div>
+        </div>
+
+        ${bodyHtml}
+      </div>
+    `;
+
+    bindEvents();
+    if (activeSettingsTab === "calques" && calquesLoaded) {
+      renderCalqueTable();
+    }
+  }
+
+  function bindEvents() {
+    container.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nextTab = btn.getAttribute("data-settings-tab") || "ai";
+        if (nextTab === activeSettingsTab) return;
+        activeSettingsTab = nextTab;
+        renderView();
+        if (nextTab === "calques" && !calquesLoaded && !calquesLoading) {
+          calquesLoading = true;
+          renderView();
+          try {
+            const calquesRes = await apiGet(`/api/calques?lang=${encodeURIComponent(activeCalqueLang)}`);
+            if (aborted) return;
+            const parsedCalques = normalizeCalquesResponse(calquesRes);
+            calquesWrapped = parsedCalques.wrapped;
+            calqueEntries = Object.entries(parsedCalques.dict).map(([key, value]) => ({
+              id: nextEntryId++,
+              key,
+              value: String(value ?? ""),
+            }));
+            calquesLoaded = true;
+          } catch (err) {
+            if (!aborted) showToast(`Failed to load calques: ${err?.message || err}`, "error");
+          } finally {
+            calquesLoading = false;
+            if (!aborted) renderView();
+          }
+        } else if (nextTab === "system" && !systemLoaded && !systemLoading) {
+          systemLoading = true;
+          renderView();
+          try {
+            await Promise.allSettled([reloadAuthState(), loadV6SystemData()]);
+            if (aborted) return;
+            systemLoaded = true;
+          } finally {
+            systemLoading = false;
+            if (!aborted) renderView();
+          }
+        }
+      });
+    });
+
+    container.querySelectorAll("[data-provider-key]").forEach((input) => {
+      input.addEventListener("input", (e) => {
+        const id = e.target.getAttribute("data-provider-key");
+        if (id) keyInputs[id] = e.target.value;
+      });
+    });
+
+    container.querySelectorAll("[data-toggle-key-vis]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-toggle-key-vis");
+        if (!id) return;
+        keyVisible[id] = !keyVisible[id];
+        const input = container.querySelector(`#key-input-${id}`);
+        if (input) input.type = keyVisible[id] ? "text" : "password";
+        btn.textContent = keyVisible[id] ? "Hide" : "Show";
+      });
+    });
+
+    container.querySelectorAll("[data-save-provider]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-save-provider");
+        if (id) saveProviderKey(id);
+      });
+    });
+
+    container.querySelectorAll("[data-remove-provider]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-remove-provider");
+        if (id) removeProviderKey(id);
+      });
+    });
+
+    container.querySelectorAll("[data-smoke-test]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-smoke-test");
+        if (id) runSmokeTest(id);
+      });
+    });
+
+    container.querySelector("#def-budget-cap")?.addEventListener("input", (e) => {
+      defaults.budget_cap_usd = Number(e.target.value) || 0;
+    });
+    container.querySelector("#def-provider")?.addEventListener("change", (e) => {
+      defaults.default_provider = e.target.value;
+    });
+    container.querySelector("#def-service-tier")?.addEventListener("change", (e) => {
+      defaults.default_service_tier = e.target.value;
+    });
+    container.querySelector("#btn-save-defaults")?.addEventListener("click", saveStudioDefaults);
+
+    container.querySelector("#calque-search")?.addEventListener("input", (e) => {
+      calqueSearch = e.target.value;
+      renderCalqueTable();
+    });
+
+    container.querySelector("#calque-new-idiom")?.addEventListener("input", (e) => {
+      newIdiom = e.target.value;
+    });
+    container.querySelector("#calque-new-guidance")?.addEventListener("input", (e) => {
+      newGuidance = e.target.value;
+    });
+
+    const addRule = () => {
+      const k = newIdiom.trim();
+      const v = newGuidance.trim();
+      if (!k || !v) {
+        showToast("Enter both a Chinese idiom and English guidance.", "warning");
+        return;
+      }
+      const existing = calqueEntries.find((item) => item.key.trim() === k);
+      if (existing) {
+        existing.value = v;
+        showToast(`Updated existing rule for "${k}". Click Save All Changes to persist.`, "info");
+      } else {
+        calqueEntries.unshift({ id: nextEntryId++, key: k, value: v });
+      }
+      newIdiom = "";
+      newGuidance = "";
+      calqueDirty = true;
+      const idiomEl = container.querySelector("#calque-new-idiom");
+      const guidanceEl = container.querySelector("#calque-new-guidance");
+      if (idiomEl) idiomEl.value = "";
+      if (guidanceEl) guidanceEl.value = "";
+      renderCalqueTable();
+    };
+
+    container.querySelector("#btn-add-calque")?.addEventListener("click", addRule);
+    container.querySelector("#calque-new-guidance")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addRule();
+      }
+    });
+
+    container.querySelector("#btn-save-calques")?.addEventListener("click", saveAllCalques);
+
+    container.querySelectorAll("[data-calque-lang]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const lang = btn.getAttribute("data-calque-lang");
+        if (lang && lang !== activeCalqueLang) {
+          loadCalquesForLang(lang);
+        }
+      });
+    });
+
+    container.querySelector("#auth-setup-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      authSetupForm.username = String(container.querySelector("#auth-setup-user")?.value || "").trim();
+      authSetupForm.display_name = String(container.querySelector("#auth-setup-display")?.value || "").trim();
+      authSetupForm.password = String(container.querySelector("#auth-setup-pass")?.value || "");
+      authBusy = true;
+      renderView();
+      try {
+        await apiPost("/api/auth/setup", { ...authSetupForm, enable_auth: true });
+        authSetupForm.password = "";
+        await reloadAuthState();
+        showToast("Admin created and authentication enabled.", "success");
+      } catch (err) {
+        showToast(`Auth setup failed: ${err?.message || err}`, "error");
+      } finally {
+        authBusy = false;
+        renderView();
+      }
+    });
+
+    container.querySelector("#auth-toggle-enabled")?.addEventListener("change", async (e) => {
+      const checked = Boolean(e.target.checked);
+      authBusy = true;
+      renderView();
+      try {
+        const apiMod = await import("../api.js");
+        await apiMod.apiPut("/api/auth/config", { auth_enabled: checked });
+        await reloadAuthState();
+        showToast(`Authentication ${checked ? "enabled" : "disabled"}.`, "success");
+      } catch (err) {
+        showToast(`Failed to update auth config: ${err?.message || err}`, "error");
+      } finally {
+        authBusy = false;
+        renderView();
+      }
+    });
+
+    container.querySelectorAll(".auth-role-select").forEach((sel) => {
+      sel.addEventListener("change", async () => {
+        const uname = sel.getAttribute("data-username");
+        if (!uname) return;
+        try {
+          await apiPut(`/api/auth/users/${encodeURIComponent(uname)}`, { role: sel.value });
+          await reloadAuthState();
+          showToast(`Updated role for ${uname} to ${sel.value}.`, "success");
+          renderView();
+        } catch (err) {
+          showToast(`Failed to update role: ${err?.message || err}`, "error");
+        }
+      });
+    });
+
+    container.querySelectorAll(".auth-delete-user").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uname = btn.getAttribute("data-username");
+        if (!uname) return;
+        try {
+          const apiMod = await import("../api.js");
+          await apiMod.apiDelete(`/api/auth/users/${encodeURIComponent(uname)}`);
+          await reloadAuthState();
+          showToast(`Deleted user ${uname}.`, "success");
+          renderView();
+        } catch (err) {
+          showToast(`Delete failed: ${err?.message || err}`, "error");
+        }
+      });
+    });
+
+    container.querySelectorAll(".auth-ws-select").forEach((sel) => {
+      sel.addEventListener("change", async () => {
+        const uname = sel.getAttribute("data-username");
+        if (!uname) return;
+        try {
+          await apiPut(`/api/auth/users/${encodeURIComponent(uname)}`, { workspace: sel.value });
+          await reloadAuthState();
+          showToast(`Assigned ${uname} to workspace ${sel.value}.`, "success");
+          renderView();
+        } catch (err) {
+          showToast(`Failed to update workspace: ${err?.message || err}`, "error");
+        }
+      });
+    });
+
+    container.querySelector("#ws-create-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const wsId = String(container.querySelector("#ws-new-id")?.value || "").trim().toLowerCase();
+      const wsName = String(container.querySelector("#ws-new-name")?.value || "").trim();
+      authBusy = true;
+      renderView();
+      try {
+        await apiPost("/api/workspaces", { id: wsId, name: wsName || wsId });
+        newWorkspaceForm = { id: "", name: "" };
+        await reloadAuthState();
+        showToast(`Workspace "${wsId}" created.`, "success");
+      } catch (err) {
+        showToast(`Workspace creation failed: ${err?.message || err}`, "error");
+      } finally {
+        authBusy = false;
+        renderView();
+      }
+    });
+
+    container.querySelectorAll(".ws-delete-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const wsId = btn.getAttribute("data-ws-id");
+        if (!wsId) return;
+        authBusy = true;
+        renderView();
+        try {
+          const apiMod = await import("../api.js");
+          await apiMod.apiDelete(`/api/workspaces/${encodeURIComponent(wsId)}`);
+          await reloadAuthState();
+          showToast(`Deleted workspace "${wsId}" (reassigned to default).`, "success");
+        } catch (err) {
+          showToast(`Workspace delete failed: ${err?.message || err}`, "error");
+        } finally {
+          authBusy = false;
+          renderView();
+        }
+      });
+    });
+
+    container.querySelector("#auth-add-user-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      newUserForm.username = String(container.querySelector("#auth-new-user")?.value || "").trim();
+      newUserForm.display_name = String(container.querySelector("#auth-new-display")?.value || "").trim();
+      newUserForm.role = String(container.querySelector("#auth-new-role")?.value || "reader");
+      newUserForm.workspace = String(container.querySelector("#auth-new-ws")?.value || "default");
+      newUserForm.password = String(container.querySelector("#auth-new-pass")?.value || "");
+      authBusy = true;
+      renderView();
+      try {
+        await apiPost("/api/auth/users", newUserForm);
+        newUserForm = { username: "", display_name: "", password: "", role: "reader", workspace: "default" };
+        await reloadAuthState();
+        showToast("User created.", "success");
+      } catch (err) {
+        showToast(`Create user failed: ${err?.message || err}`, "error");
+      } finally {
+        authBusy = false;
+        renderView();
+      }
+    });
+
+    container.querySelector("#auth-token-label")?.addEventListener("input", (e) => {
+      tokenLabel = e.target.value;
+    });
+    container.querySelector("#auth-create-token-btn")?.addEventListener("click", async () => {
+      authBusy = true;
+      renderView();
+      try {
+        const res = await apiPost("/api/auth/tokens", { label: tokenLabel.trim() || "Studio Token" });
+        lastCreatedToken = res?.token?.token || "";
+        showToast("API token created.", "success");
+      } catch (err) {
+        showToast(`Token creation failed: ${err?.message || err}`, "error");
+      } finally {
+        authBusy = false;
+        renderView();
+      }
+    });
+    container.querySelectorAll(".auth-reset-token-user").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uname = btn.getAttribute("data-username");
+        if (!uname) return;
+        authBusy = true;
+        renderView();
+        try {
+          const res = await apiPost("/api/auth/reset-token", { username: uname, ttl_minutes: 30 });
+          if (aborted) return;
+          lastResetTokenInfo = res || null;
+          showToast(`Generated password reset token for ${uname}.`, "success");
+        } catch (err) {
+          if (!aborted) showToast(`Reset token failed: ${err?.message || err}`, "error");
+        } finally {
+          if (!aborted) {
+            authBusy = false;
+            renderView();
+          }
+        }
+      });
+    });
+
+    container.querySelector("#v6-tls-hostnames")?.addEventListener("input", (e) => {
+      tlsHostnamesInput = e.target.value;
+    });
+
+    container.querySelector("#v6-tls-generate-btn")?.addEventListener("click", async () => {
+      tlsBusy = true;
+      renderView();
+      try {
+        const rawItems = tlsHostnamesInput
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const hostnames = [];
+        const ip_addresses = [];
+        for (const item of rawItems) {
+          if (/^\d{1,3}(\.\d{1,3}){3}$/.test(item) || item.includes(":")) {
+            ip_addresses.push(item);
+          } else {
+            hostnames.push(item);
+          }
+        }
+        const payload = {};
+        if (hostnames.length) payload.hostnames = hostnames;
+        if (ip_addresses.length) payload.ip_addresses = ip_addresses;
+        const genRes = await apiPost("/api/security/tls/generate", payload);
+        if (aborted) return;
+        try {
+          tlsState = await apiGet("/api/security/tls");
+        } catch {
+          // ignore refresh failure
+        }
+        showToast(
+          genRes?.restart_required
+            ? "Self-signed TLS cert generated. Restart LoreLockServer with --tls to enable HTTPS."
+            : "Self-signed TLS cert generated.",
+          "success"
+        );
+      } catch (err) {
+        if (!aborted) showToast(`TLS cert generation failed: ${err?.message || err}`, "error");
+      } finally {
+        if (!aborted) {
+          tlsBusy = false;
+          renderView();
+        }
+      }
+    });
+
+    container.querySelector("#v6-win-interval")?.addEventListener("input", (e) => {
+      winSchedulerInterval = e.target.value;
+    });
+
+    async function runWinSchedulerAction(endpoint, payload, successMsg) {
+      winSchedulerBusy = true;
+      renderView();
+      try {
+        const res = await apiPost(endpoint, payload);
+        if (aborted) return;
+        if (res && res.ok === false && res.error) {
+          showToast(res.error, "error");
+        } else {
+          showToast(successMsg, "success");
+        }
+        try {
+          winSchedulerState = await apiGet("/api/scheduler/windows");
+        } catch {
+          // ignore
+        }
+      } catch (err) {
+        if (!aborted) showToast(`Scheduler action failed: ${err?.message || err}`, "error");
+      } finally {
+        if (!aborted) {
+          winSchedulerBusy = false;
+          renderView();
+        }
+      }
+    }
+
+    container.querySelector("#v6-win-tracker-install")?.addEventListener("click", () => {
+      const interval = Math.max(1, Number(winSchedulerInterval) || 60);
+      runWinSchedulerAction(
+        "/api/scheduler/windows/install",
+        { target: "tracker", interval_minutes: interval },
+        `Installed LoreLockOngoingTracker (${interval} min).`
+      );
+    });
+    container.querySelector("#v6-win-tracker-run")?.addEventListener("click", () => {
+      runWinSchedulerAction(
+        "/api/scheduler/windows/run-now",
+        { target: "tracker" },
+        "Triggered LoreLockOngoingTracker now."
+      );
+    });
+    container.querySelector("#v6-win-tracker-remove")?.addEventListener("click", () => {
+      runWinSchedulerAction(
+        "/api/scheduler/windows/remove",
+        { target: "tracker" },
+        "Removed LoreLockOngoingTracker task."
+      );
+    });
+    container.querySelector("#v6-win-server-install")?.addEventListener("click", () => {
+      runWinSchedulerAction(
+        "/api/scheduler/windows/install",
+        { target: "server" },
+        "Installed LoreLockStudioServer sign-in task."
+      );
+    });
+    container.querySelector("#v6-win-server-remove")?.addEventListener("click", () => {
+      runWinSchedulerAction(
+        "/api/scheduler/windows/remove",
+        { target: "server" },
+        "Removed LoreLockStudioServer task."
+      );
+    });
+
+    container.querySelector("#v6-db-sync-btn")?.addEventListener("click", async () => {
+      dbSyncBusy = true;
+      renderView();
+      try {
+        const res = await apiPost("/api/db/sync", {});
+        if (aborted) return;
+        if (res?.status) {
+          dbStatus = res.status;
+        } else {
+          dbStatus = await apiGet("/api/db/status");
+        }
+        const booksSynced = res?.summary?.books_synced ?? 0;
+        const chaptersSynced = res?.summary?.chapters_synced ?? 0;
+        showToast(`Synced ${booksSynced} books and ${chaptersSynced} chapters to SQLite FTS5.`, "success");
+      } catch (err) {
+        if (!aborted) showToast(`DB sync failed: ${err?.message || err}`, "error");
+      } finally {
+        if (!aborted) {
+          dbSyncBusy = false;
+          renderView();
+        }
+      }
+    });
+
+    container.querySelector("#v6-offline-probe-btn")?.addEventListener("click", async () => {
+      offlineBusy = true;
+      renderView();
+      try {
+        const [offRes, qRes] = await Promise.allSettled([
+          apiGet("/api/offline/status?probe=1"),
+          apiGet("/api/offline/queue"),
+        ]);
+        if (aborted) return;
+        offlineStatus = settleResult(offRes);
+        offlineQueue = settleResult(qRes);
+        showToast("Re-probed local LLM endpoints and offline readiness.", "success");
+      } catch (err) {
+        if (!aborted) showToast(`Probe failed: ${err?.message || err}`, "error");
+      } finally {
+        if (!aborted) {
+          offlineBusy = false;
+          renderView();
+        }
+      }
+    });
+
+    container.querySelector("#v6-offline-flush-btn")?.addEventListener("click", async () => {
+      offlineBusy = true;
+      renderView();
+      try {
+        const flushRes = await apiPost("/api/offline/queue/flush", {});
+        if (aborted) return;
+        const [offRes, qRes] = await Promise.allSettled([
+          apiGet("/api/offline/status?probe=0"),
+          apiGet("/api/offline/queue"),
+        ]);
+        if (aborted) return;
+        offlineStatus = settleResult(offRes);
+        offlineQueue = settleResult(qRes);
+        const dispatched = flushRes?.dispatched ?? 0;
+        const failed = flushRes?.failed ?? 0;
+        showToast(`Flushed offline queue: ${dispatched} dispatched, ${failed} failed.`, failed > 0 ? "warning" : "success");
+      } catch (err) {
+        if (!aborted) showToast(`Queue flush failed: ${err?.message || err}`, "error");
+      } finally {
+        if (!aborted) {
+          offlineBusy = false;
+          renderView();
+        }
+      }
+    });
+  }
+
+  container.innerHTML = `<div class="card">Loading settings...</div>`;
+
+  try {
+    const providersRes = await apiGet("/api/settings/providers");
+    if (aborted) return null;
+
+    const parsedProviders = normalizeProvidersResponse(providersRes);
+    providerStates = parsedProviders.providerStates;
+    defaults = parsedProviders.defaults;
+    secretStorage = parsedProviders.secretStorage;
+
+    renderView();
+  } catch (err) {
+    if (!aborted) {
+      container.innerHTML = `
+        <div class="card">
+          <h2>Settings</h2>
+          <p style="color:#f87171;">Failed to load settings: ${escapeHtml(err?.message || err)}</p>
+        </div>
+      `;
+    }
+  }
+
+  return () => {
+    aborted = true;
+  };
+}

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lorelock"
+version = "1.0.0"
+description = "LoreLock Studio — Local-first, BYO multi-language web novel translation workstation, Story Bible editor, bilingual reader, and neural audiobook studio."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+  "google-genai",
+  "pydantic",
+  "python-dotenv",
+  "openai",
+  "anthropic",
+  "beautifulsoup4",
+  "requests",
+  "pypdf",
+]
+
+[project.optional-dependencies]
+audiobook = [
+  "edge-tts",
+]
+
+[project.scripts]
+lorelock = "src.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]

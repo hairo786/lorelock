@@ -1,0 +1,16 @@
+{
+  "name": "LoreLock Studio",
+  "short_name": "LoreLock",
+  "description": "Bilingual Chinese-to-English Web Novel Translation Studio",
+  "start_url": "/#/dashboard",
+  "display": "standalone",
+  "background_color": "#0f1218",
+  "theme_color": "#d4a853",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

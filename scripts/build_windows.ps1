@@ -1,0 +1,90 @@
+<#
+.SYNOPSIS
+Builds LoreLockStudio.exe via PyInstaller and packages a clean portable Windows ZIP.
+#>
+
+param(
+    [string]$Version = "1.0.0"
+)
+
+$ErrorActionPreference = "Stop"
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $ScriptDir
+Set-Location $RepoRoot
+
+$VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $VenvPython)) {
+    throw "Virtual environment Python not found at $VenvPython"
+}
+
+Write-Host "Building LoreLockStudio.exe with PyInstaller..." -ForegroundColor Cyan
+& $VenvPython -m PyInstaller --noconfirm --clean (Join-Path $RepoRoot "lorelock.spec")
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller build failed with exit code $LASTEXITCODE"
+}
+
+$DistBundle = Join-Path $RepoRoot "dist\LoreLockStudio"
+if (-not (Test-Path (Join-Path $DistBundle "LoreLockStudio.exe"))) {
+    throw "Expected output missing: $DistBundle\LoreLockStudio.exe"
+}
+
+# Copy 1-click installer helpers & third-party notices into the distributable folder
+Copy-Item (Join-Path $RepoRoot "scripts\Install-LoreLock.ps1") (Join-Path $DistBundle "Install-LoreLock.ps1") -Force
+Copy-Item (Join-Path $RepoRoot "scripts\Install-LoreLock.bat") (Join-Path $DistBundle "Install-LoreLock.bat") -Force
+if (Test-Path (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.txt")) {
+    Copy-Item (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.txt") (Join-Path $DistBundle "THIRD_PARTY_NOTICES.txt") -Force
+}
+
+# Guard: verify NO private workspace files or secrets leaked into dist\LoreLockStudio
+$ForbiddenRelative = @(
+    ".env",
+    "catalog.json",
+    "work",
+    "raw",
+    "library",
+    "tools",
+    "_secrets.vault.json",
+    "_internal\.env",
+    "_internal\catalog.json",
+    "_internal\work",
+    "_internal\raw",
+    "_internal\library",
+    "_internal\tools",
+    "_internal\_secrets.vault.json"
+)
+foreach ($rel in $ForbiddenRelative) {
+    $probe = Join-Path $DistBundle $rel
+    if (Test-Path $probe) {
+        throw "Privacy check failed! Forbidden personal file/folder found in build output: $probe"
+    }
+}
+
+$ZipName = "LoreLockStudio-v$Version-Windows.zip"
+$ZipPath = Join-Path $RepoRoot "dist\$ZipName"
+$ShaPath = Join-Path $RepoRoot "dist\$ZipName.sha256"
+if (Test-Path $ZipPath) {
+    Remove-Item $ZipPath -Force
+}
+if (Test-Path $ShaPath) {
+    Remove-Item $ShaPath -Force
+}
+
+Write-Host "Creating portable ZIP archive at $ZipPath ..." -ForegroundColor Cyan
+$ProgressPreference = "SilentlyContinue"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $DistBundle,
+    $ZipPath,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $true
+)
+
+$HashHex = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+[System.IO.File]::WriteAllText($ShaPath, "$HashHex  $ZipName`n", [System.Text.UTF8Encoding]::new($false))
+
+Write-Host ""
+Write-Host "Build & packaging complete!" -ForegroundColor Green
+Write-Host "  Bundle folder : $DistBundle"
+Write-Host "  Portable ZIP  : $ZipPath"
+Write-Host "  SHA-256 file  : $ShaPath ($HashHex)"

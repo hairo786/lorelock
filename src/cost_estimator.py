@@ -1,0 +1,433 @@
+"""Token & USD cost estimator for LoreLock Pass 1, Pass 2, and optional extras."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+_SRC_DIR = Path(__file__).resolve().parent
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+import llm_client
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_INPUT_COST_PER_M = 0.75
+GEMINI_OUTPUT_COST_PER_M = 3.75
+GEMINI_DISCOUNT_MULTIPLIER = 0.5
+
+PASS1_ANCHOR_CHAPTER_CAP = 50
+DEFAULT_HANZI_PER_CHAPTER = 2000
+
+_HANZI_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def _validate_slug_dir(base_dir: Path, slug: str) -> Path:
+    """Validate slug format and ensure resolved path stays strictly inside base_dir."""
+    if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
+        raise ValueError(f"Invalid book slug: {slug!r}")
+    base_resolved = base_dir.resolve()
+    target = (base_dir / slug).resolve()
+    if not target.is_relative_to(base_resolved) or target == base_resolved:
+        raise ValueError(f"Path traversal detected for slug: {slug!r}")
+    return target
+
+
+def _resolve_provider_models(
+    provider: str,
+    pass1_anchor_model: str | None,
+    pass1_worker_model: str | None,
+    pass2_model: str | None,
+) -> tuple[str, str, str]:
+    """Resolve effective Pass 1 anchor, Pass 1 worker, and Pass 2 model names."""
+    prov = (provider or "anthropic").strip().lower()
+    if prov == "anthropic":
+        anchor = (pass1_anchor_model or "claude-sonnet-5-5").strip()
+        worker = (pass1_worker_model or "claude-haiku-5-5").strip()
+        p2 = (pass2_model or "claude-haiku-5-5").strip()
+        return anchor, worker, p2
+    if prov == "gemini":
+        default_m = GEMINI_MODEL
+        return (
+            (pass1_anchor_model or default_m).strip(),
+            (pass1_worker_model or default_m).strip(),
+            (pass2_model or default_m).strip(),
+        )
+    if prov == "deepseek":
+        default_m = llm_client.DEFAULT_MODELS["deepseek"]
+        return (
+            (pass1_anchor_model or default_m).strip(),
+            (pass1_worker_model or default_m).strip(),
+            (pass2_model or default_m).strip(),
+        )
+    if prov == "local":
+        default_m = llm_client.DEFAULT_MODELS["local"]
+        return (
+            (pass1_anchor_model or default_m).strip(),
+            (pass1_worker_model or default_m).strip(),
+            (pass2_model or default_m).strip(),
+        )
+    raise ValueError(f"Unsupported provider: {provider!r}")
+
+
+def _price_tokens(
+    provider: str,
+    model: str,
+    in_tokens: int,
+    out_tokens: int,
+    *,
+    batch: bool = False,
+    service_tier: str = "standard",
+) -> float:
+    """Compute USD cost for (in_tokens, out_tokens) on the given provider/model/tier."""
+    if in_tokens <= 0 and out_tokens <= 0:
+        return 0.0
+    prov = provider.lower()
+    if prov == "local":
+        return 0.0
+    if prov == "deepseek":
+        # Assume modest system-prompt cache hit (~15%) on repeated calls
+        cached = int(in_tokens * 0.15)
+        uncached = max(0, in_tokens - cached)
+        return (
+            (uncached / 1_000_000.0) * llm_client.DEEPSEEK_INPUT_COST_PER_M
+            + (cached / 1_000_000.0) * llm_client.DEEPSEEK_CACHED_INPUT_COST_PER_M
+            + (out_tokens / 1_000_000.0) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M
+        )
+    if prov == "anthropic":
+        rates = llm_client.get_anthropic_pricing(model)
+        in_key = "batch_input" if batch else "input"
+        out_key = "batch_output" if batch else "output"
+        return (
+            (in_tokens / 1_000_000.0) * rates[in_key]
+            + (out_tokens / 1_000_000.0) * rates[out_key]
+        )
+    # Gemini 3.8 Flash
+    mult = GEMINI_DISCOUNT_MULTIPLIER if (batch or service_tier == "flex") else 1.0
+    return mult * (
+        (in_tokens / 1_000_000.0) * GEMINI_INPUT_COST_PER_M
+        + (out_tokens / 1_000_000.0) * GEMINI_OUTPUT_COST_PER_M
+    )
+
+
+def estimate_cost(
+    *,
+    chapters_count: int,
+    total_hanzi: int,
+    provider: str = "anthropic",
+    pass1_worker_model: str | None = None,
+    pass1_anchor_model: str | None = None,
+    pass2_model: str | None = None,
+    batch: bool = True,
+    service_tier: str = "standard",
+    subtext_scout: bool = False,
+    literary_escalation: bool = False,
+) -> dict[str, Any]:
+    """Estimate Pass 1, Pass 2, and optional extra token usage and USD cost."""
+    chapters = max(0, int(chapters_count))
+    hanzi = max(0, int(total_hanzi))
+    prov = (provider or "anthropic").strip().lower()
+    tier = (service_tier or "standard").strip().lower()
+    if tier not in ("standard", "flex"):
+        raise ValueError(f"Unsupported service_tier: {service_tier!r}")
+
+    anchor_model, worker_model, p2_model = _resolve_provider_models(
+        prov, pass1_anchor_model, pass1_worker_model, pass2_model
+    )
+
+    if chapters == 0 or hanzi == 0:
+        return {
+            "chapters_count": chapters,
+            "total_hanzi": hanzi,
+            "provider": prov,
+            "batch": bool(batch),
+            "service_tier": tier,
+            "models": {
+                "pass1_anchor": anchor_model,
+                "pass1_worker": worker_model,
+                "pass2": p2_model,
+            },
+            "tokens": {
+                "pass1_input": 0,
+                "pass1_output": 0,
+                "pass2_input": 0,
+                "pass2_output": 0,
+                "extras_input": 0,
+                "extras_output": 0,
+            },
+            "costs_usd": {
+                "pass1": 0.0,
+                "pass2": 0.0,
+                "subtext_scout": 0.0,
+                "literary_escalation": 0.0,
+                "total": 0.0,
+            },
+        }
+
+    # Pass 1 token estimation (Story Bible extraction + delta context + lint/recap overhead)
+    pass1_input = int(round(hanzi * 1.35 + chapters * 320))
+    pass1_output = int(round(chapters * 260 + 1800))
+
+    anchor_chapters = min(chapters, PASS1_ANCHOR_CHAPTER_CAP)
+    anchor_share = anchor_chapters / chapters
+    anchor_in = int(round(pass1_input * anchor_share))
+    anchor_out = int(round(pass1_output * anchor_share))
+    worker_in = max(0, pass1_input - anchor_in)
+    worker_out = max(0, pass1_output - anchor_out)
+
+    # Pass 1 runs synchronously in 02_story_bible.py (batch discount applies to Pass 2)
+    pass1_cost = _price_tokens(
+        prov, anchor_model, anchor_in, anchor_out, batch=False, service_tier=tier
+    ) + _price_tokens(
+        prov, worker_model, worker_in, worker_out, batch=False, service_tier=tier
+    )
+
+    # Pass 2 token estimation (prompt + matched bible + ~10% QA auto-heal retry factor)
+    pass2_input = int(round(hanzi * 1.30 + chapters * 1850))
+    pass2_output = int(round(hanzi * 1.60))
+
+    # In batch mode, initial pass (~90%) uses batch rates and QA auto-heal (~10%) runs live
+    if batch and prov in ("anthropic", "gemini"):
+        heal_share = 0.10
+        batch_in = int(round(pass2_input * (1.0 - heal_share)))
+        batch_out = int(round(pass2_output * (1.0 - heal_share)))
+        live_in = max(0, pass2_input - batch_in)
+        live_out = max(0, pass2_output - batch_out)
+        pass2_cost = _price_tokens(
+            prov, p2_model, batch_in, batch_out, batch=True, service_tier=tier
+        ) + _price_tokens(
+            prov, p2_model, live_in, live_out, batch=False, service_tier=tier
+        )
+    else:
+        pass2_cost = _price_tokens(
+            prov, p2_model, pass2_input, pass2_output, batch=False, service_tier=tier
+        )
+
+    # Optional extras
+    extras_input = 0
+    extras_output = 0
+    scout_cost = 0.0
+    escalation_cost = 0.0
+
+    if subtext_scout:
+        s_in = int(round(hanzi * 1.15 + chapters * 450))
+        s_out = int(round(chapters * 180))
+        extras_input += s_in
+        extras_output += s_out
+        scout_cost = _price_tokens(
+            prov, worker_model, s_in, s_out, batch=False, service_tier=tier
+        )
+
+    if literary_escalation:
+        # Surgical escalation touches ~12% of total Hanzi on Sonnet 5.5 (or local if local)
+        esc_hanzi = max(200, int(round(hanzi * 0.12)))
+        esc_calls = max(1, round(chapters * 0.20))
+        e_in = int(round(esc_hanzi * 1.30 + esc_calls * 650))
+        e_out = int(round(esc_hanzi * 1.55))
+        extras_input += e_in
+        extras_output += e_out
+        esc_provider = "local" if prov == "local" else "anthropic"
+        esc_model = worker_model if prov == "local" else "claude-sonnet-5-5"
+        escalation_cost = _price_tokens(
+            esc_provider, esc_model, e_in, e_out, batch=False, service_tier="standard"
+        )
+
+    pass1_usd = round(pass1_cost, 4)
+    pass2_usd = round(pass2_cost, 4)
+    scout_usd = round(scout_cost, 4)
+    esc_usd = round(escalation_cost, 4)
+    total_usd = round(pass1_cost + pass2_cost + scout_cost + escalation_cost, 4)
+
+    return {
+        "chapters_count": chapters,
+        "total_hanzi": hanzi,
+        "provider": prov,
+        "batch": bool(batch),
+        "service_tier": tier,
+        "models": {
+            "pass1_anchor": anchor_model,
+            "pass1_worker": worker_model,
+            "pass2": p2_model,
+        },
+        "tokens": {
+            "pass1_input": pass1_input,
+            "pass1_output": pass1_output,
+            "pass2_input": pass2_input,
+            "pass2_output": pass2_output,
+            "extras_input": extras_input,
+            "extras_output": extras_output,
+        },
+        "costs_usd": {
+            "pass1": pass1_usd,
+            "pass2": pass2_usd,
+            "subtext_scout": scout_usd,
+            "literary_escalation": esc_usd,
+            "total": total_usd,
+        },
+    }
+
+
+def estimate_book_cost(
+    work_dir: Path, raw_dir: Path, slug: str, **opts: Any
+) -> dict[str, Any]:
+    """Estimate cost for a specific book from work/<slug>/chapters.json or raw/<slug>/<slug>.txt."""
+    work_book_dir = _validate_slug_dir(work_dir, slug)
+    raw_book_dir = _validate_slug_dir(raw_dir, slug)
+
+    chapters_json = work_book_dir / "chapters.json"
+    chapters_count = 0
+    total_hanzi = 0
+    source = ""
+
+    if chapters_json.is_file():
+        chapters = json.loads(chapters_json.read_text(encoding="utf-8"))
+        if not isinstance(chapters, list):
+            raise ValueError(f"Expected list in {chapters_json}")
+        chapters_count = len(chapters)
+        for ch in chapters:
+            if not isinstance(ch, dict):
+                continue
+            hc = ch.get("hanzi_count")
+            if hc is not None:
+                total_hanzi += int(hc)
+            else:
+                total_hanzi += len(_HANZI_RE.findall(str(ch.get("text", ""))))
+        source = "chapters.json"
+    else:
+        raw_txt = raw_book_dir / f"{slug}.txt"
+        if not raw_txt.is_file():
+            candidates = sorted(raw_book_dir.glob("*.txt")) if raw_book_dir.is_dir() else []
+            if not candidates:
+                raise FileNotFoundError(
+                    f"Neither {chapters_json} nor {raw_txt} exists for slug {slug!r}"
+                )
+            raw_txt = candidates[0]
+
+        ingest_mod = importlib.import_module("01_ingest")
+        decoded, _ = ingest_mod.decode_raw_bytes(raw_txt.read_bytes())
+        total_hanzi = ingest_mod.count_hanzi(decoded)
+        header_hits = sum(
+            1
+            for ln in decoded.splitlines()
+            if ingest_mod.CHAPTER_HEADER_RE.match(ln.strip())
+        )
+        if header_hits > 0:
+            chapters_count = header_hits
+        elif total_hanzi > 0:
+            chapters_count = max(1, round(total_hanzi / DEFAULT_HANZI_PER_CHAPTER))
+        else:
+            chapters_count = 0
+        source = raw_txt.name
+
+    result = estimate_cost(
+        chapters_count=chapters_count,
+        total_hanzi=total_hanzi,
+        **opts,
+    )
+    result["slug"] = slug
+    result["source"] = source
+    return result
+
+
+def estimate_all_profiles(
+    chapters_count: int,
+    total_hanzi: int,
+    *,
+    subtext_scout: bool = False,
+    literary_escalation: bool = False,
+) -> list[dict[str, Any]]:
+    """Compare estimated cost across all supported LoreLock execution profiles."""
+    profiles: list[tuple[str, str, dict[str, Any]]] = [
+        (
+            "anthropic_hybrid_batch",
+            "Anthropic Hybrid Batch (Sonnet 5.5 Anchor + Haiku 5.5)",
+            {
+                "provider": "anthropic",
+                "pass1_anchor_model": "claude-sonnet-5-5",
+                "pass1_worker_model": "claude-haiku-5-5",
+                "pass2_model": "claude-haiku-5-5",
+                "batch": True,
+                "service_tier": "standard",
+            },
+        ),
+        (
+            "anthropic_live",
+            "Anthropic Live (Sonnet 5.5 Anchor + Haiku 5.5)",
+            {
+                "provider": "anthropic",
+                "pass1_anchor_model": "claude-sonnet-5-5",
+                "pass1_worker_model": "claude-haiku-5-5",
+                "pass2_model": "claude-haiku-5-5",
+                "batch": False,
+                "service_tier": "standard",
+            },
+        ),
+        (
+            "gemini_flex",
+            "Gemini 3.8 Flash Flex (50% Discount)",
+            {
+                "provider": "gemini",
+                "pass1_anchor_model": GEMINI_MODEL,
+                "pass1_worker_model": GEMINI_MODEL,
+                "pass2_model": GEMINI_MODEL,
+                "batch": False,
+                "service_tier": "flex",
+            },
+        ),
+        (
+            "gemini_batch",
+            "Gemini 3.8 Flash Batch (50% Discount)",
+            {
+                "provider": "gemini",
+                "pass1_anchor_model": GEMINI_MODEL,
+                "pass1_worker_model": GEMINI_MODEL,
+                "pass2_model": GEMINI_MODEL,
+                "batch": True,
+                "service_tier": "standard",
+            },
+        ),
+        (
+            "gemini_standard",
+            "Gemini 3.8 Flash Standard",
+            {
+                "provider": "gemini",
+                "pass1_anchor_model": GEMINI_MODEL,
+                "pass1_worker_model": GEMINI_MODEL,
+                "pass2_model": GEMINI_MODEL,
+                "batch": False,
+                "service_tier": "standard",
+            },
+        ),
+        (
+            "deepseek",
+            "DeepSeek Flash",
+            {
+                "provider": "deepseek",
+                "pass1_anchor_model": "deepseek-flash",
+                "pass1_worker_model": "deepseek-flash",
+                "pass2_model": "deepseek-flash",
+                "batch": False,
+                "service_tier": "standard",
+            },
+        ),
+    ]
+
+    comparisons: list[dict[str, Any]] = []
+    for profile_id, profile_name, opts in profiles:
+        est = estimate_cost(
+            chapters_count=chapters_count,
+            total_hanzi=total_hanzi,
+            subtext_scout=subtext_scout,
+            literary_escalation=literary_escalation,
+            **opts,
+        )
+        est["profile_id"] = profile_id
+        est["profile"] = profile_name
+        comparisons.append(est)
+    return comparisons
