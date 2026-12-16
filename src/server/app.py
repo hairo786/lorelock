@@ -83,7 +83,7 @@ from .tls import (
 )
 from .ws import WebSocketConnection, WebSocketProtocolError, is_websocket_upgrade
 
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 HANZI_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 WORD_COUNT_RE = re.compile(r"\b[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*\b")
 

@@ -1,4 +1,4 @@
-# LoreLock Studio v1.0
+# LoreLock Studio v1.1
 
 **A local-first Windows desktop app for consistent novel translation, Story Bible continuity, bilingual reading, and EPUB / audiobook publishing.**
 
@@ -17,7 +17,7 @@ Instead of translating one chapter at a time (where character names, titles, and
 
 ## Download & Install (Windows — 1 Minute)
 
-1. Download **`LoreLockStudio-v1.0.0-Windows.zip`** from the [Releases](https://github.com/hairo786/lorelock/releases) page.
+1. Download **`LoreLockStudio-v1.1.0-Windows.zip`** from the [Releases](https://github.com/hairo786/lorelock/releases) page.
 2. Right-click the ZIP file → **Extract All…**
 3. Open the extracted folder and double-click **`Install-LoreLock.bat`**.
    - This installs the app cleanly into `%LOCALAPPDATA%\LoreLock\App` and adds **LoreLock Studio** shortcuts to your **Desktop** and **Start Menu**.
@@ -26,7 +26,7 @@ Instead of translating one chapter at a time (where character names, titles, and
 
 > **Windows SmartScreen note:** Because LoreLock is a free, unsigned open-source desktop app, Windows Defender SmartScreen may show *"Windows protected your PC"* on first run. Click **More info → Run anyway**. You can also verify the download integrity against the `.sha256` file included in the release:
 > ```powershell
-> Get-FileHash .\LoreLockStudio-v1.0.0-Windows.zip -Algorithm SHA256
+> Get-FileHash .\LoreLockStudio-v1.1.0-Windows.zip -Algorithm SHA256
 > ```
 
 ---
@@ -37,7 +37,7 @@ Instead of translating one chapter at a time (where character names, titles, and
 Drag and drop a manuscript you own (`.txt`, `.epub`, `.docx`, `.pdf`, `.md`, `.html`, `.zip`, or `.cbz`) or paste chapter text directly. LoreLock automatically splits chapters and detects the source language (Chinese, Japanese, Korean, or English). If your manuscript contains repeated headers, footers, or boilerplate lines across chapters, LoreLock highlights them so you can explicitly choose which ones (if any) to remove.
 
 ### 2. Preview Cost & Translate Consistently
-Pick your AI provider (**Google Gemini**, **Anthropic Claude**, **DeepSeek**, or a local OpenAI-compatible model), review the **Live Cost Estimate** before spending a cent, and click **Translate**. If you pause or stop midway, LoreLock resumes right where it left off without re-paying for finished chapters.
+Pick your AI provider (**Google Gemini**, **Anthropic Claude**, **DeepSeek**, **OpenRouter** *(1 key for Gemini, Claude, DeepSeek, and more)*, or a local OpenAI-compatible model), review the **Live Cost Estimate** before spending a cent, and click **Translate**. If you pause or stop midway, LoreLock resumes right where it left off without re-paying for finished chapters.
 
 ![LoreLock Translate & Cost Estimator](docs/screenshots/02-translate-workspace.png)
 
@@ -56,14 +56,20 @@ Read in distraction-free **Dark Ink** or **Warm Parchment** mode, toggle **Side-
 | :---: | :---: |
 | ![Encrypted API Key Vault](docs/screenshots/05-api-key-vault.png) | ![Advanced Studio](docs/screenshots/06-advanced-studio.png) |
 
+| Zero-Cost Prompt Inspector & Lookahead |
+| :---: |
+| ![Zero-Cost Prompt Inspector & Lookahead](docs/screenshots/07-prompt-inspector.png) |
+
 ---
 
 ## Key Features
 
 - **Simple Mode + Advanced Studio:** Start in beginner-friendly 3-step Simple Mode, or switch anytime to **Advanced Studio** for full Story Bible editing, batch/Flex API tiers, Quality Audit inspection, custom calque dictionaries, LAN access with RBAC login, and OPDS feeds for e-readers.
-- **Encrypted API Key Vault:** Your API keys are encrypted at rest using **Windows DPAPI** (`CryptProtectData`) tied to your Windows login — never stored in plain text or sent anywhere except your chosen AI provider.
+- **Prose Craft & Configurable Lookahead:** Automatic natural-cadence filler pruning (stripping repetitive Chinese qualifiers while preserving every plot beat), compound-word & **Strict / Reference** glossary handling, and configurable read-only next-chapter lookahead (`10%` default, adjustable `0%`–`25%`).
+- **Interactive Reader & Prompt Inspector:** Highlight any phrase in the reader or side-by-side panes to **Lock in Bible**, **Add Calque**, or **Re-translate Paragraph** with diff preview — plus a zero-cost **Inspect Prompt** modal (`--dump-prompt` on CLI).
+- **1-Key OpenRouter + Encrypted Key Vault:** Use **OpenRouter** to try Gemini, Claude, and DeepSeek with one API key, or connect providers directly. Keys are encrypted at rest using **Windows DPAPI** (`CryptProtectData`) tied to your Windows login — never stored in plain text or sent anywhere except your chosen AI provider.
 - **Multi-Language Support:** Supports **Chinese**, **Japanese**, **Korean**, and **English**, with multi-language output including right-to-left (**Arabic**).
-- **Self-Healing QA:** Automatically detects truncated endings, leaked source characters, and literal idiom calques, and repairs flagged paragraphs surgically.
+- **Self-Healing QA & Audit Guards:** Automatically detects truncated endings, leaked source characters, literal idiom calques, **Filler Density**, **adjacent-chapter duplicates**, and **stray third-language scripts**, repairing flagged paragraphs surgically.
 - **Multi-Voice Audiobooks (8 TTS Backends):** Export chaptered **M4B / MP3** audiobooks using **free Microsoft Edge Neural TTS**, **offline local TTS** (**Piper**, **Kokoro**, **Windows SAPI**), or cloud/self-hosted voices (**OpenAI**, **Gemini**, **ElevenLabs**, and OpenAI-compatible servers like Fish Speech, XTTS, or Chatterbox) — with automatic **Story Bible character casting** and dialogue speaker attribution.
 - **100% Local Library:** Your manuscripts, Story Bibles, covers, and exports stay on your own PC with zero telemetry or external uploads.
 
@@ -121,9 +127,9 @@ New to LoreLock or API keys? Read the step-by-step plain-English guide:
    Get-ChildItem web\js -Recurse -Filter *.js | ForEach-Object { node --check $_.FullName }
    ```
 
-5. **Build the Windows portable ZIP (`dist\LoreLockStudio-v1.0.0-Windows.zip`):**
+5. **Build the Windows portable ZIP (`dist\LoreLockStudio-v1.1.0-Windows.zip`):**
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "1.0.0"
+   powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "1.1.0"
    ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for contribution and security guidelines.

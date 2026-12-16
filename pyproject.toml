@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lorelock"
-version = "1.0.0"
+version = "1.1.0"
 description = "LoreLock Studio — Local-first, BYO multi-language web novel translation workstation, Story Bible editor, bilingual reader, and neural audiobook studio."
 readme = "README.md"
 license = {text = "MIT"}
