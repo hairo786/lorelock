@@ -2501,7 +2501,87 @@ class TestQaFixesParagraphSurgeryAndMultiProvider(unittest.TestCase):
         self.assertEqual(ds_text, "DeepSeek prose.")
         self.assertEqual(ds_reqs[0]["extra_body"], {"thinking": {"type": "disabled"}})
         self.assertNotIn("extra_body", ds_reqs[1])
+        self.assertEqual(ds_reqs[1]["reasoning_effort"], "none")
         self.assertEqual(ds_usage["cached_input"], 600)
+
+        # 3b. Full 3-stage DeepSeek prose fallback + hidden reasoning-token warning
+        ds3_reqs = []
+
+        def fake_ds_prose_3stage(**kwargs):
+            ds3_reqs.append(kwargs)
+            if len(ds3_reqs) == 1:
+                raise _FakeBadRequest("unknown field thinking")
+            if len(ds3_reqs) == 2:
+                raise _FakeBadRequest("unknown field reasoning_effort")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Fallback prose."))],
+                usage=SimpleNamespace(
+                    prompt_tokens=100,
+                    completion_tokens=40,
+                    completion_tokens_details=SimpleNamespace(reasoning_tokens=150),
+                ),
+            )
+
+        fake_ds3_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=fake_ds_prose_3stage))
+        )
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            ds3_text, ds3_usage = llm.call_openai_prose(
+                fake_ds3_client,
+                provider="deepseek",
+                model="deepseek-flash",
+                system_instruction="Translate.",
+                prompt="Source.",
+            )
+        self.assertEqual(ds3_text, "Fallback prose.")
+        self.assertEqual(len(ds3_reqs), 3)
+        self.assertEqual(ds3_reqs[0]["extra_body"], {"thinking": {"type": "disabled"}})
+        self.assertEqual(ds3_reqs[1]["reasoning_effort"], "none")
+        self.assertNotIn("extra_body", ds3_reqs[1])
+        self.assertNotIn("extra_body", ds3_reqs[2])
+        self.assertNotIn("reasoning_effort", ds3_reqs[2])
+        self.assertEqual(ds3_usage["thought"], 150)
+        self.assertIn("[DeepSeek Warning]", stderr_buf.getvalue())
+        self.assertIn("150 reasoning token(s)", stderr_buf.getvalue())
+
+        # 3c. DeepSeek JSON fallback: thinking 400 -> reasoning_effort ("none" and "high")
+        for think_flag, expected_effort in ((False, "none"), (True, "high")):
+            ds_json_reqs = []
+
+            def fake_ds_json(**kwargs):
+                ds_json_reqs.append(kwargs)
+                if len(ds_json_reqs) == 1:
+                    raise _FakeBadRequest("unknown field thinking")
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content='{"name": "Realm", "count": 7}'))],
+                    usage=SimpleNamespace(
+                        prompt_tokens=40,
+                        completion_tokens=10,
+                        completion_tokens_details=SimpleNamespace(reasoning_tokens=0),
+                    ),
+                )
+
+            fake_ds_json_client = SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=fake_ds_json))
+            )
+            parsed_ds, _ = llm.call_openai_json(
+                fake_ds_json_client,
+                provider="deepseek",
+                model="deepseek-flash",
+                system_instruction="Return JSON.",
+                prompt="Extract.",
+                schema_cls=MiniSchema,
+                enable_thinking=think_flag,
+            )
+            self.assertEqual(parsed_ds.count, 7)
+            self.assertEqual(len(ds_json_reqs), 2)
+            self.assertEqual(
+                ds_json_reqs[0]["extra_body"],
+                {"thinking": {"type": "enabled" if think_flag else "disabled"}},
+            )
+            self.assertEqual(ds_json_reqs[1]["reasoning_effort"], expected_effort)
+            self.assertNotIn("extra_body", ds_json_reqs[1])
 
         # DeepSeek cost math check
         cost_ds = tr._compute_cost_usd(

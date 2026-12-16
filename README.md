@@ -7,6 +7,10 @@ Instead of translating one chapter at a time (where character names, titles, and
 1. **Pass 1 — Story Bible:** Maps characters, aliases, cultivation or power tiers, locations, items, and chapter recaps into a locked **Story Bible** before chapter translation begins.
 2. **Pass 2 — Translation, Self-Healing QA & Publishing:** Translates chapters consistently against the locked Story Bible, automatically checks and repairs missing lines, leaked source characters, or clunky idioms, and lets you read side-by-side or export to **EPUB 3**, **HTML**, and **M4B / MP3 audiobooks**.
 
+> **Why Story Bible locking matters** *(example from Chapter 480 of a long web novel)*:
+> - **Generic MTL / single-chapter AI:** *"Lin Chen sucked in a breath of cold air. As a Golden Pill master facing the Red Monarch, she couldn't help but nod his head — after all, they didn't know whether to laugh or cry."* *(drifted realm & title, swapped pronouns, literal calques)*
+> - **LoreLock Studio:** *"Lin Chen drew in a sharp breath. As a Golden Core cultivator facing the Crimson King, he nodded — unsure whether to laugh or groan."* *(Story Bible locked across every chapter + localized idioms)*
+
 ![LoreLock Studio Simple Mode Home](docs/screenshots/01-simple-home.png)
 
 ---
@@ -38,7 +42,7 @@ Pick your AI provider (**Google Gemini**, **Anthropic Claude**, **DeepSeek**, or
 ![LoreLock Translate & Cost Estimator](docs/screenshots/02-translate-workspace.png)
 
 ### 3. Read, Edit, Fix Names & Export
-Read in distraction-free **Dark Ink** or **Warm Parchment** mode, toggle **Side-by-Side** to compare against the original text, edit any paragraph inline, rename any character or term across every chapter in one click, and export clean **EPUB 3**, **HTML**, or **M4B / MP3 audiobooks**.
+Read in distraction-free **Dark Ink** or **Warm Parchment** mode, toggle **Side-by-Side** to compare against the original text, edit any paragraph inline, rename any character or term across every chapter in one click, and export clean **EPUB 3**, **HTML**, or single- and multi-voice **M4B / MP3 audiobooks** (free Edge Neural, offline Piper/Kokoro/Windows SAPI, or cloud voices).
 
 ---
 
@@ -60,6 +64,7 @@ Read in distraction-free **Dark Ink** or **Warm Parchment** mode, toggle **Side-
 - **Encrypted API Key Vault:** Your API keys are encrypted at rest using **Windows DPAPI** (`CryptProtectData`) tied to your Windows login — never stored in plain text or sent anywhere except your chosen AI provider.
 - **Multi-Language Support:** Supports **Chinese**, **Japanese**, **Korean**, and **English**, with multi-language output including right-to-left (**Arabic**).
 - **Self-Healing QA:** Automatically detects truncated endings, leaked source characters, and literal idiom calques, and repairs flagged paragraphs surgically.
+- **Multi-Voice Audiobooks (8 TTS Backends):** Export chaptered **M4B / MP3** audiobooks using **free Microsoft Edge Neural TTS**, **offline local TTS** (**Piper**, **Kokoro**, **Windows SAPI**), or cloud/self-hosted voices (**OpenAI**, **Gemini**, **ElevenLabs**, and OpenAI-compatible servers like Fish Speech, XTTS, or Chatterbox) — with automatic **Story Bible character casting** and dialogue speaker attribution.
 - **100% Local Library:** Your manuscripts, Story Bibles, covers, and exports stay on your own PC with zero telemetry or external uploads.
 
 ---

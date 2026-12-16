@@ -4,6 +4,7 @@ import json
 import os
 import random
 import re
+import sys
 import threading
 import time
 from typing import Any, TypeVar
@@ -284,6 +285,18 @@ def extract_openai_usage(response: Any) -> dict[str, int]:
     }
 
 
+def _warn_unexpected_deepseek_thought(model: str, usage: dict[str, int]) -> None:
+    """Warn to stderr if DeepSeek returns reasoning tokens on a non-thinking call."""
+    thought = int(usage.get("thought") or 0)
+    if thought > 0:
+        print(
+            f"[DeepSeek Warning] {model} returned {thought} reasoning token(s) despite "
+            "non-thinking mode; verify endpoint support for 'thinking' or 'reasoning_effort'.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def _merge_usage(acc: dict[str, int], delta: dict[str, int]) -> dict[str, int]:
     """Sum two usage dicts cleanly."""
     merged = {
@@ -393,7 +406,7 @@ def call_openai_json(
 
     def _run_once(
         think_flag: bool,
-        use_extra_body: bool = True,
+        deepseek_think_mode: str = "thinking",
         use_json_object_fallback: bool = False,
     ) -> tuple[str, dict[str, int]]:
         sys_msg = system_instruction
@@ -415,36 +428,47 @@ def call_openai_json(
             "temperature": temperature,
             "response_format": fmt,
         }
-        if use_extra_body:
-            if provider == "local":
-                req["extra_body"] = {
-                    "chat_template_kwargs": {"enable_thinking": think_flag}
-                }
-            elif provider == "deepseek":
+        if provider == "local":
+            req["extra_body"] = {
+                "chat_template_kwargs": {"enable_thinking": think_flag}
+            }
+        elif provider == "deepseek":
+            if deepseek_think_mode == "thinking":
                 req["extra_body"] = {
                     "thinking": {"type": "enabled" if think_flag else "disabled"}
                 }
+            elif deepseek_think_mode == "reasoning_effort":
+                req["reasoning_effort"] = "high" if think_flag else "none"
 
         try:
             resp = _create_chat_completion_with_backoff(client, **req)
         except Exception as exc:
             if _is_bad_request_error(exc):
-                if use_extra_body and provider == "deepseek":
+                if provider == "deepseek" and deepseek_think_mode == "thinking":
                     return _run_once(
                         think_flag,
-                        use_extra_body=False,
+                        deepseek_think_mode="reasoning_effort",
+                        use_json_object_fallback=use_json_object_fallback,
+                    )
+                if provider == "deepseek" and deepseek_think_mode == "reasoning_effort":
+                    return _run_once(
+                        think_flag,
+                        deepseek_think_mode="none",
                         use_json_object_fallback=use_json_object_fallback,
                     )
                 if not use_json_object_fallback:
                     return _run_once(
                         think_flag,
-                        use_extra_body=use_extra_body,
+                        deepseek_think_mode=deepseek_think_mode,
                         use_json_object_fallback=True,
                     )
             raise
 
         raw_text = _extract_choice_text(resp)
-        return strip_thinking_and_fences(raw_text), extract_openai_usage(resp)
+        usage = extract_openai_usage(resp)
+        if provider == "deepseek" and not think_flag:
+            _warn_unexpected_deepseek_thought(model, usage)
+        return strip_thinking_and_fences(raw_text), usage
 
     total_usage = {"input": 0, "output": 0, "thought": 0, "cached_input": 0}
     cleaned_text, usage1 = _run_once(use_thinking)
@@ -479,7 +503,7 @@ def call_openai_prose(
 ) -> tuple[str, dict[str, int]]:
     """Call an OpenAI-compatible endpoint for non-thinking prose or recap generation."""
 
-    def _build_req(use_extra_body: bool) -> dict[str, Any]:
+    def _build_req(deepseek_think_mode: str) -> dict[str, Any]:
         req: dict[str, Any] = {
             "model": model,
             "messages": [
@@ -489,27 +513,41 @@ def call_openai_prose(
         }
         if temperature is not None:
             req["temperature"] = temperature
-        if use_extra_body:
-            if provider == "local":
-                req["extra_body"] = {
-                    "chat_template_kwargs": {"enable_thinking": False}
-                }
-            elif provider == "deepseek":
+        if provider == "local":
+            req["extra_body"] = {
+                "chat_template_kwargs": {"enable_thinking": False}
+            }
+        elif provider == "deepseek":
+            if deepseek_think_mode == "thinking":
                 req["extra_body"] = {"thinking": {"type": "disabled"}}
+            elif deepseek_think_mode == "reasoning_effort":
+                req["reasoning_effort"] = "none"
         return req
 
-    try:
-        resp = _create_chat_completion_with_backoff(client, **_build_req(True))
-    except Exception as exc:
-        if provider == "deepseek" and _is_bad_request_error(exc):
-            resp = _create_chat_completion_with_backoff(client, **_build_req(False))
-        else:
-            raise
+    if provider == "deepseek":
+        try:
+            resp = _create_chat_completion_with_backoff(client, **_build_req("thinking"))
+        except Exception as exc:
+            if not _is_bad_request_error(exc):
+                raise
+            try:
+                resp = _create_chat_completion_with_backoff(
+                    client, **_build_req("reasoning_effort")
+                )
+            except Exception as exc2:
+                if not _is_bad_request_error(exc2):
+                    raise
+                resp = _create_chat_completion_with_backoff(client, **_build_req("none"))
+    else:
+        resp = _create_chat_completion_with_backoff(client, **_build_req("none"))
 
     text = strip_thinking_and_fences(_extract_choice_text(resp))
     if not text:
         raise RuntimeError("Model returned an empty prose response.")
-    return text, extract_openai_usage(resp)
+    usage = extract_openai_usage(resp)
+    if provider == "deepseek":
+        _warn_unexpected_deepseek_thought(model, usage)
+    return text, usage
 
 
 ANTHROPIC_CONTENT_FILTER_MARKERS = (
