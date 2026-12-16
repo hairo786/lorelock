@@ -204,6 +204,34 @@ SAFE_TRAILING_META_RE = re.compile(
     re.IGNORECASE,
 )
 
+FILLER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("after all", re.compile(r"\bafter\s+all\b", re.IGNORECASE)),
+    (
+        "couldn't help",
+        re.compile(r"\bcould(?:n['’]t|\s+not)\s+help\b", re.IGNORECASE),
+    ),
+    (
+        "it seemed / seemingly",
+        re.compile(r"\b(?:it\s+seemed|seemingly)\b", re.IGNORECASE),
+    ),
+    (
+        "nodded his/her head",
+        re.compile(r"\bnodded\s+(?:his|her|their)\s+head\b", re.IGNORECASE),
+    ),
+    (
+        "shrugged his/her shoulders",
+        re.compile(r"\bshrugged\s+(?:his|her|their)\s+shoulders?\b", re.IGNORECASE),
+    ),
+)
+
+_LATIN_TARGET_LANGS = frozenset({"en", "es", "fr", "de", "pt", "it", "id", "vi"})
+_STRAY_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_STRAY_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+_STRAY_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+ADJACENT_DUPLICATE_MIN_WORDS = 100
+ADJACENT_DUPLICATE_SHINGLE_SIZE = 5
+ADJACENT_DUPLICATE_THRESHOLD = 0.75
+
 
 def min_completeness_ratio_for_hanzi(hanzi_count: int) -> float:
     """Return required minimum words/hanzi completeness ratio for a chapter size."""
@@ -350,6 +378,14 @@ def _chapter_header_regexes(target_lang: str = "en") -> dict[str, Any]:
     }
 
 
+def extract_chapter_body(translation: str) -> str:
+    """Return normalized chapter body text with any leading '## ' header line removed."""
+    lines = normalize_raw_text(translation).split("\n")
+    if lines and lines[0].lstrip().startswith("## "):
+        return "\n".join(lines[1:]).strip()
+    return "\n".join(lines).strip()
+
+
 def compute_body_words_and_ratio(
     translation: str,
     hanzi_count: int,
@@ -357,15 +393,82 @@ def compute_body_words_and_ratio(
     target_lang: str = "en",
 ) -> tuple[int, float]:
     """Count target body words (excluding opening ## header) and compute words/source-char ratio."""
-    lines = normalize_raw_text(translation).split("\n")
-    body = (
-        "\n".join(lines[1:]).strip()
-        if lines and lines[0].lstrip().startswith("## ")
-        else "\n".join(lines).strip()
-    )
+    body = extract_chapter_body(translation)
     word_count = count_target_words(body, target_lang=target_lang)
     ratio = round(word_count / hanzi_count, 4) if hanzi_count > 0 else 1.0
     return word_count, ratio
+
+
+def count_translationese_fillers(text: str) -> dict[str, int]:
+    """Count occurrences of common English translationese filler phrases in chapter prose."""
+    body = extract_chapter_body(text)
+    if not body:
+        return {label: 0 for label, _ in FILLER_PATTERNS}
+    return {label: len(pattern.findall(body)) for label, pattern in FILLER_PATTERNS}
+
+
+def text_word_shingles(
+    text: str,
+    *,
+    n: int = ADJACENT_DUPLICATE_SHINGLE_SIZE,
+) -> tuple[int, set[tuple[str, ...]]]:
+    """Return (word_count, set_of_normalized_n_gram_word_shingles) for chapter body text."""
+    body = extract_chapter_body(text).lower()
+    if not body:
+        return 0, set()
+    words = UNICODE_WORD_RE.findall(body)
+    if len(words) < n or n <= 0:
+        return len(words), set()
+    shingles = {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
+    return len(words), shingles
+
+
+def shingle_jaccard_similarity(
+    text_a: str,
+    text_b: str,
+    *,
+    n: int = ADJACENT_DUPLICATE_SHINGLE_SIZE,
+    min_words: int = ADJACENT_DUPLICATE_MIN_WORDS,
+) -> float:
+    """Compute normalized n-gram word-shingle Jaccard similarity when both bodies have >= min_words."""
+    count_a, shingles_a = text_word_shingles(text_a, n=n)
+    count_b, shingles_b = text_word_shingles(text_b, n=n)
+    if count_a < min_words or count_b < min_words or not shingles_a or not shingles_b:
+        return 0.0
+    union = len(shingles_a | shingles_b)
+    if union == 0:
+        return 0.0
+    return len(shingles_a & shingles_b) / union
+
+
+def find_stray_scripts(
+    text: str,
+    *,
+    source_lang: str = "zh",
+    target_lang: str = "en",
+) -> dict[str, int]:
+    """Detect unexpected Cyrillic, Hangul, or Kana chars when translating to English/Latin targets."""
+    if not text:
+        return {}
+    src_norm = lang_profiles.normalize_source_lang(source_lang)
+    tgt_norm = lang_profiles.normalize_target_lang(target_lang)
+    if tgt_norm not in _LATIN_TARGET_LANGS:
+        return {}
+
+    found: dict[str, int] = {}
+    if src_norm != "ru" and tgt_norm != "ru":
+        cyrillic_cnt = len(_STRAY_CYRILLIC_RE.findall(text))
+        if cyrillic_cnt > 0:
+            found["cyrillic"] = cyrillic_cnt
+    if src_norm != "ko" and tgt_norm != "ko":
+        hangul_cnt = len(_STRAY_HANGUL_RE.findall(text))
+        if hangul_cnt > 0:
+            found["hangul"] = hangul_cnt
+    if src_norm != "ja" and tgt_norm != "ja":
+        kana_cnt = len(_STRAY_KANA_RE.findall(text))
+        if kana_cnt > 0:
+            found["kana"] = kana_cnt
+    return found
 
 
 def detect_refusal(translation: str, ratio: float | None = None) -> str | None:

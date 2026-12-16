@@ -25,6 +25,7 @@ DEFAULT_TAGGER_MODELS: dict[str, str] = {
     "gemini": "gemini-3.8-flash",
     "deepseek": "deepseek-flash",
     "local": "qwen3.5-9b",
+    "openrouter": "google/gemini-2.5-flash",
 }
 
 
@@ -725,7 +726,7 @@ def _invoke_tagger_llm(
         )
         return parsed
 
-    if norm_provider in ("deepseek", "local"):
+    if norm_provider in ("deepseek", "local", "openrouter"):
         client = llm_client.get_openai_client(norm_provider)
         parsed, _usage = llm_client.call_openai_json(
             client,

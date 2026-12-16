@@ -33,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--provider",
-        choices=["gemini", "deepseek", "anthropic", "local", "openai"],
+        choices=["gemini", "deepseek", "anthropic", "local", "openrouter", "openai"],
         default="gemini",
         help="Provider backend to test (default: gemini).",
     )
@@ -109,7 +109,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Thought tokens: {thought_tokens}")
         return
 
-    if provider in ("deepseek", "local"):
+    if provider in ("deepseek", "local", "openrouter"):
         client = llm_client.get_openai_client(provider)
         translation, usage = llm_client.call_openai_prose(
             client,
@@ -132,8 +132,8 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Provider: {provider}")
     print(f"Model: {model}")
     print(f"Translation: {translation}")
-    print(f"Input tokens: {usage.get('input_tokens', 0)}")
-    print(f"Output tokens: {usage.get('output_tokens', 0)}")
+    print(f"Input tokens: {usage.get('input_tokens', usage.get('input', 0))}")
+    print(f"Output tokens: {usage.get('output_tokens', usage.get('output', 0))}")
 
 
 if __name__ == "__main__":

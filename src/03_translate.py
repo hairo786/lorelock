@@ -37,6 +37,11 @@ COMPLETENESS_SEVERE_RATIO = qa_utils.COMPLETENESS_SEVERE_RATIO
 MAX_SINGLE_SHOT_HANZI = 4500
 MEGA_CHUNK_TARGET_HANZI = 3000
 SPLIT_RESCUE_TARGET_HANZI = 1350
+DEFAULT_LOOKAHEAD_PCT = 10.0
+MIN_LOOKAHEAD_PCT = 0.0
+MAX_LOOKAHEAD_PCT = 25.0
+LOOKAHEAD_MIN_CHARS = 120
+LOOKAHEAD_MAX_CHARS = 2000
 SURGERY_BATCH_SIZE = 8
 SURGERY_MAX_BLOCKS_NORMAL = 12
 SURGERY_MAX_BLOCKS_MEGA = 40
@@ -102,14 +107,15 @@ SYSTEM_INSTRUCTION = f"""You are a professional Chinese-to-English web novel tra
 Translate the provided Chinese web novel chapter into natural, fluid, engaging English prose that matches the novel's tone and narrative voice.
 
 Strict translation rules:
-1. Follow EVERY locked character name, gender/pronoun, speech_style/voice, form of address, hierarchy tier, and lore term provided in the chapter context with 100% consistency.
+1. Follow EVERY locked character name, gender/pronoun, speech_style/voice, form of address, hierarchy tier, and lore term provided in the chapter context by default. Entries marked `[reference]` are non-binding context; for locked entries, override ONLY when literal use would cause a factual, grammatical, or unlisted compound-word error (e.g., `白金色` stays "platinum" even if `金色` is locked to "gold"), never for preference or variety.
 2. Consistently translate familiar nickname prefixes (`老` -> Old, `小` -> Little/Young, `哥`/`姐` -> Brother/Sister) rather than leaving mixed Pinyin like "Lao Yang" or "Xiao Fan".
 3. Localize Chinese idioms and set expressions (e.g., `哭笑不得`, or `七窍` rendered naturally as "eyes, nose, and mouth" rather than literal "seven orifices") into natural English equivalents instead of literal word-for-word phrasing.
 4. Translate the chapter title using the exact same locked glossary terms.
 5. Preserve all paragraph breaks and [System] / status panel formatting cleanly.
 6. Zero omissions, zero summarizing, zero Chinese characters left behind, and zero translator notes or commentary.
-7. {NO_SILENT_LYRIC_OMISSION_RULE}
-8. Output ONLY the translated chapter, starting strictly on the first line with:
+7. Natural cadence: never drop sentences, plot beats, or paragraphs, but DO drop redundant Chinese filler qualifiers (`毕竟` "after all", `似乎` "it seemed/seemingly", `不禁`/`忍不住` "couldn't help but") whenever context already carries the nuance, and simplify redundant body-part verbs (`点了点头` -> "nodded", `耸了耸肩` -> "shrugged", `摇了摇头` -> "shook his/her head" only when meaningful).
+8. {NO_SILENT_LYRIC_OMISSION_RULE}
+9. Output ONLY the translated chapter, starting strictly on the first line with:
 ## Chapter {{index}}: {{Translated Title}}
 followed by a single blank line and the complete translated body. Do not wrap output in markdown code fences."""
 
@@ -118,13 +124,14 @@ CONTINUATION_SYSTEM_INSTRUCTION = f"""You are a professional Chinese-to-English 
 Translate the provided continuation segment of a Chinese web novel chapter into natural, fluid, engaging English prose that matches the novel's tone and narrative voice.
 
 Strict translation rules:
-1. Follow EVERY locked character name, gender/pronoun, speech_style/voice, form of address, hierarchy tier, and lore term provided in the chapter context with 100% consistency.
+1. Follow EVERY locked character name, gender/pronoun, speech_style/voice, form of address, hierarchy tier, and lore term provided in the chapter context by default. Entries marked `[reference]` are non-binding context; for locked entries, override ONLY when literal use would cause a factual, grammatical, or unlisted compound-word error (e.g., `白金色` stays "platinum" even if `金色` is locked to "gold"), never for preference or variety.
 2. Consistently translate familiar nickname prefixes (`老` -> Old, `小` -> Little/Young, `哥`/`姐` -> Brother/Sister) rather than leaving mixed Pinyin like "Lao Yang" or "Xiao Fan".
 3. Localize Chinese idioms and set expressions (e.g., `哭笑不得`, or `七窍` rendered naturally as "eyes, nose, and mouth" rather than literal "seven orifices") into natural English equivalents instead of literal word-for-word phrasing.
 4. Preserve all paragraph breaks and [System] / status panel formatting cleanly.
 5. Zero omissions, zero summarizing, zero Chinese characters left behind, and zero translator notes or commentary.
-6. {NO_SILENT_LYRIC_OMISSION_RULE}
-7. Continue seamlessly from the previous segment. Output ONLY the continued body prose with NO `## Chapter` heading, NO "Part 2" or continuation labels, and NO recap or meta-commentary. Do not wrap output in markdown code fences."""
+6. Natural cadence: never drop sentences, plot beats, or paragraphs, but DO drop redundant Chinese filler qualifiers (`毕竟` "after all", `似乎` "it seemed/seemingly", `不禁`/`忍不住` "couldn't help but") whenever context already carries the nuance, and simplify redundant body-part verbs (`点了点头` -> "nodded", `耸了耸肩` -> "shrugged", `摇了摇头` -> "shook his/her head" only when meaningful).
+7. {NO_SILENT_LYRIC_OMISSION_RULE}
+8. Continue seamlessly from the previous segment. Output ONLY the continued body prose with NO `## Chapter` heading, NO "Part 2" or continuation labels, and NO recap or meta-commentary. Do not wrap output in markdown code fences."""
 
 PARAGRAPH_SURGERY_SYSTEM_INSTRUCTION = """You are a professional Chinese-to-English web novel localization editor performing targeted Paragraph Surgery.
 
@@ -156,8 +163,8 @@ Rules:
 2. Keep the exact paragraph count and do NOT output `[CONTEXT BEFORE]` or `[CONTEXT AFTER]` lines.
 3. Zero leftover Chinese characters, zero commentary or translator notes, and never drop or alter any locked glossary term."""
 
-SCOUT_PROVIDERS = ("local", "deepseek", "gemini", "anthropic")
-ESCALATION_PROVIDERS = ("anthropic", "gemini", "deepseek", "local")
+SCOUT_PROVIDERS = ("local", "deepseek", "gemini", "anthropic", "openrouter")
+ESCALATION_PROVIDERS = ("anthropic", "gemini", "deepseek", "local", "openrouter")
 LITERARY_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?；;、\n]+")
 OPERA_LYRIC_CUE_RE = re.compile(
     r"(?:唱段|唱道|唱词|戏词|曲词|歌谣|民谣|小调|吟唱|轻唱|哼唱|[♪♫♬])"
@@ -576,7 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=list(SCOUT_PROVIDERS),
         default="local",
-        help='Provider backend for --subtext-scout: "local" (default), "deepseek", "gemini", or "anthropic".',
+        help='Provider backend for --subtext-scout: "local" (default), "deepseek", "gemini", "anthropic", or "openrouter".',
     )
     parser.add_argument(
         "--scout-model",
@@ -601,7 +608,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=list(ESCALATION_PROVIDERS),
         default="anthropic",
-        help='Provider backend for --literary-escalation: "anthropic" (default), "gemini", "deepseek", or "local".',
+        help='Provider backend for --literary-escalation: "anthropic" (default), "gemini", "deepseek", "local", or "openrouter".',
     )
     parser.add_argument(
         "--escalation-model",
@@ -640,6 +647,24 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable per-book ephemeral Story Bible prompt caching for Anthropic Pass 2 (default: True).",
+    )
+    parser.add_argument(
+        "--lookahead",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include a read-only opening preview of the next chapter for continuity (default: True; use --no-lookahead to disable).",
+    )
+    parser.add_argument(
+        "--lookahead-pct",
+        type=float,
+        default=DEFAULT_LOOKAHEAD_PCT,
+        help=f"Percentage of the next chapter to include as read-only lookahead (0-25, default: {DEFAULT_LOOKAHEAD_PCT:g}; 0 disables).",
+    )
+    parser.add_argument(
+        "--dump-prompt",
+        type=int,
+        default=None,
+        help="Print the exact system instruction and rendered user prompt for the given chapter index and exit 0 with zero API calls.",
     )
     return parser
 
@@ -1250,6 +1275,120 @@ def _load_json(path: Path, label: str) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _is_strict_entry(entry: dict[str, Any]) -> bool:
+    """Return True unless entry explicitly sets strict=False."""
+    strict = entry.get("strict", True)
+    return True if strict is None else bool(strict)
+
+
+_SENTENCE_END_RE = re.compile(r"[。！？.!?…][”」』\"'\u2019)]?")
+_CLAUSE_BREAK_RE = re.compile(r"[，,;；\s]")
+
+
+def _normalize_lookahead_pct(lookahead_pct: float | None) -> float:
+    """Clamp optional lookahead percentage into [MIN_LOOKAHEAD_PCT, MAX_LOOKAHEAD_PCT]."""
+    if lookahead_pct is None:
+        return DEFAULT_LOOKAHEAD_PCT
+    val = float(lookahead_pct)
+    if val <= MIN_LOOKAHEAD_PCT:
+        return MIN_LOOKAHEAD_PCT
+    return min(MAX_LOOKAHEAD_PCT, val)
+
+
+def _trim_to_clean_boundary(text: str, budget: int) -> str:
+    """Trim text within budget to the cleanest paragraph, sentence, or clause boundary."""
+    if budget <= 0:
+        return ""
+    if len(text) <= budget:
+        return text
+    window = text[:budget]
+
+    para_floor = int(budget * 0.55)
+    last_para = window.rfind("\n\n")
+    if last_para >= para_floor:
+        trimmed = window[:last_para].rstrip()
+        if trimmed:
+            return trimmed
+
+    sent_floor = int(budget * 0.55)
+    last_sent_end = -1
+    for m in _SENTENCE_END_RE.finditer(window):
+        if m.end() >= sent_floor:
+            last_sent_end = m.end()
+    if last_sent_end > 0:
+        trimmed = window[:last_sent_end].rstrip()
+        if trimmed:
+            return trimmed
+
+    clause_floor = int(budget * 0.75)
+    last_clause_end = -1
+    for m in _CLAUSE_BREAK_RE.finditer(window):
+        if m.start() >= clause_floor:
+            last_clause_end = m.end() if m.group(0) in ("，", ",", ";", "；") else m.start()
+    if last_clause_end > 0:
+        trimmed = window[:last_clause_end].rstrip()
+        if trimmed:
+            return trimmed
+
+    return window.rstrip()
+
+
+def extract_lookahead_preview(
+    next_chapter: dict[str, Any] | None,
+    max_chars: int | None = None,
+    *,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
+    min_chars: int = LOOKAHEAD_MIN_CHARS,
+    max_cap_chars: int = LOOKAHEAD_MAX_CHARS,
+) -> str | None:
+    """Return normalized opening preview of the next chapter's text, or None."""
+    if not next_chapter or not isinstance(next_chapter, dict):
+        return None
+    if max_chars is not None:
+        if max_chars <= 0:
+            return None
+        flat = re.sub(r"\s+", " ", str(next_chapter.get("text") or "")).strip()
+        if not flat:
+            return None
+        return flat if len(flat) <= max_chars else flat[:max_chars].rstrip()
+
+    raw = str(next_chapter.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = [
+        re.sub(r"[ \t\n]+", " ", block).strip()
+        for block in re.split(r"\n\s*\n", raw)
+        if block.strip()
+    ]
+    normalized = "\n\n".join(paragraphs).strip()
+    if not normalized:
+        return None
+
+    pct = _normalize_lookahead_pct(lookahead_pct)
+    if pct <= 0.0:
+        return None
+    raw_target = int(round(len(normalized) * (pct / 100.0)))
+    effective_floor = min(len(normalized), max(0, int(min_chars)))
+    effective_ceil = max(effective_floor, int(max_cap_chars))
+    budget = min(len(normalized), max(effective_floor, min(effective_ceil, raw_target)))
+
+    trimmed = _trim_to_clean_boundary(normalized, budget)
+    return trimmed or None
+
+
+def build_next_chapter_map(
+    chapters: list[dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    """Map each chapter index to the immediate next chapter when index+1 exists."""
+    by_index: dict[int, dict[str, Any]] = {}
+    for ch in chapters:
+        if isinstance(ch, dict) and "index" in ch:
+            by_index[int(ch["index"])] = ch
+    return {
+        idx: by_index[idx + 1]
+        for idx in by_index
+        if (idx + 1) in by_index
+    }
+
+
 def match_bible_entries(
     source_blob: str,
     bible: dict[str, Any],
@@ -1301,7 +1440,7 @@ def match_bible_entries(
         alias_matched = any(alias in matched_terms for alias in aliases)
         if zh_matched or alias_matched:
             matched_characters.append(char)
-            if zh_matched:
+            if zh_matched and _is_strict_entry(char):
                 _add_glossary_pair(zh, en)
 
     matched_hierarchies: list[dict[str, Any]] = []
@@ -1311,19 +1450,25 @@ def match_bible_entries(
             tier for tier in tiers if str(tier.get("zh", "")).strip() in matched_terms
         ]
         if matched_tiers:
-            matched_hierarchies.append({"name": ladder.get("name", ""), "tiers": tiers})
+            ladder_out: dict[str, Any] = {"name": ladder.get("name", ""), "tiers": tiers}
+            if "strict" in ladder:
+                ladder_out["strict"] = ladder.get("strict")
+            matched_hierarchies.append(ladder_out)
+            ladder_strict = _is_strict_entry(ladder)
             for tier in matched_tiers:
-                _add_glossary_pair(
-                    str(tier.get("zh", "")),
-                    str(tier.get("en", "")),
-                )
+                if ladder_strict and _is_strict_entry(tier):
+                    _add_glossary_pair(
+                        str(tier.get("zh", "")),
+                        str(tier.get("en", "")),
+                    )
 
     matched_lore: list[dict[str, Any]] = []
     for entry in bible.get("lore_entries", []):
         zh = str(entry.get("zh", "")).strip()
         if zh and zh in matched_terms:
             matched_lore.append(entry)
-            _add_glossary_pair(zh, str(entry.get("en", "")))
+            if _is_strict_entry(entry):
+                _add_glossary_pair(zh, str(entry.get("en", "")))
 
     return {
         "characters": matched_characters,
@@ -1341,8 +1486,9 @@ def build_chapter_context(
     scout_notes: list[dict[str, Any]] | None = None,
     *,
     source_lang: str = "auto",
+    next_chapter_preview: str | None = None,
 ) -> dict[str, Any]:
-    """Pre-filter Story Bible context, calques, and subtext scout notes for this chapter."""
+    """Pre-filter Story Bible context, calques, lookahead preview, and subtext scout notes."""
     source_blob = f"{chapter['title']}\n{chapter['text']}"
     index = int(chapter["index"])
     resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
@@ -1358,6 +1504,11 @@ def build_chapter_context(
         for zh, guide in calque_map.items()
         if zh and zh in source_blob
     ]
+    cleaned_preview = (
+        re.sub(r"\s+", " ", str(next_chapter_preview)).strip() or None
+        if next_chapter_preview
+        else None
+    )
 
     return {
         "world_profile": {
@@ -1366,6 +1517,7 @@ def build_chapter_context(
             "naming_rules": world_profile.get("naming_rules", ""),
         },
         "prev_recap": prev_recap,
+        "next_chapter_preview": cleaned_preview,
         "characters": matched["characters"],
         "hierarchies": matched["hierarchies"],
         "lore_entries": matched["lore_entries"],
@@ -1408,9 +1560,11 @@ def build_book_cache_prefix(
             )
             if not tiers:
                 continue
+            ladder_strict = _is_strict_entry(ladder)
             tiers_str = " -> ".join(
                 f"{int(t.get('order', 0))}. {str(t.get('zh', '')).strip()}="
                 f"{qa_utils.normalize_brackets(str(t.get('en', ''))).strip()}"
+                + ("" if (ladder_strict and _is_strict_entry(t)) else " [reference]")
                 for t in tiers
             )
             lines.append(f"- {str(ladder.get('name') or '').strip()}: {tiers_str}")
@@ -1429,7 +1583,8 @@ def build_book_cache_prefix(
             alias_part = f" | aliases: {', '.join(aliases)}" if aliases else ""
             voice = str(ch.get("speech_style") or "").strip()
             voice_part = f" | voice: {voice}" if voice else ""
-            lines.append(f"- {zh} -> {en} | {gender}{alias_part}{voice_part}")
+            ref_tag = "" if _is_strict_entry(ch) else " [reference]"
+            lines.append(f"- {zh} -> {en}{ref_tag} | {gender}{alias_part}{voice_part}")
 
     lore_entries = [e for e in (bible.get("lore_entries") or []) if isinstance(e, dict)]
     if lore_entries:
@@ -1441,7 +1596,8 @@ def build_book_cache_prefix(
             if not zh or not en:
                 continue
             topic = str(entry.get("topic") or "lore").strip()
-            lines.append(f"- {zh} -> {en} [{topic}]")
+            ref_tag = "" if _is_strict_entry(entry) else " [reference]"
+            lines.append(f"- {zh} -> {en}{ref_tag} [{topic}]")
 
     out: list[str] = []
     total = 0
@@ -1557,17 +1713,20 @@ def build_translation_prompt(
             speech_style = str(char.get("speech_style", "")).strip()
             style_part = f" | speech_style: {speech_style}" if speech_style else ""
             char_en = qa_utils.normalize_brackets(str(char.get("en", ""))).strip()
+            ref_tag = "" if _is_strict_entry(char) else " [reference]"
             sections.append(
-                f"- {char['zh']} -> {char_en} | gender: {char['gender']} | "
-                f"aliases: {aliases} | role: {char['role']}{style_part} | address: {char['address_notes']}"
+                f"- {char['zh']} -> {char_en}{ref_tag} | gender: {char.get('gender', 'unknown')} | "
+                f"aliases: {aliases} | role: {char.get('role', '')}{style_part} | address: {char.get('address_notes', '')}"
             )
         sections.append("")
 
     if context["hierarchies"]:
         sections.append("=== LOCKED HIERARCHY LADDERS (LOWEST TO HIGHEST) ===")
         for ladder in context["hierarchies"]:
+            ladder_strict = _is_strict_entry(ladder)
             tiers_str = " -> ".join(
-                f"{tier['order']}. {tier['zh']} = {qa_utils.normalize_brackets(str(tier.get('en', ''))).strip()}"
+                f"{tier.get('order', 0)}. {tier['zh']} = {qa_utils.normalize_brackets(str(tier.get('en', ''))).strip()}"
+                + ("" if (ladder_strict and _is_strict_entry(tier)) else " [reference]")
                 for tier in ladder["tiers"]
             )
             sections.append(f"- {ladder['name']}: {tiers_str}")
@@ -1577,8 +1736,9 @@ def build_translation_prompt(
         sections.append("=== LOCKED LORE TERMS ===")
         for entry in context["lore_entries"]:
             entry_en = qa_utils.normalize_brackets(str(entry.get("en", ""))).strip()
+            ref_tag = "" if _is_strict_entry(entry) else " [reference]"
             sections.append(
-                f"- {entry['zh']} -> {entry_en} [{entry['topic']}]: {entry['usage_note']}"
+                f"- {entry['zh']} -> {entry_en}{ref_tag} [{entry.get('topic', 'lore')}]: {entry.get('usage_note', '')}"
             )
         sections.append("")
 
@@ -1599,6 +1759,17 @@ def build_translation_prompt(
         for item in context["calques"]:
             sections.append(f"- {item['zh']} -> {item['guidance']}")
         sections.append("")
+
+    next_preview = str(context.get("next_chapter_preview") or "").strip()
+    if next_preview:
+        sections.extend(
+            [
+                "=== NEXT CHAPTER OPENING (READ-ONLY CONTEXT — DO NOT TRANSLATE) ===",
+                next_preview,
+                "Warning: Read-only continuity preview — do NOT translate or summarize any part of this next-chapter opening into the current chapter.",
+                "",
+            ]
+        )
 
     if qa_feedback:
         sections.append("=== QA FIXES REQUIRED (RETRY) ===")
@@ -1621,6 +1792,65 @@ def build_translation_prompt(
         ]
     )
     return "\n".join(sections)
+
+
+def build_chapter_prompt_preview(
+    chapter: dict[str, Any],
+    bible: dict[str, Any],
+    recap_by_index: dict[int, str],
+    *,
+    next_chapter: dict[str, Any] | None = None,
+    calques: dict[str, str] | None = None,
+    scout_notes: list[dict[str, Any]] | None = None,
+    source_lang: str = "auto",
+    target_lang: str = "en",
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
+) -> dict[str, Any]:
+    """Build a zero-cost preview of system_instruction, user_prompt, context, and prompt stats."""
+    resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
+    resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
+    next_preview = extract_lookahead_preview(
+        next_chapter, lookahead_pct=effective_pct
+    )
+    context = build_chapter_context(
+        chapter,
+        bible,
+        recap_by_index,
+        calques=calques,
+        scout_notes=scout_notes,
+        source_lang=resolved_lang,
+        next_chapter_preview=next_preview,
+    )
+    system_instruction = build_system_instruction(resolved_lang, resolved_target)
+    user_prompt = build_translation_prompt(
+        chapter,
+        context,
+        qa_feedback=None,
+        target_lang=resolved_target,
+    )
+    total_chars = len(system_instruction) + len(user_prompt)
+    stats = {
+        "characters": len(context["characters"]),
+        "hierarchies": len(context["hierarchies"]),
+        "lore_entries": len(context["lore_entries"]),
+        "required_glossary": len(context["required_glossary"]),
+        "calques": len(context["calques"]),
+        "scout_notes": len(context["scout_notes"]),
+        "has_prev_recap": bool(context.get("prev_recap")),
+        "has_next_lookahead": bool(context.get("next_chapter_preview")),
+        "lookahead_pct": effective_pct,
+        "lookahead_chars": len(next_preview or ""),
+        "system_chars": len(system_instruction),
+        "user_chars": len(user_prompt),
+        "approx_tokens": max(1, (total_chars + 3) // 4),
+    }
+    return {
+        "system_instruction": system_instruction,
+        "user_prompt": user_prompt,
+        "context": context,
+        "stats": stats,
+    }
 
 
 def _normalize_translation(raw_text: str) -> str:
@@ -2814,6 +3044,8 @@ def translate_chapter_chunked(
     source_lang: str = "auto",
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> tuple[str, tuple[int, int, int, int, int], dict[str, Any]]:
     """Translate a chapter sequentially in paragraph-aligned chunks and stitch seamlessly."""
     index = int(chapter["index"])
@@ -2825,6 +3057,14 @@ def translate_chapter_chunked(
     hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
     sys_primary = build_system_instruction(resolved_lang, resolved_target)
     sys_cont = build_continuation_system_instruction(resolved_lang, resolved_target)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
+    final_next_preview = (
+        extract_lookahead_preview(
+            next_chapter_by_index.get(index), lookahead_pct=effective_pct
+        )
+        if next_chapter_by_index is not None
+        else context.get("next_chapter_preview")
+    )
 
     chunks = split_chinese_into_chunks(
         raw_text,
@@ -2833,8 +3073,13 @@ def translate_chapter_chunked(
         source_lang=resolved_lang,
     )
     if len(chunks) <= 1:
+        single_context = (
+            {**context, "next_chapter_preview": final_next_preview}
+            if final_next_preview and not context.get("next_chapter_preview")
+            else context
+        )
         prompt = build_translation_prompt(
-            chapter, context, qa_feedback=None, target_lang=resolved_target
+            chapter, single_context, qa_feedback=None, target_lang=resolved_target
         )
         raw, toks = _invoke_translation_model(
             prompt,
@@ -2881,6 +3126,13 @@ def translate_chapter_chunked(
             "title": raw_title if chunk_num == 1 else "",
             "text": chunk_text,
         }
+        chunk_next_preview = (
+            extract_lookahead_preview(
+                {"text": chunks[chunk_num]}, lookahead_pct=effective_pct
+            )
+            if chunk_num < total_chunks and effective_pct > 0.0
+            else (final_next_preview if chunk_num == total_chunks else None)
+        )
         if bible is not None and hanzi_count > MAX_SINGLE_SHOT_HANZI:
             chunk_context = build_chapter_context(
                 chunk_chapter,
@@ -2890,10 +3142,17 @@ def translate_chapter_chunked(
                 else {},
                 calques=calques,
                 source_lang=resolved_lang,
+                next_chapter_preview=chunk_next_preview,
             )
         else:
             chunk_context = (
-                context if chunk_num == 1 else {**context, "prev_recap": None}
+                {**context, "next_chapter_preview": chunk_next_preview}
+                if chunk_num == 1
+                else {
+                    **context,
+                    "prev_recap": None,
+                    "next_chapter_preview": chunk_next_preview,
+                }
             )
 
         if chunk_num == 1:
@@ -3113,6 +3372,8 @@ def heal_chapter_from_initial(
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
     cached_book_context: str | None = None,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> dict[str, Any]:
     """Run synchronous self-healing retries (Split Rescue / Guarded Surgery / full retry)."""
     index = int(chapter["index"])
@@ -3121,6 +3382,11 @@ def heal_chapter_from_initial(
     resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
+    next_preview = extract_lookahead_preview(
+        next_chapter_by_index.get(index) if next_chapter_by_index else None,
+        lookahead_pct=effective_pct,
+    )
     context = build_chapter_context(
         chapter,
         bible,
@@ -3128,6 +3394,7 @@ def heal_chapter_from_initial(
         calques=calques,
         scout_notes=scout_notes,
         source_lang=resolved_lang,
+        next_chapter_preview=next_preview,
     )
     sys_primary = build_system_instruction(resolved_lang, resolved_target)
     sys_surgery = build_paragraph_surgery_system_instruction(
@@ -3249,6 +3516,8 @@ def heal_chapter_from_initial(
                         source_lang=resolved_lang,
                         target_lang=resolved_target,
                         calques=calques,
+                        next_chapter_by_index=next_chapter_by_index,
+                        lookahead_pct=effective_pct,
                     )
                     primary_tokens = _add_tokens(primary_tokens, toks)
                     fallback_meta = _merge_fallback_meta(fallback_meta, fb_delta)
@@ -3364,6 +3633,7 @@ def heal_chapter_from_initial(
                             source_lang=resolved_lang,
                             target_lang=resolved_target,
                             calques=calques,
+                            next_chapter_by_index=next_chapter_by_index,
                         )
                         primary_tokens = _add_tokens(primary_tokens, toks)
                         fallback_meta = _merge_fallback_meta(fallback_meta, fb_delta)
@@ -3466,6 +3736,8 @@ def translate_chapter(
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
     cached_book_context: str | None = None,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> dict[str, Any]:
     """Translate a single chapter with proactive mega-chapter chunking, QA checks, and healing."""
     index = int(chapter["index"])
@@ -3474,6 +3746,11 @@ def translate_chapter(
     resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
+    next_preview = extract_lookahead_preview(
+        next_chapter_by_index.get(index) if next_chapter_by_index else None,
+        lookahead_pct=effective_pct,
+    )
     context = build_chapter_context(
         chapter,
         bible,
@@ -3481,6 +3758,7 @@ def translate_chapter(
         calques=calques,
         scout_notes=scout_notes,
         source_lang=resolved_lang,
+        next_chapter_preview=next_preview,
     )
     sys_primary = build_system_instruction(resolved_lang, resolved_target)
     initial_fallback_meta: dict[str, Any] = {}
@@ -3504,6 +3782,8 @@ def translate_chapter(
                 source_lang=resolved_lang,
                 target_lang=resolved_target,
                 calques=calques,
+                next_chapter_by_index=next_chapter_by_index,
+                lookahead_pct=effective_pct,
             )
         else:
             prompt = build_translation_prompt(
@@ -3559,6 +3839,10 @@ def translate_chapter(
         heal_kwargs["target_lang"] = resolved_target
     if calques is not None:
         heal_kwargs["calques"] = calques
+    if next_chapter_by_index is not None:
+        heal_kwargs["next_chapter_by_index"] = next_chapter_by_index
+    if effective_pct != DEFAULT_LOOKAHEAD_PCT:
+        heal_kwargs["lookahead_pct"] = effective_pct
     return heal_chapter_from_initial(
         chapter=chapter,
         bible=bible,
@@ -3612,6 +3896,24 @@ def _compute_provider_tokens_cost(
             + (t_cached / 1_000_000) * ant_rates["cache_read"]
             + (t_out / 1_000_000) * ant_rates["output"]
         )
+    if provider == "openrouter":
+        estimator = getattr(llm_client, "estimate_openrouter_cost", None)
+        if callable(estimator):
+            return float(
+                estimator(
+                    model,
+                    {
+                        "input": t_in,
+                        "output": t_out,
+                        "thought": t_thought,
+                        "cached_input": int(toks.get("cached_input", 0)),
+                    },
+                )
+            )
+        return (
+            (t_in / 1_000_000) * 0.50
+            + ((t_out + t_thought) / 1_000_000) * 1.50
+        )
     return (
         (t_in / 1_000_000) * INPUT_COST_PER_M
         + ((t_out + t_thought) / 1_000_000) * OUTPUT_COST_PER_M
@@ -3661,6 +3963,10 @@ def _compute_cost_usd(
                 + (t_cached / 1_000_000) * llm_client.DEEPSEEK_CACHED_INPUT_COST_PER_M
                 + ((t_out + t_thought) / 1_000_000) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M
             )
+            continue
+
+        if provider == "openrouter":
+            total_cost += _compute_provider_tokens_cost(toks, "openrouter", model)
             continue
 
         if provider == "anthropic":
@@ -4042,6 +4348,8 @@ def _translate_mega_chapters_sync(
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
     cached_book_context: str | None = None,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> None:
     """Translate mega-chapters (> MAX_SINGLE_SHOT_HANZI) sequentially per chapter via chunked sync translator."""
     if not mega_chapters:
@@ -4054,6 +4362,7 @@ def _translate_mega_chapters_sync(
         service_tier = "standard"
     extra_tier_kw = {"service_tier": service_tier} if service_tier != "standard" else {}
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
     lang_kw: dict[str, Any] = {}
     if source_lang != "auto":
         lang_kw["source_lang"] = source_lang
@@ -4063,6 +4372,10 @@ def _translate_mega_chapters_sync(
         lang_kw["calques"] = calques
     if args.provider == "anthropic" and cached_book_context:
         lang_kw["cached_book_context"] = cached_book_context
+    if next_chapter_by_index is not None:
+        lang_kw["next_chapter_by_index"] = next_chapter_by_index
+    if effective_pct != DEFAULT_LOOKAHEAD_PCT:
+        lang_kw["lookahead_pct"] = effective_pct
     print(
         f"[Post-Batch] Translating {len(mega_chapters)} mega-chapter(s) "
         f"(> {MAX_SINGLE_SHOT_HANZI} source chars) via chunked sync translator..."
@@ -4122,14 +4435,21 @@ def build_batch_jsonl_entries(
     source_lang: str = "auto",
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> list[dict[str, Any]]:
     """Build Gemini Batch API JSONL request dicts with ThinkingLevel.LOW."""
     entries: list[dict[str, Any]] = []
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
     for chapter in chapters:
         index = int(chapter["index"])
         resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
         ch_notes = scout_notes_by_index.get(index) if scout_notes_by_index else None
+        next_preview = extract_lookahead_preview(
+            next_chapter_by_index.get(index) if next_chapter_by_index else None,
+            lookahead_pct=effective_pct,
+        )
         context = build_chapter_context(
             chapter,
             bible,
@@ -4137,6 +4457,7 @@ def build_batch_jsonl_entries(
             calques=calques,
             scout_notes=ch_notes,
             source_lang=resolved_lang,
+            next_chapter_preview=next_preview,
         )
         prompt = build_translation_prompt(
             chapter, context, qa_feedback=None, target_lang=resolved_target
@@ -4266,6 +4587,8 @@ def _build_failed_heal_result(
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
     cached_book_context: str | None = None,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> dict[str, Any]:
     """Isolate a per-chapter sync healing crash into a flagged chapter result."""
     idx = int(chapter["index"])
@@ -4274,8 +4597,17 @@ def _build_failed_heal_result(
     resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
+    next_preview = extract_lookahead_preview(
+        next_chapter_by_index.get(idx) if next_chapter_by_index else None,
+        lookahead_pct=_normalize_lookahead_pct(lookahead_pct),
+    )
     context = build_chapter_context(
-        chapter, bible, recap_by_index, calques=calques, source_lang=resolved_lang
+        chapter,
+        bible,
+        recap_by_index,
+        calques=calques,
+        source_lang=resolved_lang,
+        next_chapter_preview=next_preview,
     )
 
     with _print_lock:
@@ -4340,12 +4672,15 @@ def _process_single_batch_chunk(
     source_lang: str = "auto",
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> None:
     """Submit (or resume) one batch chunk, poll, parse, QA + heal, checkpoint, and clear batch_job.json."""
     out_dir = args.out_json.parent
     chunk_indices = [int(ch["index"]) for ch in chunk]
     first_idx, last_idx = chunk_indices[0], chunk_indices[-1]
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
     batch_lang_kw: dict[str, Any] = {}
     if source_lang != "auto":
         batch_lang_kw["source_lang"] = source_lang
@@ -4353,6 +4688,10 @@ def _process_single_batch_chunk(
         batch_lang_kw["target_lang"] = resolved_target
     if calques is not None:
         batch_lang_kw["calques"] = calques
+    if next_chapter_by_index is not None:
+        batch_lang_kw["next_chapter_by_index"] = next_chapter_by_index
+    if effective_pct != DEFAULT_LOOKAHEAD_PCT:
+        batch_lang_kw["lookahead_pct"] = effective_pct
 
     if existing_job is not None:
         job = existing_job
@@ -4487,6 +4826,10 @@ def _process_single_batch_chunk(
         resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
         hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
         ch_notes = scout_notes_by_index.get(idx) if scout_notes_by_index else None
+        next_preview = extract_lookahead_preview(
+            next_chapter_by_index.get(idx) if next_chapter_by_index else None,
+            lookahead_pct=effective_pct,
+        )
         context = build_chapter_context(
             chapter,
             bible,
@@ -4494,6 +4837,7 @@ def _process_single_batch_chunk(
             calques=calques,
             scout_notes=ch_notes,
             source_lang=resolved_lang,
+            next_chapter_preview=next_preview,
         )
         item = parsed_outputs.get(key)
 
@@ -4655,12 +4999,15 @@ def run_batch_translation(
     source_lang: str = "auto",
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> None:
     """Process un-translated chapters in sequential Batch API chunks, routing mega-chapters to chunked sync."""
     out_dir = args.out_json.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     job_meta_path = out_dir / "batch_job.json"
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
     lang_kw: dict[str, Any] = {}
     if source_lang != "auto":
         lang_kw["source_lang"] = source_lang
@@ -4668,6 +5015,10 @@ def run_batch_translation(
         lang_kw["target_lang"] = resolved_target
     if calques is not None:
         lang_kw["calques"] = calques
+    if next_chapter_by_index is not None:
+        lang_kw["next_chapter_by_index"] = next_chapter_by_index
+    if effective_pct != DEFAULT_LOOKAHEAD_PCT:
+        lang_kw["lookahead_pct"] = effective_pct
 
     batch_chapters, mega_chapters = _partition_mega_chapters(pending_chapters)
     if mega_chapters:
@@ -4800,10 +5151,13 @@ def build_anthropic_batch_requests(
     calques: dict[str, str] | None = None,
     cached_book_context: str | None = None,
     prompt_cache: bool = True,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> list[dict[str, Any]]:
     """Build Anthropic Message Batches requests with Prompt Caching and Claude 5.5 thinking rules."""
     requests: list[dict[str, Any]] = []
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
     effective_cache = cached_book_context
     if effective_cache is None and prompt_cache:
         candidate = build_book_cache_prefix(bible, target_lang=resolved_target)
@@ -4813,6 +5167,10 @@ def build_anthropic_batch_requests(
         index = int(chapter["index"])
         resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
         ch_notes = scout_notes_by_index.get(index) if scout_notes_by_index else None
+        next_preview = extract_lookahead_preview(
+            next_chapter_by_index.get(index) if next_chapter_by_index else None,
+            lookahead_pct=effective_pct,
+        )
         context = build_chapter_context(
             chapter,
             bible,
@@ -4820,6 +5178,7 @@ def build_anthropic_batch_requests(
             calques=calques,
             scout_notes=ch_notes,
             source_lang=resolved_lang,
+            next_chapter_preview=next_preview,
         )
         prompt = build_translation_prompt(
             chapter, context, qa_feedback=None, target_lang=resolved_target
@@ -4922,11 +5281,14 @@ def _process_single_anthropic_batch_chunk(
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
     cached_book_context: str | None = None,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> None:
     """Submit (or resume) one Anthropic Message Batch chunk, poll, QA + heal, and checkpoint."""
     chunk_indices = [int(ch["index"]) for ch in chunk]
     first_idx, last_idx = chunk_indices[0], chunk_indices[-1]
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
     batch_lang_kw: dict[str, Any] = {}
     if source_lang != "auto":
         batch_lang_kw["source_lang"] = source_lang
@@ -4938,6 +5300,10 @@ def _process_single_anthropic_batch_chunk(
         batch_lang_kw["cached_book_context"] = cached_book_context
     elif not getattr(args, "prompt_cache", True):
         batch_lang_kw["prompt_cache"] = False
+    if next_chapter_by_index is not None:
+        batch_lang_kw["next_chapter_by_index"] = next_chapter_by_index
+    if effective_pct != DEFAULT_LOOKAHEAD_PCT:
+        batch_lang_kw["lookahead_pct"] = effective_pct
 
     if existing_job is not None:
         batch_job = existing_job
@@ -5029,6 +5395,10 @@ def _process_single_anthropic_batch_chunk(
         resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
         hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
         ch_notes = scout_notes_by_index.get(idx) if scout_notes_by_index else None
+        next_preview = extract_lookahead_preview(
+            next_chapter_by_index.get(idx) if next_chapter_by_index else None,
+            lookahead_pct=effective_pct,
+        )
         context = build_chapter_context(
             chapter,
             bible,
@@ -5036,6 +5406,7 @@ def _process_single_anthropic_batch_chunk(
             calques=calques,
             scout_notes=ch_notes,
             source_lang=resolved_lang,
+            next_chapter_preview=next_preview,
         )
         item = parsed_outputs.get(key)
 
@@ -5209,12 +5580,15 @@ def run_anthropic_batch_translation(
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
     cached_book_context: str | None = None,
+    next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> None:
     """Process un-translated chapters in sequential Anthropic Message Batch chunks, routing mega-chapters to chunked sync."""
     out_dir = args.out_json.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     job_meta_path = out_dir / "batch_job.json"
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
     lang_kw: dict[str, Any] = {}
     if source_lang != "auto":
         lang_kw["source_lang"] = source_lang
@@ -5224,6 +5598,10 @@ def run_anthropic_batch_translation(
         lang_kw["calques"] = calques
     if cached_book_context is not None:
         lang_kw["cached_book_context"] = cached_book_context
+    if next_chapter_by_index is not None:
+        lang_kw["next_chapter_by_index"] = next_chapter_by_index
+    if effective_pct != DEFAULT_LOOKAHEAD_PCT:
+        lang_kw["lookahead_pct"] = effective_pct
 
     batch_chapters, mega_chapters = _partition_mega_chapters(pending_chapters)
     if mega_chapters:
@@ -5387,6 +5765,92 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.reconfigure(encoding="utf-8")
 
     args = build_parser().parse_args(argv)
+    raw_lookahead_pct = float(getattr(args, "lookahead_pct", DEFAULT_LOOKAHEAD_PCT))
+    if not (MIN_LOOKAHEAD_PCT <= raw_lookahead_pct <= MAX_LOOKAHEAD_PCT):
+        print(
+            f"FAIL: --lookahead-pct must be between {MIN_LOOKAHEAD_PCT:g} and {MAX_LOOKAHEAD_PCT:g} "
+            f"(got {raw_lookahead_pct:g}).",
+            file=sys.stderr,
+        )
+        return 1
+    effective_lookahead_pct = (
+        raw_lookahead_pct if getattr(args, "lookahead", True) else 0.0
+    )
+    dump_idx = getattr(args, "dump_prompt", None)
+    if dump_idx is not None:
+        try:
+            chapters = _load_json(args.chapters, "Chapters")
+            bible = _load_json(args.bible, "Story Bible")
+        except (FileNotFoundError, json.JSONDecodeError) as exc:
+            print(f"FAIL: {exc}", file=sys.stderr)
+            return 1
+        if not isinstance(chapters, list) or not chapters:
+            print(
+                f"FAIL: Chapters JSON must be a non-empty list: {args.chapters}",
+                file=sys.stderr,
+            )
+            return 1
+        if not isinstance(bible, dict):
+            print(
+                f"FAIL: Story Bible JSON must be an object: {args.bible}",
+                file=sys.stderr,
+            )
+            return 1
+        target_ch = next(
+            (
+                ch
+                for ch in chapters
+                if isinstance(ch, dict) and "index" in ch and int(ch["index"]) == dump_idx
+            ),
+            None,
+        )
+        if target_ch is None:
+            print(
+                f"FAIL: Chapter index {dump_idx} not found in {args.chapters}",
+                file=sys.stderr,
+            )
+            return 1
+        resolved_source_lang = resolve_chapters_source_lang(
+            chapters, getattr(args, "source_lang", "auto")
+        )
+        resolved_target_lang = lang_profiles.normalize_target_lang(
+            getattr(args, "target_lang", "en")
+        )
+        calques_override: Path | None = getattr(args, "calques", None)
+        loaded_calques = (
+            load_calques(calques_override, source_lang=resolved_source_lang)
+            if calques_override is not None or resolved_source_lang != "zh"
+            else None
+        )
+        recap_by_index = {
+            int(recap["index"]): str(recap["recap"])
+            for recap in bible.get("chapter_recaps", [])
+            if "index" in recap and "recap" in recap
+        }
+        next_chapter_by_index = (
+            build_next_chapter_map(chapters) if effective_lookahead_pct > 0.0 else {}
+        )
+        scout_notes_map = load_subtext_notes_checkpoint(
+            args.out_json.parent / "subtext_notes.json"
+        )
+        preview = build_chapter_prompt_preview(
+            target_ch,
+            bible,
+            recap_by_index,
+            next_chapter=next_chapter_by_index.get(int(target_ch["index"])),
+            calques=loaded_calques,
+            scout_notes=scout_notes_map.get(int(target_ch["index"])),
+            source_lang=resolved_source_lang,
+            target_lang=resolved_target_lang,
+            lookahead_pct=effective_lookahead_pct,
+        )
+        print("=== SYSTEM INSTRUCTION ===")
+        print(preview["system_instruction"])
+        print("")
+        print("=== USER PROMPT ===")
+        print(preview["user_prompt"])
+        return 0
+
     args.workers = 6 if args.workers is None else args.workers
     args.model = llm_client.resolve_model(args.provider, args.model)
 
@@ -5497,6 +5961,14 @@ def main(argv: list[str] | None = None) -> int:
         for recap in bible.get("chapter_recaps", [])
         if "index" in recap and "recap" in recap
     }
+    next_chapter_by_index = (
+        build_next_chapter_map(chapters) if effective_lookahead_pct > 0.0 else {}
+    )
+    lookahead_kw: dict[str, Any] = {}
+    if next_chapter_by_index:
+        lookahead_kw["next_chapter_by_index"] = next_chapter_by_index
+    if effective_lookahead_pct != DEFAULT_LOOKAHEAD_PCT:
+        lookahead_kw["lookahead_pct"] = effective_lookahead_pct
 
     results_by_index: dict[int, dict[str, Any]] = {}
     if args.repair_critical:
@@ -5666,6 +6138,7 @@ def main(argv: list[str] | None = None) -> int:
                     **scout_batch_kw,
                     **lang_call_kw,
                     **cache_kw,
+                    **lookahead_kw,
                 )
             else:
                 client = genai.Client()
@@ -5678,6 +6151,7 @@ def main(argv: list[str] | None = None) -> int:
                     args=args,
                     **scout_batch_kw,
                     **lang_call_kw,
+                    **lookahead_kw,
                 )
         else:
             extra_tier_kw = (
@@ -5758,6 +6232,7 @@ def main(argv: list[str] | None = None) -> int:
                     **extra_tier_kw,
                     **lang_call_kw,
                     **cache_kw,
+                    **lookahead_kw,
                     **(
                         {"scout_notes": scout_notes_by_index[idx]}
                         if scout_notes_by_index.get(idx)
@@ -5813,6 +6288,10 @@ def main(argv: list[str] | None = None) -> int:
                 bible,
                 recap_by_index,
                 scout_notes=ch_notes,
+                next_chapter_preview=extract_lookahead_preview(
+                    next_chapter_by_index.get(idx),
+                    lookahead_pct=effective_lookahead_pct,
+                ),
                 **lang_call_kw,
             )
             esc_tr, esc_issues, esc_words, esc_ratio, esc_meta = escalate_literary_paragraphs(

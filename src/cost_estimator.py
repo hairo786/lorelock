@@ -59,15 +59,8 @@ def _resolve_provider_models(
             (pass1_worker_model or default_m).strip(),
             (pass2_model or default_m).strip(),
         )
-    if prov == "deepseek":
-        default_m = llm_client.DEFAULT_MODELS["deepseek"]
-        return (
-            (pass1_anchor_model or default_m).strip(),
-            (pass1_worker_model or default_m).strip(),
-            (pass2_model or default_m).strip(),
-        )
-    if prov == "local":
-        default_m = llm_client.DEFAULT_MODELS["local"]
+    if prov in ("deepseek", "local", "openrouter"):
+        default_m = llm_client.DEFAULT_MODELS[prov]
         return (
             (pass1_anchor_model or default_m).strip(),
             (pass1_worker_model or default_m).strip(),
@@ -107,6 +100,11 @@ def _price_tokens(
         return (
             (in_tokens / 1_000_000.0) * rates[in_key]
             + (out_tokens / 1_000_000.0) * rates[out_key]
+        )
+    if prov == "openrouter":
+        return llm_client.estimate_openrouter_cost(
+            model,
+            {"input": in_tokens, "output": out_tokens},
         )
     # Gemini 3.8 Flash
     mult = GEMINI_DISCOUNT_MULTIPLIER if (batch or service_tier == "flex") else 1.0

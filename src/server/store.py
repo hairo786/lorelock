@@ -26,21 +26,25 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 WORKSPACE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 DEFAULT_WORKSPACE_ID = "default"
 DEFAULT_BUDGET_CAP_USD = 95.0
+DEFAULT_LOOKAHEAD_PCT = 10.0
+MIN_LOOKAHEAD_PCT = 0.0
+MAX_LOOKAHEAD_PCT = 25.0
 ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
-VALID_PROVIDERS = ("gemini", "anthropic", "deepseek", "local")
+VALID_PROVIDERS = ("gemini", "anthropic", "deepseek", "openrouter", "local")
 VALID_SERVICE_TIERS = ("standard", "flex")
 PROVIDER_ENV_KEYS: dict[str, str] = {
     "gemini": "GEMINI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
     "local": "LOCAL_API_KEY",
 }
 ALL_API_KEY_ENV_MAP: dict[str, str] = {
     **PROVIDER_ENV_KEYS,
     "openai": "OPENAI_API_KEY",
 }
-EXTRA_ENV_KEYS = ("LOCAL_BASE_URL", "DEEPSEEK_BASE_URL", "OPENAI_API_KEY")
+EXTRA_ENV_KEYS = ("LOCAL_BASE_URL", "DEEPSEEK_BASE_URL", "OPENROUTER_BASE_URL", "OPENAI_API_KEY")
 CALQUES_FILES: dict[str, str] = {
     "zh": "calques.json",
     "ja": "calques_ja.json",
@@ -329,6 +333,7 @@ class WorkspaceStore:
             "budget_cap_usd": float(state.get("budget_cap_usd", DEFAULT_BUDGET_CAP_USD) or DEFAULT_BUDGET_CAP_USD),
             "default_provider": "anthropic",
             "default_service_tier": "standard",
+            "lookahead_pct": DEFAULT_LOOKAHEAD_PCT,
         }
         if not self.studio_settings_path.is_file():
             return defaults
@@ -341,6 +346,11 @@ class WorkspaceStore:
                     defaults["default_provider"] = str(loaded["default_provider"])
                 if loaded.get("default_service_tier") in VALID_SERVICE_TIERS:
                     defaults["default_service_tier"] = str(loaded["default_service_tier"])
+                if "lookahead_pct" in loaded and loaded["lookahead_pct"] is not None:
+                    pct = float(loaded["lookahead_pct"])
+                    defaults["lookahead_pct"] = max(
+                        MIN_LOOKAHEAD_PCT, min(MAX_LOOKAHEAD_PCT, pct)
+                    )
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             pass
         return defaults
@@ -1317,6 +1327,8 @@ class WorkspaceStore:
                 info["base_url"] = env_map.get("LOCAL_BASE_URL") or llm_mod.DEFAULT_BASE_URLS.get("local", "")
             elif provider == "deepseek":
                 info["base_url"] = env_map.get("DEEPSEEK_BASE_URL") or llm_mod.DEFAULT_BASE_URLS.get("deepseek", "")
+            elif provider == "openrouter":
+                info["base_url"] = env_map.get("OPENROUTER_BASE_URL") or llm_mod.DEFAULT_BASE_URLS.get("openrouter", "")
             providers_info[provider] = info
 
         openai_key = env_map.get("OPENAI_API_KEY", "")
@@ -1334,6 +1346,7 @@ class WorkspaceStore:
             "budget_cap_usd": studio["budget_cap_usd"],
             "default_provider": studio["default_provider"],
             "default_service_tier": studio["default_service_tier"],
+            "lookahead_pct": studio["lookahead_pct"],
             "secret_storage": {
                 "backend": secret_store.get_backend_name(),
                 "encrypted": secret_store.is_encrypted_backend(),
@@ -1386,6 +1399,8 @@ class WorkspaceStore:
                             _consider("LOCAL_BASE_URL", pdata.get("base_url"))
                         if provider == "deepseek" and "base_url" in pdata:
                             _consider("DEEPSEEK_BASE_URL", pdata.get("base_url"))
+                        if provider == "openrouter" and "base_url" in pdata:
+                            _consider("OPENROUTER_BASE_URL", pdata.get("base_url"))
                     elif isinstance(pdata, str):
                         _consider(env_key, pdata)
 
@@ -1446,6 +1461,14 @@ class WorkspaceStore:
                 if tier not in VALID_SERVICE_TIERS:
                     raise ValueError(f"Invalid default_service_tier: {tier!r}")
                 studio["default_service_tier"] = tier
+                studio_changed = True
+            if "lookahead_pct" in payload and payload["lookahead_pct"] is not None:
+                pct = float(payload["lookahead_pct"])
+                if not (MIN_LOOKAHEAD_PCT <= pct <= MAX_LOOKAHEAD_PCT):
+                    raise ValueError(
+                        f"lookahead_pct must be between {MIN_LOOKAHEAD_PCT:g} and {MAX_LOOKAHEAD_PCT:g}."
+                    )
+                studio["lookahead_pct"] = pct
                 studio_changed = True
 
             if studio_changed or not self.studio_settings_path.is_file():

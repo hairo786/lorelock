@@ -359,6 +359,7 @@ def audit_translations(
     bible: dict[str, Any] | None = None,
     *,
     source_lang: str = "auto",
+    target_lang: str | None = None,
     accepted_hanzi_chapters: set[int] | list[int] | None = None,
     accepted_truncated_chapters: set[int] | list[int] | None = None,
 ) -> dict[str, Any]:
@@ -408,6 +409,17 @@ def audit_translations(
     seam_outliers: list[dict[str, Any]] = []
     literal_idiom_count = 0
     flagged_issues: list[dict[str, Any]] = []
+    filler_breakdown: dict[str, int] = {
+        label: 0 for label, _ in qa_utils.FILLER_PATTERNS
+    }
+    adjacent_duplicate_chapters: list[dict[str, Any]] = []
+    stray_script_chapters: list[dict[str, Any]] = []
+    meta_target_lang = str(
+        (translated_data.get("metadata") or {}).get("target_lang") or ""
+    ).strip()
+    prev_idx: int | None = None
+    prev_word_count = 0
+    prev_shingles: set[tuple[str, ...]] | None = None
 
     for ch in chapters:
         idx = int(ch.get("index", 0))
@@ -547,6 +559,45 @@ def audit_translations(
         for pat in LITERAL_IDIOM_PATTERNS:
             literal_idiom_count += len(pat.findall(translation))
 
+        ch_fillers = qa_utils.count_translationese_fillers(translation)
+        for label, cnt in ch_fillers.items():
+            filler_breakdown[label] = filler_breakdown.get(label, 0) + cnt
+
+        cur_word_count, cur_shingles = qa_utils.text_word_shingles(translation)
+        if (
+            prev_shingles is not None
+            and prev_idx is not None
+            and prev_word_count >= qa_utils.ADJACENT_DUPLICATE_MIN_WORDS
+            and cur_word_count >= qa_utils.ADJACENT_DUPLICATE_MIN_WORDS
+            and prev_shingles
+            and cur_shingles
+        ):
+            union_len = len(prev_shingles | cur_shingles)
+            sim = (len(prev_shingles & cur_shingles) / union_len) if union_len else 0.0
+            if sim >= qa_utils.ADJACENT_DUPLICATE_THRESHOLD:
+                adjacent_duplicate_chapters.append(
+                    {
+                        "index": idx,
+                        "prev_index": prev_idx,
+                        "similarity": round(sim, 4),
+                    }
+                )
+        prev_idx = idx
+        prev_word_count = cur_word_count
+        prev_shingles = cur_shingles
+
+        ch_target_raw = str(
+            target_lang or ch.get("target_lang") or meta_target_lang or "en"
+        ).strip()
+        ch_target = lang_profiles.normalize_target_lang(ch_target_raw)
+        stray_scripts = qa_utils.find_stray_scripts(
+            translation,
+            source_lang=ch_profile.code,
+            target_lang=ch_target,
+        )
+        if stray_scripts:
+            stray_script_chapters.append({"index": idx, "scripts": stray_scripts})
+
         if raw_text is not None:
             was_healed = (
                 ch.get("qa_status") == "auto_healed" or int(ch.get("retries", 0)) > 0
@@ -571,6 +622,16 @@ def audit_translations(
     term_drift_suspects: list[dict[str, Any]] = []
     if bible is not None and raw_chapters:
         term_drift_suspects = _scan_core_term_drift(bible, raw_chapters, chapters)
+
+    filler_total = sum(filler_breakdown.values())
+    filler_per_100 = (
+        round((filler_total / len(chapters)) * 100.0, 2) if chapters else 0.0
+    )
+    filler_density: dict[str, Any] = {
+        "total": filler_total,
+        "per_100_chapters": filler_per_100,
+        "breakdown": filler_breakdown,
+    }
 
     has_critical = bool(
         hanzi_leak_chapters
@@ -611,6 +672,9 @@ def audit_translations(
         "trailing_promo_hits": trailing_promo_hits,
         "seam_outliers": seam_outliers,
         "literal_idiom_count": literal_idiom_count,
+        "filler_density": filler_density,
+        "adjacent_duplicate_chapters": adjacent_duplicate_chapters,
+        "stray_script_chapters": stray_script_chapters,
         "term_drift_suspects": term_drift_suspects,
         "top_flagged_issues": flagged_issues[:10],
         "total_flagged_issues": len(flagged_issues),
@@ -674,6 +738,26 @@ def format_audit_report(
         f"Literal idiom calques: {report['literal_idiom_count']}",
     ]
 
+    filler = report.get("filler_density") or {}
+    filler_total = int(filler.get("total", 0) or 0)
+    filler_per_100 = float(filler.get("per_100_chapters", 0.0) or 0.0)
+    filler_breakdown = filler.get("breakdown") or {}
+    breakdown_parts = [
+        f"{lbl}={cnt}" for lbl, cnt in filler_breakdown.items() if cnt
+    ]
+    filler_summary = (
+        f"Filler density: {filler_total} total ({filler_per_100:.1f} / 100 chapters)"
+    )
+    if breakdown_parts:
+        filler_summary += f" [{', '.join(breakdown_parts)}]"
+    lines.append(filler_summary)
+
+    adj_dupes = report.get("adjacent_duplicate_chapters") or []
+    lines.append(f"Adjacent duplicate chapters: {len(adj_dupes)}")
+
+    stray_scripts = report.get("stray_script_chapters") or []
+    lines.append(f"Stray third-language script chapters: {len(stray_scripts)}")
+
     detail_sections: list[tuple[str, list[int]]] = [
         ("Refusal chapters", [h["index"] for h in report["refusal_hits"]]),
         ("AI-chatter / leaked-repair chapters", [h["index"] for h in report["ai_chatter_hits"]]),
@@ -692,6 +776,24 @@ def format_audit_report(
     for label, idx_list in detail_sections:
         if idx_list:
             lines.append(f"  - {label} ({len(idx_list)}): {_format_index_list(idx_list)}")
+
+    if adj_dupes:
+        adj_desc = ", ".join(
+            f"Ch {d['index']}~Ch {d['prev_index']} ({float(d.get('similarity', 0.0)):.2f})"
+            for d in adj_dupes[:25]
+        )
+        if len(adj_dupes) > 25:
+            adj_desc += f" (+{len(adj_dupes) - 25} more)"
+        lines.append(f"  - Adjacent duplicate chapters ({len(adj_dupes)}): {adj_desc}")
+
+    if stray_scripts:
+        stray_desc = ", ".join(
+            f"Ch {s['index']} ({', '.join(f'{k}:{v}' for k, v in (s.get('scripts') or {}).items())})"
+            for s in stray_scripts[:25]
+        )
+        if len(stray_scripts) > 25:
+            stray_desc += f" (+{len(stray_scripts) - 25} more)"
+        lines.append(f"  - Stray script chapters ({len(stray_scripts)}): {stray_desc}")
 
     drift = report.get("term_drift_suspects") or []
     if drift:

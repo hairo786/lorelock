@@ -541,6 +541,11 @@ class LoreLockServer:
         r.add("POST", "/api/books/{slug}/boilerplate/remove", self._handle_book_boilerplate_remove)
         r.add("GET", "/api/books/{slug}/chapters", self._handle_chapters_list)
         r.add("GET", "/api/books/{slug}/chapters/{index}", self._handle_chapter_get)
+        r.add(
+            "GET",
+            "/api/books/{slug}/chapters/{index}/prompt-preview",
+            self._handle_chapter_prompt_preview,
+        )
         r.add("PUT", "/api/books/{slug}/chapters/{index}", self._handle_chapter_put)
         r.add("GET", "/api/books/{slug}/audit", self._handle_book_audit)
         r.add("POST", "/api/books/{slug}/audit/overrides", self._handle_book_audit_overrides)
@@ -583,6 +588,11 @@ class LoreLockServer:
         r.add("POST", "/api/books/{slug}/replace/preview", self._handle_replace_preview)
         r.add("POST", "/api/books/{slug}/replace/apply", self._handle_replace_apply)
         r.add("POST", "/api/books/{slug}/chapters/{index}/retranslate", self._handle_chapter_retranslate)
+        r.add(
+            "POST",
+            "/api/books/{slug}/chapters/{index}/retranslate-paragraph",
+            self._handle_chapter_retranslate_paragraph,
+        )
 
         # v4.0 Personal Bookshelf, Sync & Portable Project Bundles
         r.add("GET", "/api/library", self._handle_library_get)
@@ -2572,6 +2582,86 @@ class LoreLockServer:
                 "instruction": str(instruction),
                 "style_profile_id": style_profile_id,
                 "options": payload,
+            },
+        )
+        send_json(handler, 200, result)
+
+    def _handle_chapter_prompt_preview(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        try:
+            chapter_idx = int(params["index"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid chapter index: {params['index']!r}") from exc
+        q = parse_query_params(handler.path)
+        source_lang = get_query_param(q, "source_lang", "auto") or "auto"
+        target_lang = get_query_param(q, "target_lang", "en") or "en"
+        raw_lookahead_pct = get_query_param(q, "lookahead_pct")
+        lookahead_pct: float | None = None
+        if raw_lookahead_pct is not None and raw_lookahead_pct.strip() != "":
+            try:
+                lookahead_pct = float(raw_lookahead_pct)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid lookahead_pct: {raw_lookahead_pct!r}"
+                ) from exc
+            if not (0.0 <= lookahead_pct <= 25.0):
+                raise ValueError(
+                    f"lookahead_pct must be between 0 and 25 (got {lookahead_pct:g})."
+                )
+        result = self._call_module(
+            "server.chapter_actions",
+            ("inspect_chapter_prompt",),
+            {
+                "work_dir": self.store.work_dir,
+                "slug": slug,
+                "index": chapter_idx,
+                "source_lang": source_lang,
+                "target_lang": target_lang,
+                "lookahead_pct": lookahead_pct,
+            },
+        )
+        send_json(handler, 200, result)
+
+    def _handle_chapter_retranslate_paragraph(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        try:
+            chapter_idx = int(params["index"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid chapter index: {params['index']!r}") from exc
+        payload = read_json_body(handler)
+        if not isinstance(payload, dict):
+            raise ValueError("Paragraph retranslate payload must be a JSON object.")
+        raw_para = payload.get("paragraph_index")
+        if raw_para is None or str(raw_para).strip() == "":
+            raise ValueError("paragraph_index is required.")
+        try:
+            para_idx = int(raw_para)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid paragraph_index: {raw_para!r}") from exc
+        instruction = (
+            payload.get("custom_instruction")
+            or payload.get("instruction")
+            or payload.get("notes")
+            or payload.get("guidance")
+            or payload.get("prompt")
+            or ""
+        )
+        result = self._call_module(
+            "server.chapter_actions",
+            ("retranslate_paragraph_preview",),
+            {
+                "work_dir": self.store.work_dir,
+                "slug": slug,
+                "index": chapter_idx,
+                "paragraph_index": para_idx,
+                "provider": payload.get("provider") or "anthropic",
+                "model": payload.get("model"),
+                "service_tier": payload.get("service_tier") or "standard",
+                "custom_instruction": str(instruction),
             },
         )
         send_json(handler, 200, result)

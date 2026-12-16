@@ -848,6 +848,68 @@ function ensureStyles() {
       opacity: 0.68;
       border-style: dashed;
     }
+    .reader-sel-popover {
+      position: fixed;
+      z-index: 60;
+      display: none;
+      align-items: center;
+      gap: 4px;
+      padding: 5px;
+      background: var(--bg-surface, #171c26);
+      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.24));
+      border-radius: 9px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    }
+    .reader-sel-popover.visible {
+      display: inline-flex;
+    }
+    .reader-sel-btn {
+      background: var(--bg-elevated, #222938);
+      color: var(--text-primary, #e8ecf4);
+      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
+      border-radius: 6px;
+      padding: 5px 9px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .reader-sel-btn:hover:not(:disabled) {
+      background: var(--bg-hover, #2a3346);
+      border-color: var(--accent-blue, #5c9ce6);
+    }
+    .reader-sel-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .reader-sel-btn-primary {
+      background: var(--accent-blue, #5c9ce6);
+      border-color: var(--accent-blue, #5c9ce6);
+      color: #ffffff;
+    }
+    .reader-sel-btn-primary:hover:not(:disabled) {
+      filter: brightness(1.08);
+    }
+    .reader-prompt-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .reader-prompt-pre {
+      max-height: 240px;
+      overflow: auto;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg-input, #11151d);
+      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.78rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      margin: 0;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -1047,12 +1109,13 @@ function renderReadingBodyHtml(body, footnotes, activeTtsIndex = -1) {
 
   const out = [];
   let pendingSystemLines = [];
+  let pendingSysBodyPara = 1;
   let paraIdx = 1; // 0 is reserved for chapter heading
 
   const flushSystemBox = () => {
     if (pendingSystemLines.length === 0) return;
     const ttsCls = activeTtsIndex === paraIdx ? " reader-tts-active" : "";
-    out.push(`<div class="reader-system-box${ttsCls}" data-tts-para="${paraIdx}">`);
+    out.push(`<div class="reader-system-box${ttsCls}" data-tts-para="${paraIdx}" data-body-para="${pendingSysBodyPara}" data-pane="target">`);
     for (const sysLine of pendingSystemLines) {
       out.push(`<p>${formatInlineMarkup(sysLine, footnotes)}</p>`);
     }
@@ -1061,9 +1124,14 @@ function renderReadingBodyHtml(body, footnotes, activeTtsIndex = -1) {
     paraIdx += 1;
   };
 
-  for (const block of blocks) {
+  for (let blockIdx = 0; blockIdx < blocks.length; blockIdx += 1) {
+    const block = blocks[blockIdx];
+    const bodyParaNum = blockIdx + 1;
     const subLines = block.split("\n").map((ln) => ln.trim()).filter(Boolean);
     if (subLines.length > 0 && subLines.every((ln) => isSystemLine(ln))) {
+      if (pendingSystemLines.length === 0) {
+        pendingSysBodyPara = bodyParaNum;
+      }
       pendingSystemLines.push(...subLines);
       continue;
     }
@@ -1076,7 +1144,7 @@ function renderReadingBodyHtml(body, footnotes, activeTtsIndex = -1) {
 
     const renderedLines = subLines.map((ln) => formatInlineMarkup(ln, footnotes)).join("<br>");
     const ttsCls = activeTtsIndex === paraIdx ? ` class="reader-tts-active"` : "";
-    out.push(`<p${ttsCls} data-tts-para="${paraIdx}">${renderedLines}</p>`);
+    out.push(`<p${ttsCls} data-tts-para="${paraIdx}" data-body-para="${bodyParaNum}" data-pane="target">${renderedLines}</p>`);
     paraIdx += 1;
   }
   flushSystemBox();
@@ -1245,10 +1313,10 @@ function renderBilingualHtml(chapter, footnotes, isRtl = false) {
     const enPara = enParagraphs[i] || "";
     rows.push(`
       <div class="reader-split-row">
-        <div class="reader-split-zh">
+        <div class="reader-split-zh"${zhPara ? ` data-body-para="${i + 1}" data-pane="source"` : ""}>
           <span class="reader-split-idx">${i + 1}</span>${zhPara ? escapeHtml(zhPara).replace(/\n/g, "<br>") : '<span style="opacity:0.4">—</span>'}
         </div>
-        <div class="reader-split-en"${rtlAttr}>
+        <div class="reader-split-en"${rtlAttr}${enPara ? ` data-body-para="${i + 1}" data-pane="target"` : ""}>
           <span class="reader-split-idx">${i + 1}</span>${enPara ? formatInlineMarkup(enPara, footnotes).replace(/\n/g, "<br>") : '<span style="opacity:0.4">—</span>'}
         </div>
       </div>
@@ -1353,6 +1421,20 @@ export async function render(container, params = {}) {
   let crdtPingTimer = null;
   let pendingWsSaveResolve = null;
   let pendingWsSaveReject = null;
+  let activeSelection = null;
+  let selChangeTimer = null;
+
+  function getSourceLangForCalques() {
+    const raw = String(
+      state.currentChapter?.source_lang ||
+      state.bookDetail?.source_lang ||
+      state.bookDetail?.meta?.source_lang ||
+      "zh"
+    ).trim().toLowerCase();
+    if (raw === "ja" || raw === "jp") return "ja";
+    if (raw === "ko" || raw === "kr") return "ko";
+    return "zh";
+  }
 
   function getTargetLang() {
     const chLang = state.currentChapter?.target_lang;
@@ -2990,6 +3072,493 @@ export async function render(container, params = {}) {
     });
   }
 
+  function hideSelectionPopover() {
+    activeSelection = null;
+    const pop = container.querySelector("#reader-sel-popover");
+    if (pop) {
+      pop.classList.remove("visible");
+      pop.style.left = "-9999px";
+      pop.style.top = "-9999px";
+    }
+  }
+
+  function detectReaderSelection() {
+    if (state.disposed || state.viewMode === "edit" || !state.currentChapter) return null;
+    const modalRoot = document.getElementById("modal-root");
+    if (modalRoot && !modalRoot.classList.contains("hidden")) return null;
+    const stageEl = container.querySelector(".reader-stage");
+    if (!stageEl) return null;
+    const sel = window.getSelection?.();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    const text = sel.toString().trim();
+    if (!text) return null;
+
+    const anchorNode = sel.anchorNode;
+    const anchorEl = anchorNode?.nodeType === 1 ? anchorNode : anchorNode?.parentElement;
+    if (!anchorEl || !stageEl.contains(anchorEl)) return null;
+    const inReaderBody = anchorEl.closest(".reader-prose") || anchorEl.closest(".reader-split-grid");
+    if (!inReaderBody) return null;
+
+    const paraEl = anchorEl.closest("[data-body-para]");
+    const paragraphIndex = paraEl ? Number(paraEl.getAttribute("data-body-para")) || 0 : 0;
+    const pane = paraEl?.getAttribute("data-pane") || "target";
+
+    let rect = null;
+    try {
+      rect = sel.getRangeAt(0).getBoundingClientRect();
+    } catch {
+      return null;
+    }
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
+
+    return { text, paragraphIndex, pane, rect };
+  }
+
+  function syncSelectionPopover() {
+    const info = detectReaderSelection();
+    const pop = container.querySelector("#reader-sel-popover");
+    if (!info || !pop) {
+      hideSelectionPopover();
+      return;
+    }
+    activeSelection = info;
+    state.lastSelectedText = info.text;
+
+    const retrBtn = pop.querySelector("#reader-pop-retranslate");
+    if (retrBtn) {
+      retrBtn.disabled = !(info.paragraphIndex >= 1 && String(state.currentChapter?.translation || "").trim());
+    }
+
+    pop.classList.add("visible");
+    const popRect = pop.getBoundingClientRect();
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const centerLeft = info.rect.left + info.rect.width / 2 - popRect.width / 2;
+    const left = Math.max(8, Math.min(vw - popRect.width - 8, centerLeft));
+    let top = info.rect.top - popRect.height - 8;
+    if (top < 8) {
+      top = Math.min(vh - popRect.height - 8, info.rect.bottom + 8);
+    }
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function openLockBibleModal(selectedText, pane = "target") {
+    if (!state.slug) return;
+    const slugEnc = encodeURIComponent(state.slug);
+    const trimmed = String(selectedText || "").trim();
+    const looksNonLatin = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(trimmed);
+    const isSource = pane === "source" || (pane !== "target" && looksNonLatin) || looksNonLatin;
+
+    showModal({
+      title: "Lock Term in Story Bible",
+      bodyHtml: `
+        <form id="reader-bible-lock-form" style="display:flex; flex-direction:column; gap:11px;">
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+            <div>
+              <label for="rbl-kind" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Entry Type</label>
+              <select id="rbl-kind" class="reader-control" style="width:100%;">
+                <option value="lore">Lore Term</option>
+                <option value="character">Character</option>
+              </select>
+            </div>
+            <div id="rbl-topic-wrap">
+              <label for="rbl-topic" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Topic</label>
+              <input id="rbl-topic" class="reader-control" type="text" value="lore" style="width:100%; box-sizing:border-box;" placeholder="cultivation, location, artifact..." />
+            </div>
+            <div id="rbl-gender-wrap" style="display:none;">
+              <label for="rbl-gender" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Gender</label>
+              <select id="rbl-gender" class="reader-control" style="width:100%;">
+                <option value="unknown">unknown</option>
+                <option value="male">male</option>
+                <option value="female">female</option>
+                <option value="neutral">neutral</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label for="rbl-zh" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Source Term *</label>
+            <input id="rbl-zh" class="reader-control" type="text" required value="${escapeHtml(isSource ? trimmed : "")}" style="width:100%; box-sizing:border-box;" placeholder="Original source term..." />
+          </div>
+          <div>
+            <label for="rbl-en" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Canonical English *</label>
+            <input id="rbl-en" class="reader-control" type="text" required value="${escapeHtml(isSource ? "" : trimmed)}" style="width:100%; box-sizing:border-box;" placeholder="Locked English rendering..." />
+          </div>
+          <div id="rbl-note-wrap">
+            <label for="rbl-note" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Usage Note (optional)</label>
+            <input id="rbl-note" class="reader-control" type="text" style="width:100%; box-sizing:border-box;" placeholder="Context or usage rule..." />
+          </div>
+          <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.84rem; cursor:pointer;">
+            <input type="checkbox" id="rbl-strict" checked />
+            <span>Strict QA lock (require exact match in QA checks)</span>
+          </label>
+          <div style="display:flex; justify-content:flex-end; gap:8px;">
+            <button type="button" class="reader-btn" data-modal-close="1">Cancel</button>
+            <button type="submit" class="reader-btn reader-btn-primary" id="rbl-submit">Save to Bible</button>
+          </div>
+        </form>
+      `,
+      onMount: (modalEl) => {
+        const kindSel = modalEl.querySelector("#rbl-kind");
+        const topicWrap = modalEl.querySelector("#rbl-topic-wrap");
+        const genderWrap = modalEl.querySelector("#rbl-gender-wrap");
+        const noteWrap = modalEl.querySelector("#rbl-note-wrap");
+        const zhEl = modalEl.querySelector("#rbl-zh");
+        const enEl = modalEl.querySelector("#rbl-en");
+        const topicEl = modalEl.querySelector("#rbl-topic");
+        const genderEl = modalEl.querySelector("#rbl-gender");
+        const noteEl = modalEl.querySelector("#rbl-note");
+        const strictEl = modalEl.querySelector("#rbl-strict");
+        const submitBtn = modalEl.querySelector("#rbl-submit");
+
+        if (isSource) enEl?.focus();
+        else zhEl?.focus();
+
+        kindSel?.addEventListener("change", () => {
+          const isChar = kindSel.value === "character";
+          if (topicWrap) topicWrap.style.display = isChar ? "none" : "block";
+          if (genderWrap) genderWrap.style.display = isChar ? "block" : "none";
+          if (noteWrap) noteWrap.style.display = isChar ? "none" : "block";
+        });
+
+        modalEl.querySelector("#reader-bible-lock-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const zh = String(zhEl?.value || "").trim();
+          const en = String(enEl?.value || "").trim();
+          const strict = Boolean(strictEl?.checked);
+          if (!zh || !en) {
+            showToast?.("Both source term and English term are required.", "warning");
+            return;
+          }
+          if (submitBtn) submitBtn.disabled = true;
+          try {
+            if (kindSel?.value === "character") {
+              await apiPost(`/api/books/${slugEnc}/bible/characters`, {
+                zh,
+                en,
+                gender: genderEl?.value || "unknown",
+                strict,
+              });
+            } else {
+              const topic = String(topicEl?.value || "lore").trim() || "lore";
+              const usageNote = String(noteEl?.value || "").trim();
+              await apiPost(`/api/books/${slugEnc}/bible/lore`, {
+                topic,
+                zh,
+                en,
+                usage_note: usageNote,
+                strict,
+              });
+            }
+            closeModal();
+            showToast?.(`Locked "${zh} → ${en}" in Story Bible.`, "success");
+          } catch (err) {
+            showToast?.(`Failed to save to Bible: ${err?.message || err}`, "error");
+            if (submitBtn) submitBtn.disabled = false;
+          }
+        });
+      },
+    });
+  }
+
+  function openAddCalqueModal(selectedText, pane = "target") {
+    const trimmed = String(selectedText || "").trim();
+    const looksNonLatin = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(trimmed);
+    const isSource = pane === "source" || looksNonLatin;
+    const defaultLang = getSourceLangForCalques();
+
+    showModal({
+      title: "Add Idiom / Calque Guidance",
+      bodyHtml: `
+        <form id="reader-calque-form" style="display:flex; flex-direction:column; gap:11px;">
+          <div>
+            <label for="rcq-lang" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Source Language</label>
+            <select id="rcq-lang" class="reader-control" style="width:100%;">
+              <option value="zh" ${defaultLang === "zh" ? "selected" : ""}>Chinese (zh)</option>
+              <option value="ja" ${defaultLang === "ja" ? "selected" : ""}>Japanese (ja)</option>
+              <option value="ko" ${defaultLang === "ko" ? "selected" : ""}>Korean (ko)</option>
+            </select>
+          </div>
+          <div>
+            <label for="rcq-term" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Source Phrase *</label>
+            <input id="rcq-term" class="reader-control" type="text" required value="${escapeHtml(isSource ? trimmed : "")}" style="width:100%; box-sizing:border-box;" placeholder="Idiom or literal calque in source language..." />
+          </div>
+          <div>
+            <label for="rcq-guide" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Natural Localization Guidance *</label>
+            <input id="rcq-guide" class="reader-control" type="text" required value="${escapeHtml(isSource ? "" : trimmed)}" style="width:100%; box-sizing:border-box;" placeholder="How to render naturally in English..." />
+          </div>
+          <div style="display:flex; justify-content:flex-end; gap:8px;">
+            <button type="button" class="reader-btn" data-modal-close="1">Cancel</button>
+            <button type="submit" class="reader-btn reader-btn-primary" id="rcq-submit">Save Calque</button>
+          </div>
+        </form>
+      `,
+      onMount: (modalEl) => {
+        const langSel = modalEl.querySelector("#rcq-lang");
+        const termEl = modalEl.querySelector("#rcq-term");
+        const guideEl = modalEl.querySelector("#rcq-guide");
+        const submitBtn = modalEl.querySelector("#rcq-submit");
+
+        if (isSource) guideEl?.focus();
+        else termEl?.focus();
+
+        modalEl.querySelector("#reader-calque-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const lang = String(langSel?.value || "zh");
+          const term = String(termEl?.value || "").trim();
+          const guidance = String(guideEl?.value || "").trim();
+          if (!term || !guidance) {
+            showToast?.("Both source phrase and guidance are required.", "warning");
+            return;
+          }
+          if (submitBtn) submitBtn.disabled = true;
+          try {
+            const current = await apiGet(`/api/calques?lang=${encodeURIComponent(lang)}`);
+            const nextCalques = {
+              ...(current?.calques && typeof current.calques === "object" ? current.calques : {}),
+              [term]: guidance,
+            };
+            await apiPut(`/api/calques?lang=${encodeURIComponent(lang)}`, {
+              lang,
+              calques: nextCalques,
+            });
+            closeModal();
+            showToast?.(`Saved calque "${term}" (${lang}).`, "success");
+          } catch (err) {
+            showToast?.(`Failed to save calque: ${err?.message || err}`, "error");
+            if (submitBtn) submitBtn.disabled = false;
+          }
+        });
+      },
+    });
+  }
+
+  function openParagraphRetranslateModal(paragraphIndex) {
+    if (!state.slug || !state.currentChapter || !paragraphIndex) return;
+    const chIdx = Number(state.currentIndex);
+    const slugEnc = encodeURIComponent(state.slug);
+    let latestResult = null;
+
+    showModal({
+      title: `Re-translate Paragraph ${paragraphIndex} — Chapter ${chIdx}`,
+      size: "lg",
+      bodyHtml: `
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <div style="display:grid; grid-template-columns:180px 1fr auto; gap:8px; align-items:end;">
+            <div>
+              <label for="rp-provider" style="display:block; font-size:0.78rem; font-weight:600; margin-bottom:4px;">Provider</label>
+              <select id="rp-provider" class="reader-control" style="width:100%;">
+                <option value="anthropic">anthropic</option>
+                <option value="gemini">gemini</option>
+                <option value="deepseek">deepseek</option>
+                <option value="openrouter">openrouter</option>
+                <option value="local">local</option>
+              </select>
+            </div>
+            <div>
+              <label for="rp-instruction" style="display:block; font-size:0.78rem; font-weight:600; margin-bottom:4px;">Custom Instruction (optional)</label>
+              <input id="rp-instruction" class="reader-control" type="text" style="width:100%; box-sizing:border-box;" placeholder="e.g. Make dialogue punchier, keep exact tone..." />
+            </div>
+            <button type="button" class="reader-btn" id="rp-retry-btn">Retry</button>
+          </div>
+          <div id="rp-status" style="font-size:0.82rem; color:var(--text-secondary, #a4aec0);">Re-translating paragraph ${paragraphIndex}...</div>
+          <div id="rp-diff-slot"></div>
+        </div>
+      `,
+      onMount: (modalEl) => {
+        const provSel = modalEl.querySelector("#rp-provider");
+        const instrEl = modalEl.querySelector("#rp-instruction");
+        const retryBtn = modalEl.querySelector("#rp-retry-btn");
+        const statusEl = modalEl.querySelector("#rp-status");
+        const diffSlot = modalEl.querySelector("#rp-diff-slot");
+
+        const runParagraphPreview = async () => {
+          if (retryBtn) retryBtn.disabled = true;
+          if (statusEl) statusEl.textContent = `Re-translating paragraph ${paragraphIndex}...`;
+          if (diffSlot) diffSlot.innerHTML = "";
+          try {
+            const payload = {
+              paragraph_index: paragraphIndex,
+              provider: provSel?.value || "anthropic",
+              custom_instruction: String(instrEl?.value || "").trim(),
+            };
+            latestResult = await apiPost(
+              `/api/books/${slugEnc}/chapters/${chIdx}/retranslate-paragraph`,
+              payload
+            );
+            const costUsd = Number(latestResult?.estimated_cost_usd ?? 0);
+            const toks = latestResult?.tokens || {};
+            if (statusEl) {
+              statusEl.textContent = `Preview ready (${formatNumber(toks.input || 0)} in / ${formatNumber(toks.output || 0)} out · ${formatUsd(costUsd)}).`;
+            }
+            if (diffSlot) {
+              diffSlot.innerHTML = `
+                <div class="reader-diff-split">
+                  <div>
+                    <div style="font-size:0.76rem; color:var(--text-secondary, #a4aec0); margin-bottom:4px;">Before (Paragraph ${paragraphIndex})</div>
+                    <div class="reader-diff-pane">${escapeHtml(latestResult?.before_paragraph || "")}</div>
+                  </div>
+                  <div>
+                    <div style="font-size:0.76rem; color:var(--text-secondary, #a4aec0); margin-bottom:4px;">After (Proposed)</div>
+                    <div class="reader-diff-pane" style="border-color:rgba(63,185,122,0.45);">${escapeHtml(latestResult?.after_paragraph || "")}</div>
+                  </div>
+                </div>
+                <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
+                  <button type="button" class="reader-btn" data-modal-close="1">Cancel</button>
+                  <button type="button" class="reader-btn reader-btn-primary" id="rp-apply-btn">Apply</button>
+                </div>
+              `;
+              diffSlot.querySelector("[data-modal-close]")?.addEventListener("click", () => closeModal());
+              const applyBtn = diffSlot.querySelector("#rp-apply-btn");
+              applyBtn?.addEventListener("click", async () => {
+                const nextFull = String(latestResult?.after_full_text || "").trim();
+                if (!nextFull) {
+                  showToast?.("Updated chapter text is empty.", "warning");
+                  return;
+                }
+                applyBtn.disabled = true;
+                try {
+                  const saved = await apiPut(
+                    `/api/books/${slugEnc}/chapters/${chIdx}`,
+                    {
+                      translation: nextFull,
+                      expected_version: state.chapterVersion,
+                      comment: `Paragraph ${paragraphIndex} re-translate`,
+                    }
+                  );
+                  const updated = saved?.chapter && typeof saved.chapter === "object" ? saved.chapter : saved;
+                  const newVer = Number(saved?.version ?? updated?.version ?? (state.chapterVersion + 1));
+                  state.chapterVersion = newVer;
+                  state.localSavedVersions.add(newVer);
+                  state.remoteChapterUpdate = null;
+
+                  const merged = {
+                    ...state.currentChapter,
+                    ...(updated && typeof updated === "object" ? updated : {}),
+                    translation: updated?.translation ?? nextFull,
+                    version: newVer,
+                  };
+                  state.currentChapter = merged;
+                  state.draftText = String(merged.translation || "");
+                  state.dirty = false;
+                  const listIdx = state.chapters.findIndex((c) => Number(c.index) === chIdx);
+                  if (listIdx >= 0) {
+                    state.chapters[listIdx] = {
+                      ...state.chapters[listIdx],
+                      qa_status: merged.qa_status,
+                      qa_issues: merged.qa_issues,
+                      completeness_ratio: merged.completeness_ratio,
+                      english_word_count: merged.english_word_count,
+                      translation: merged.translation,
+                    };
+                  }
+                  closeModal();
+                  if (!state.disposed) renderUI();
+                  showToast?.(`Applied Paragraph ${paragraphIndex} update (v${newVer}).`, "success");
+                } catch (err) {
+                  if (err?.status === 409) {
+                    showToast?.(`Version conflict on Chapter ${chIdx}.`, "warning");
+                    openConflictModal(err.payload || {});
+                  } else {
+                    showToast?.(`Apply failed: ${err?.message || err}`, "error");
+                    applyBtn.disabled = false;
+                  }
+                }
+              });
+            }
+          } catch (err) {
+            if (statusEl) statusEl.textContent = `Error: ${err?.message || err}`;
+            showToast?.(`Paragraph re-translate failed: ${err?.message || err}`, "error");
+          } finally {
+            if (retryBtn) retryBtn.disabled = false;
+          }
+        };
+
+        retryBtn?.addEventListener("click", runParagraphPreview);
+        runParagraphPreview();
+      },
+    });
+  }
+
+  async function openInspectPromptModal() {
+    if (!state.slug || state.currentIndex == null) return;
+    const slugEnc = encodeURIComponent(state.slug);
+    const chIdx = Number(state.currentIndex);
+    const targetLang = getTargetLang() || "en";
+
+    showModal({
+      title: `Inspect Prompt — Chapter ${chIdx}`,
+      size: "lg",
+      bodyHtml: `<div id="reader-prompt-body" style="color:var(--text-secondary, #a4aec0); font-size:0.86rem;">Building rendered prompt preview (zero API cost)...</div>`,
+      onMount: async (modalEl) => {
+        const bodyEl = modalEl.querySelector("#reader-prompt-body");
+        if (!bodyEl) return;
+        try {
+          const data = await apiGet(
+            `/api/books/${slugEnc}/chapters/${chIdx}/prompt-preview?target_lang=${encodeURIComponent(targetLang)}`
+          );
+          const stats = data?.stats || {};
+          const sysInst = String(data?.system_instruction || "");
+          const userPrompt = String(data?.user_prompt || "");
+          const combinedText = `=== SYSTEM INSTRUCTION ===\n${sysInst}\n\n=== USER PROMPT ===\n${userPrompt}`;
+
+          bodyEl.innerHTML = `
+            <div style="display:flex; flex-direction:column; gap:12px; color:var(--text-primary, #e8ecf4);">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <div class="reader-prompt-stats">
+                  <span class="reader-chip">~${formatNumber(stats.approx_tokens || 0)} tokens</span>
+                  <span class="reader-chip">Characters: ${formatNumber(stats.characters || 0)}</span>
+                  <span class="reader-chip">Hierarchies: ${formatNumber(stats.hierarchies || 0)}</span>
+                  <span class="reader-chip">Lore: ${formatNumber(stats.lore_entries || 0)}</span>
+                  <span class="reader-chip">Calques: ${formatNumber(stats.calques || 0)}</span>
+                  <span class="reader-chip">Prev Recap: ${stats.has_prev_recap ? "Yes" : "No"}</span>
+                  <span class="reader-chip">Lookahead: ${
+                    stats.has_next_lookahead
+                      ? `${formatNumber(stats.lookahead_pct ?? 10)}% (${formatNumber(stats.lookahead_chars || 0)} chars)`
+                      : Number(stats.lookahead_pct) === 0
+                        ? "Off (0%)"
+                        : "None"
+                  }</span>
+                </div>
+                <button type="button" class="reader-btn reader-btn-primary" id="reader-prompt-copy-btn">Copy Full Prompt</button>
+              </div>
+              <div>
+                <div style="font-size:0.78rem; font-weight:700; text-transform:uppercase; color:var(--text-secondary, #a4aec0); margin-bottom:4px;">System Instruction</div>
+                <pre class="reader-prompt-pre">${escapeHtml(sysInst)}</pre>
+              </div>
+              <div>
+                <div style="font-size:0.78rem; font-weight:700; text-transform:uppercase; color:var(--text-secondary, #a4aec0); margin-bottom:4px;">Rendered Chapter Prompt</div>
+                <pre class="reader-prompt-pre" style="max-height:320px;">${escapeHtml(userPrompt)}</pre>
+              </div>
+            </div>
+          `;
+
+          bodyEl.querySelector("#reader-prompt-copy-btn")?.addEventListener("click", async () => {
+            try {
+              if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(combinedText);
+              } else {
+                const ta = document.createElement("textarea");
+                ta.value = combinedText;
+                ta.style.position = "fixed";
+                ta.style.opacity = "0";
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand("copy");
+                ta.remove();
+              }
+              showToast?.("Prompt copied to clipboard.", "success");
+            } catch (err) {
+              showToast?.(`Copy failed: ${err?.message || err}`, "error");
+            }
+          });
+        } catch (err) {
+          bodyEl.innerHTML = `<span style="color:#f85149;">Failed to load prompt preview: ${escapeHtml(err?.message || err)}</span>`;
+        }
+      },
+    });
+  }
+
   function openBookReplaceModal() {
     if (!state.slug) return;
     showModal({
@@ -3621,6 +4190,9 @@ export async function render(container, params = {}) {
             <button type="button" id="reader-ai-btn" class="reader-btn" ${!state.currentChapter ? "disabled" : ""} title="AI Retranslate / Heal / Polish">
               AI Actions
             </button>
+            <button type="button" id="reader-inspect-prompt-btn" class="reader-btn" ${!state.currentChapter ? "disabled" : ""} title="Inspect rendered system &amp; chapter prompt (zero API cost)">
+              Inspect Prompt
+            </button>
             <button type="button" id="reader-replace-btn" class="reader-btn" ${!state.slug || state.noTranslation ? "disabled" : ""} title="Find & Replace Across Book">
               Find &amp; Replace Across Book
             </button>
@@ -3664,8 +4236,14 @@ export async function render(container, params = {}) {
               `
         }
       </div>
+      <div id="reader-sel-popover" class="reader-sel-popover" role="toolbar" aria-label="Selection actions">
+        <button type="button" class="reader-sel-btn" id="reader-pop-bible">Lock in Bible</button>
+        <button type="button" class="reader-sel-btn" id="reader-pop-calque">Add Calque</button>
+        <button type="button" class="reader-sel-btn reader-sel-btn-primary" id="reader-pop-retranslate">Re-translate Paragraph</button>
+      </div>
     `;
 
+    hideSelectionPopover();
     bindEvents();
   }
 
@@ -3793,14 +4371,39 @@ export async function render(container, params = {}) {
       setStoredSetting(STORAGE_TTS_AUTO_KEY, state.ttsAutoChapter ? "1" : "0");
     });
 
-    // v4.0 Capture selection inside reader stage for highlights
+    // v4.0 Capture selection inside reader stage for highlights & floating popover
     const stageEl = container.querySelector(".reader-stage");
     const captureSelection = () => {
       const sel = window.getSelection?.()?.toString().trim() || "";
       if (sel) state.lastSelectedText = sel;
+      setTimeout(syncSelectionPopover, 0);
     };
     stageEl?.addEventListener("mouseup", captureSelection);
     stageEl?.addEventListener("keyup", captureSelection);
+
+    const selPopover = container.querySelector("#reader-sel-popover");
+    selPopover?.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+    });
+    selPopover?.querySelector("#reader-pop-bible")?.addEventListener("click", () => {
+      const info = activeSelection || detectReaderSelection();
+      hideSelectionPopover();
+      if (info?.text) openLockBibleModal(info.text, info.pane);
+    });
+    selPopover?.querySelector("#reader-pop-calque")?.addEventListener("click", () => {
+      const info = activeSelection || detectReaderSelection();
+      hideSelectionPopover();
+      if (info?.text) openAddCalqueModal(info.text, info.pane);
+    });
+    selPopover?.querySelector("#reader-pop-retranslate")?.addEventListener("click", () => {
+      const info = activeSelection || detectReaderSelection();
+      hideSelectionPopover();
+      if (info?.paragraphIndex >= 1) {
+        openParagraphRetranslateModal(info.paragraphIndex);
+      } else {
+        showToast?.("Select text inside a translated paragraph to re-translate.", "warning");
+      }
+    });
 
     // v4.0 Bookmarks, Highlights, AI Workbench, Book-Wide Replace
     container.querySelector("#reader-bookmark-btn")?.addEventListener("click", handleBookmarkChapter);
@@ -3836,6 +4439,7 @@ export async function render(container, params = {}) {
     });
 
     container.querySelector("#reader-ai-btn")?.addEventListener("click", openAiWorkbenchModal);
+    container.querySelector("#reader-inspect-prompt-btn")?.addEventListener("click", openInspectPromptModal);
     container.querySelector("#reader-inspector-ai-btn")?.addEventListener("click", openAiWorkbenchModal);
     container.querySelector("#reader-history-btn")?.addEventListener("click", openRevisionHistoryModal);
     container.querySelector("#reader-edit-history-btn")?.addEventListener("click", openRevisionHistoryModal);
@@ -3919,6 +4523,9 @@ export async function render(container, params = {}) {
   }
 
   function onKeyDown(e) {
+    if (e.key === "Escape" && activeSelection) {
+      hideSelectionPopover();
+    }
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     const modalRoot = document.getElementById("modal-root");
     if (modalRoot && !modalRoot.classList.contains("hidden")) return;
@@ -3953,8 +4560,27 @@ export async function render(container, params = {}) {
     fill.style.width = `${pct}%`;
   }
 
+  function onDocSelectionChange() {
+    if (selChangeTimer) clearTimeout(selChangeTimer);
+    selChangeTimer = setTimeout(() => {
+      selChangeTimer = null;
+      if (!state.disposed) syncSelectionPopover();
+    }, 25);
+  }
+
+  function onDocMouseDown(e) {
+    if (!activeSelection) return;
+    const pop = container.querySelector("#reader-sel-popover");
+    if (pop && pop.contains(e.target)) return;
+    const stageEl = container.querySelector(".reader-stage");
+    if (stageEl && stageEl.contains(e.target)) return;
+    hideSelectionPopover();
+  }
+
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("scroll", updateReadProgressBar, { passive: true });
+  document.addEventListener("selectionchange", onDocSelectionChange);
+  document.addEventListener("mousedown", onDocMouseDown);
 
   container.innerHTML = `<div class="reader-stage reader-theme-${state.theme}"><p>Loading LoreLock Reader...</p></div>`;
   connectCollabSse();
@@ -3997,5 +4623,11 @@ export async function render(container, params = {}) {
     }
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("scroll", updateReadProgressBar);
+    document.removeEventListener("selectionchange", onDocSelectionChange);
+    document.removeEventListener("mousedown", onDocMouseDown);
+    if (selChangeTimer) {
+      clearTimeout(selChangeTimer);
+      selChangeTimer = null;
+    }
   };
 }

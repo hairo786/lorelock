@@ -599,6 +599,8 @@ class JobManager:
             self._append_opt(cmd, "--source-lang", options.get("source_lang"), flags)
             self._append_opt(cmd, "--target-lang", options.get("target_lang"), flags)
             self._append_opt(cmd, "--calques", options.get("calques"), flags)
+            if "lookahead_pct" in options and options.get("lookahead_pct") is not None:
+                self._append_opt(cmd, "--lookahead-pct", options.get("lookahead_pct"), flags)
             return cmd
 
         if job_type == "audit":
@@ -713,6 +715,8 @@ class JobManager:
                 cmd.append("--auto-cover")
             self._append_opt(cmd, "--source-lang", options.get("source_lang"), flags)
             self._append_opt(cmd, "--target-lang", options.get("target_lang"), flags)
+            if "lookahead_pct" in options and options.get("lookahead_pct") is not None:
+                self._append_opt(cmd, "--lookahead-pct", options.get("lookahead_pct"), flags)
             return cmd
 
         if job_type == "audiobook":

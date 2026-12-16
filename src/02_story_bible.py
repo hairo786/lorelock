@@ -505,13 +505,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=list(llm_client.PROVIDERS),
         default="gemini",
-        help='LLM provider backend: "gemini" (default), "deepseek", "local", or "anthropic".',
+        help='LLM provider backend: "gemini" (default), "deepseek", "local", "anthropic", or "openrouter".',
     )
     parser.add_argument(
         "--base-url",
         type=str,
         default=None,
-        help="Optional API base URL override for deepseek/local/anthropic providers.",
+        help="Optional API base URL override for deepseek/local/anthropic/openrouter providers.",
     )
     parser.add_argument(
         "--batch-size",
@@ -529,7 +529,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         type=str,
         default=None,
-        help="Model name for Story Bible extraction (defaults by provider: gemini-3.8-flash, deepseek-flash, qwen3.5-9b, claude-sonnet-5-5).",
+        help="Model name for Story Bible extraction (defaults by provider: gemini-3.8-flash, deepseek-flash, qwen3.5-9b, claude-sonnet-5-5, google/gemini-2.5-flash).",
     )
     parser.add_argument(
         "--lint",
@@ -1042,7 +1042,7 @@ def extract_story_bible(
             system_instruction=sys_inst,
             prompt=prompt,
             schema_cls=StoryBible,
-            enable_thinking=True,
+            enable_thinking=(provider != "openrouter"),
         )
         return bible, _usage_to_tuple(usage)
 
@@ -1104,7 +1104,9 @@ def extract_story_bible_delta(
     if provider != "gemini":
         oai_client = llm_client.get_openai_client(provider, base_url=base_url)
         enable_thinking = (
-            True if provider == "local" else (thinking_level == types.ThinkingLevel.HIGH)
+            False
+            if provider == "openrouter"
+            else (True if provider == "local" else (thinking_level == types.ThinkingLevel.HIGH))
         )
         delta, usage = llm_client.call_openai_json(
             oai_client,
@@ -1921,6 +1923,14 @@ def _compute_pass1_cost_usd(
         return round(
             (in_tok / 1_000_000) * llm_client.DEEPSEEK_INPUT_COST_PER_M
             + ((out_tok + thought_tok) / 1_000_000) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M,
+            6,
+        )
+    if provider == "openrouter":
+        return round(
+            llm_client.estimate_openrouter_cost(
+                model,
+                {"input": in_tok, "output": out_tok, "thought": thought_tok},
+            ),
             6,
         )
     if provider == "anthropic":

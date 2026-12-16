@@ -329,6 +329,14 @@ function formatChapterTooltip(item, kind) {
   if (kind === "tail") {
     return String(item.tail || "").slice(0, 60);
   }
+  if (kind === "adjacent_dupe") {
+    const pct = (Number(item.similarity || 0) * 100).toFixed(0);
+    return `vs Ch ${item.prev_index ?? "?"} (${pct}%)`;
+  }
+  if (kind === "stray_script") {
+    const entries = item.scripts && typeof item.scripts === "object" ? Object.entries(item.scripts) : [];
+    return entries.map(([k, v]) => `${k}:${v}`).join(", ");
+  }
   return "";
 }
 
@@ -696,6 +704,9 @@ export async function render(container, params = {}) {
     const seamOutliers = r.seam_outlier_chapters || r.seam_outliers || [];
     const literalIdiomCount = r.literal_idiom_count ?? 0;
     const literalIdiomChapters = r.literal_idiom_chapters || [];
+    const fillerDensity = r.filler_density || { total: 0, per_100_chapters: 0, breakdown: {} };
+    const adjacentDuplicateChapters = r.adjacent_duplicate_chapters || [];
+    const strayScriptChapters = r.stray_script_chapters || [];
 
     const criticalCount =
       hanziLeakChapters.length +
@@ -737,6 +748,9 @@ export async function render(container, params = {}) {
       seamOutliers,
       literalIdiomCount,
       literalIdiomChapters,
+      fillerDensity,
+      adjacentDuplicateChapters,
+      strayScriptChapters,
       criticalCount,
       glitchCount,
     };
@@ -760,6 +774,8 @@ export async function render(container, params = {}) {
       { title: "Trailing Promos / Author Notes", severity: "warning", items: m.trailingPromoHits, kind: "phrase" },
       { title: "Healed Paragraph-Seam Outliers", severity: "warning", items: m.seamOutliers, kind: "deficit" },
       { title: "Literal Idiom Calques", severity: "warning", items: m.literalIdiomChapters, kind: "phrase" },
+      { title: "Adjacent Duplicate Chapters", severity: "warning", items: m.adjacentDuplicateChapters, kind: "adjacent_dupe" },
+      { title: "Stray Third-Language Scripts", severity: "warning", items: m.strayScriptChapters, kind: "stray_script" },
     ];
 
     const nonEmpty = categories.filter((c) => Array.isArray(c.items) && c.items.length > 0);
@@ -1161,6 +1177,31 @@ export async function render(container, params = {}) {
                         Trailing promos: ${formatNumber(m.trailingPromoHits.length)} &bull;
                         Seam outliers: ${formatNumber(m.seamOutliers.length)} &bull;
                         Idiom calques: ${formatNumber(m.literalIdiomCount)}
+                      </div>
+                    </div>
+
+                    <div class="audit-kpi-card">
+                      <div class="audit-kpi-label">Filler Density</div>
+                      <div class="audit-kpi-value">${Number(m.fillerDensity?.per_100_chapters || 0).toFixed(1)} <span style="font-size:0.85rem; font-weight:500; color:var(--text-secondary, #a4aec0);">/ 100 ch</span></div>
+                      <div class="audit-kpi-sub">
+                        Total: <strong>${formatNumber(m.fillerDensity?.total || 0)}</strong>
+                        ${(() => {
+                          const entries = Object.entries(m.fillerDensity?.breakdown || {}).filter(([, v]) => Number(v) > 0);
+                          return entries.length > 0
+                            ? ` &bull; ${entries.map(([k, v]) => `${escapeHtml(k)}: ${formatNumber(v)}`).join(", ")}`
+                            : " &bull; No translationese fillers";
+                        })()}
+                      </div>
+                    </div>
+
+                    <div class="audit-kpi-card">
+                      <div class="audit-kpi-label">Adjacent Dupes &amp; Stray Scripts</div>
+                      <div class="audit-kpi-value" style="color:${m.adjacentDuplicateChapters.length + m.strayScriptChapters.length > 0 ? "var(--status-warn, #e5a93c)" : "#3fb950"};">
+                        ${formatNumber(m.adjacentDuplicateChapters.length)} / ${formatNumber(m.strayScriptChapters.length)}
+                      </div>
+                      <div class="audit-kpi-sub">
+                        Adjacent dupes: ${formatNumber(m.adjacentDuplicateChapters.length)} &bull;
+                        Stray scripts: ${formatNumber(m.strayScriptChapters.length)}
                       </div>
                     </div>
                   </div>

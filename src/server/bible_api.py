@@ -39,12 +39,14 @@ class _CharacterEntryModel(BaseModel):
     role: str = ""
     address_notes: str = ""
     speech_style: str = ""
+    strict: bool = True
 
 
 class _HierarchyTierModel(BaseModel):
     order: int
     zh: str
     en: str
+    strict: bool = True
 
 
 class _HierarchyLadderModel(BaseModel):
@@ -57,6 +59,7 @@ class _LoreEntryModel(BaseModel):
     zh: str
     en: str
     usage_note: str = ""
+    strict: bool = True
 
 
 class _ChapterRecapModel(BaseModel):

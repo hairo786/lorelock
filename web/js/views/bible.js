@@ -275,6 +275,13 @@ function ensureStyles() {
       border-color: rgba(245, 158, 11, 0.45);
       color: #fbbf24;
     }
+    .bb-chip-ref {
+      background: rgba(148, 163, 184, 0.14);
+      border-color: rgba(148, 163, 184, 0.35);
+      color: var(--text-muted, #9aa4b5);
+      font-size: 0.72rem;
+      padding: 2px 7px;
+    }
     .bb-chip-remove {
       background: none;
       border: none;
@@ -581,6 +588,7 @@ function normalizeBibleResponse(res) {
           role: safeStr(c.role),
           speech_style: safeStr(c.speech_style),
           address_notes: safeStr(c.address_notes),
+          strict: c.strict !== false,
         }))
       : [],
     hierarchies: Array.isArray(src.hierarchies)
@@ -592,6 +600,7 @@ function normalizeBibleResponse(res) {
                   order: Number.isFinite(Number(t.order)) ? Number(t.order) : idx + 1,
                   zh: safeStr(t.zh).trim(),
                   en: safeStr(t.en).trim(),
+                  strict: t.strict !== false,
                 }))
                 .sort((a, b) => a.order - b.order)
             : [],
@@ -603,6 +612,7 @@ function normalizeBibleResponse(res) {
           zh: safeStr(l.zh).trim(),
           en: safeStr(l.en).trim(),
           usage_note: safeStr(l.usage_note),
+          strict: l.strict !== false,
         }))
       : [],
     chapter_recaps: Array.isArray(src.chapter_recaps)
@@ -1234,6 +1244,7 @@ export async function render(container, params = {}) {
                       <span class="bb-en">${escapeHtml(c.en)}</span>
                     </div>
                     <div class="bb-controls">
+                      ${c.strict === false ? '<span class="bb-chip bb-chip-ref" title="Reference only (strict=false): not strictly enforced by QA">Reference</span>' : ''}
                       <span class="bb-chip">${escapeHtml(c.gender)}</span>
                       <button type="button" class="bb-btn bb-btn-sm" data-bb-prop-char="${originalIndex}" title="Propagate Rename Across Translations">Propagate</button>
                       <button type="button" class="bb-btn bb-btn-sm" data-bb-edit-char="${originalIndex}">Edit</button>
@@ -1348,6 +1359,11 @@ export async function render(container, params = {}) {
                                 <td>
                                   ${escapeHtml(t.en)}
                                   ${
+                                    t.strict === false
+                                      ? ' <span class="bb-chip bb-chip-ref" title="Reference only (strict=false)">Reference</span>'
+                                      : ''
+                                  }
+                                  ${
                                     hasCollision
                                       ? ' <span class="bb-qa-badge bb-qa-fail">Collision</span>'
                                       : ''
@@ -1428,6 +1444,9 @@ export async function render(container, params = {}) {
                       ? 'bb-row-warn'
                       : '';
                   const badges = [
+                    entry.strict === false
+                      ? '<span class="bb-chip bb-chip-ref" title="Reference only (strict=false): not strictly enforced by QA">Reference</span>'
+                      : '',
                     diag.isEnCollision
                       ? '<span class="bb-qa-badge bb-qa-fail">EN Collision</span>'
                       : '',
@@ -1945,6 +1964,13 @@ export async function render(container, params = {}) {
             existingChar?.address_notes || ''
           )}</textarea>
         </div>
+        <div class="bb-field">
+          <label class="bb-btn bb-btn-sm" style="gap:8px;justify-content:flex-start;width:fit-content;cursor:pointer;" for="bb-m-char-strict">
+            <input type="checkbox" id="bb-m-char-strict" ${existingChar?.strict !== false ? 'checked' : ''} />
+            <span>Strict QA Lock</span>
+            <span class="bb-meta-line">(uncheck for Reference-only)</span>
+          </label>
+        </div>
         <div class="bb-modal-actions">
           <button type="button" class="bb-btn" data-bb-modal-cancel>Cancel</button>
           ${isEdit ? '<button type="button" class="bb-btn" id="bb-m-char-save-prop">Save &amp; Propagate Rename</button>' : ''}
@@ -2028,6 +2054,7 @@ export async function render(container, params = {}) {
             speech_style: safeStr(anchor.querySelector('#bb-m-char-speech')?.value).trim(),
             role: safeStr(anchor.querySelector('#bb-m-char-role')?.value).trim(),
             address_notes: safeStr(anchor.querySelector('#bb-m-char-address')?.value).trim(),
+            strict: Boolean(anchor.querySelector('#bb-m-char-strict')?.checked),
           };
           if (isEdit) payload.original_zh = originalZh;
 
@@ -2069,8 +2096,9 @@ export async function render(container, params = {}) {
           order: i + 1,
           zh: t.zh,
           en: t.en,
+          strict: t.strict !== false,
         }))
-      : [{ order: 1, zh: '', en: '' }];
+      : [{ order: 1, zh: '', en: '', strict: true }];
 
     const html = `
       <form id="bb-ladder-form" class="bb-form-grid">
@@ -2186,9 +2214,9 @@ export async function render(container, params = {}) {
             return;
           }
           const normalizedTiers = tiers
-            .map((t) => ({ zh: t.zh.trim(), en: t.en.trim() }))
+            .map((t) => ({ zh: t.zh.trim(), en: t.en.trim(), strict: t.strict !== false }))
             .filter((t) => t.zh || t.en)
-            .map((t, i) => ({ order: i + 1, zh: t.zh, en: t.en }));
+            .map((t, i) => ({ order: i + 1, zh: t.zh, en: t.en, strict: t.strict }));
 
           if (normalizedTiers.some((t) => !t.zh || !t.en)) {
             showToast('Every tier must have both Chinese (zh) and English (en) values.', 'error');
@@ -2252,6 +2280,13 @@ export async function render(container, params = {}) {
             existingEntry?.usage_note || ''
           )}</textarea>
         </div>
+        <div class="bb-field">
+          <label class="bb-btn bb-btn-sm" style="gap:8px;justify-content:flex-start;width:fit-content;cursor:pointer;" for="bb-m-lore-strict">
+            <input type="checkbox" id="bb-m-lore-strict" ${existingEntry?.strict !== false ? 'checked' : ''} />
+            <span>Strict QA Lock</span>
+            <span class="bb-meta-line">(uncheck for Reference-only)</span>
+          </label>
+        </div>
         <div class="bb-modal-actions">
           <button type="button" class="bb-btn" data-bb-modal-cancel>Cancel</button>
           ${isEdit ? '<button type="button" class="bb-btn" id="bb-m-lore-save-prop">Save &amp; Propagate Rename</button>' : ''}
@@ -2309,11 +2344,12 @@ export async function render(container, params = {}) {
           const en = safeStr(enInput?.value).trim();
           const topic = safeStr(anchor.querySelector('#bb-m-lore-topic')?.value).trim() || 'general';
           const usage_note = safeStr(anchor.querySelector('#bb-m-lore-note')?.value).trim();
+          const strict = Boolean(anchor.querySelector('#bb-m-lore-strict')?.checked);
           if (!zh || !en) {
             showToast('Both Chinese (zh) and English (en) terms are required.', 'error');
             return;
           }
-          const payload = { zh, en, topic, usage_note };
+          const payload = { zh, en, topic, usage_note, strict };
           if (isEdit) payload.original_zh = originalZh;
 
           if (saveBtn) saveBtn.disabled = true;

@@ -225,6 +225,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help='Source novel language: "auto" (default), "zh", "ja", or "ko".',
     )
+    parser.add_argument(
+        "--lookahead-pct",
+        type=float,
+        default=10.0,
+        help="Percentage of the next chapter to include as read-only Pass 2 lookahead (0-25, default: 10; 0 disables).",
+    )
     return parser
 
 
@@ -1269,6 +1275,7 @@ class FactoryCoordinator:
         tl_notes: bool = False,
         auto_cover: bool = False,
         source_lang: str = "auto",
+        lookahead_pct: float = 10.0,
     ) -> None:
         self.catalog = catalog
         self.inbox_dir = inbox_dir
@@ -1295,6 +1302,10 @@ class FactoryCoordinator:
         self.tl_notes = bool(tl_notes)
         self.auto_cover = bool(auto_cover)
         self.source_lang = lang_profiles.normalize_source_lang(source_lang)
+        raw_pct = float(lookahead_pct)
+        if not (0.0 <= raw_pct <= 25.0):
+            raise ValueError(f"lookahead_pct must be between 0 and 25 (got {raw_pct}).")
+        self.lookahead_pct = raw_pct
         self._lock = threading.Lock()
         self.state = load_factory_state(state_file, self.budget_cap)
 
@@ -1716,6 +1727,8 @@ class FactoryCoordinator:
                 )
             if self.tl_notes:
                 pass2_cmd.append("--tl-notes")
+            if self.lookahead_pct != 10.0:
+                pass2_cmd.extend(["--lookahead-pct", f"{self.lookahead_pct:g}"])
             effective_p2_lang = self._resolve_book_source_lang(meta, chapters_path)
             if effective_p2_lang:
                 pass2_cmd.extend(["--source-lang", effective_p2_lang])
@@ -1901,6 +1914,8 @@ class FactoryCoordinator:
             repair_cmd.extend(["--service-tier", "flex"])
         if self.tl_notes:
             repair_cmd.append("--tl-notes")
+        if self.lookahead_pct != 10.0:
+            repair_cmd.extend(["--lookahead-pct", f"{self.lookahead_pct:g}"])
         effective_repair_lang = self._resolve_book_source_lang(meta, chapters_path)
         if effective_repair_lang:
             repair_cmd.extend(["--source-lang", effective_repair_lang])
@@ -2157,6 +2172,7 @@ def run_factory(
         tl_notes=getattr(args, "tl_notes", False),
         auto_cover=getattr(args, "auto_cover", False),
         source_lang=getattr(args, "source_lang", "auto"),
+        lookahead_pct=getattr(args, "lookahead_pct", 10.0),
     )
 
     cycles = 0

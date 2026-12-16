@@ -20,23 +20,32 @@ try:
 except ImportError:  # pragma: no cover - httpx ships with openai, fallback stays float
     httpx = None  # type: ignore[assignment]
 
-PROVIDERS = ("gemini", "deepseek", "local", "anthropic")
+PROVIDERS = ("gemini", "deepseek", "local", "anthropic", "openrouter")
 
 DEFAULT_MODELS: dict[str, str] = {
     "gemini": "gemini-3.8-flash",
     "deepseek": "deepseek-flash",
     "local": "qwen3.5-9b",
     "anthropic": "claude-sonnet-5-5",
+    "openrouter": "google/gemini-2.5-flash",
 }
 
 DEFAULT_BASE_URLS: dict[str, str] = {
     "deepseek": "https://api.deepseek.com",
     "local": "http://127.0.0.1:8080/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
 }
 
 DEEPSEEK_INPUT_COST_PER_M = 0.15
 DEEPSEEK_CACHED_INPUT_COST_PER_M = 0.003
 DEEPSEEK_OUTPUT_COST_PER_M = 0.60
+
+OPENROUTER_DEFAULT_INPUT_COST_PER_M = 0.30
+OPENROUTER_DEFAULT_OUTPUT_COST_PER_M = 1.20
+OPENROUTER_HEADERS: dict[str, str] = {
+    "HTTP-Referer": "https://github.com/hairo786/lorelock",
+    "X-Title": "LoreLock Studio",
+}
 
 ANTHROPIC_PROSE_MAX_TOKENS = 8192
 ANTHROPIC_JSON_MAX_TOKENS = 32768
@@ -103,6 +112,37 @@ T = TypeVar("T", bound=BaseModel)
 _thread_local = threading.local()
 
 
+def get_openrouter_pricing(model: str | None) -> tuple[float, float]:
+    """Return (input_per_1m, output_per_1m) USD pricing for an OpenRouter model."""
+    lower = (model or "").strip().lower()
+    if not lower:
+        return OPENROUTER_DEFAULT_INPUT_COST_PER_M, OPENROUTER_DEFAULT_OUTPUT_COST_PER_M
+    if "haiku" in lower:
+        return 1.00, 5.00
+    if "sonnet" in lower:
+        return 3.00, 15.00
+    if "opus" in lower:
+        return 15.00, 75.00
+    if "gemini" in lower:
+        if "pro" in lower:
+            return 1.25, 10.00
+        return 0.30, 1.20
+    if "deepseek" in lower:
+        if "r1" in lower or "reasoner" in lower:
+            return 0.55, 2.19
+        return 0.27, 1.10
+    return OPENROUTER_DEFAULT_INPUT_COST_PER_M, OPENROUTER_DEFAULT_OUTPUT_COST_PER_M
+
+
+def estimate_openrouter_cost(model: str | None, usage: dict[str, int]) -> float:
+    """Estimate USD cost for an OpenRouter call from model family and token usage."""
+    in_rate, out_rate = get_openrouter_pricing(model)
+    u = usage or {}
+    in_tok = max(0, int(u.get("input", u.get("input_tokens", 0)) or 0))
+    out_tok = max(0, int(u.get("output", u.get("output_tokens", 0)) or 0))
+    return (in_tok / 1_000_000.0) * in_rate + (out_tok / 1_000_000.0) * out_rate
+
+
 def resolve_model(provider: str, model: str | None) -> str:
     """Resolve explicit --model or provider default."""
     if model is not None and str(model).strip():
@@ -116,6 +156,10 @@ def resolve_base_url(provider: str, base_url: str | None) -> str | None:
     """Resolve explicit --base-url or provider default for OpenAI-compatible backends."""
     if base_url is not None and str(base_url).strip():
         return str(base_url).strip()
+    if provider == "openrouter":
+        env_url = os.getenv("OPENROUTER_BASE_URL", "").strip()
+        if env_url:
+            return env_url
     return DEFAULT_BASE_URLS.get(provider)
 
 
@@ -130,6 +174,9 @@ def validate_provider_env(provider: str) -> str | None:
     elif provider == "anthropic":
         if not os.getenv("ANTHROPIC_API_KEY"):
             return "ANTHROPIC_API_KEY is missing. Set it in .env or environment variables."
+    elif provider == "openrouter":
+        if not os.getenv("OPENROUTER_API_KEY"):
+            return "OPENROUTER_API_KEY is missing. Set it in .env or environment variables."
     elif provider == "local":
         return None
     else:
@@ -138,10 +185,10 @@ def validate_provider_env(provider: str) -> str | None:
 
 
 def resolve_openai_timeout(provider: str) -> Any:
-    """Resolve per-request HTTP timeout for DeepSeek vs. local OpenAI-compatible endpoints."""
+    """Resolve per-request HTTP timeout for DeepSeek/OpenRouter vs. local endpoints."""
     default_s = (
         DEEPSEEK_REQUEST_TIMEOUT_SECONDS
-        if provider == "deepseek"
+        if provider in ("deepseek", "openrouter")
         else LOCAL_REQUEST_TIMEOUT_SECONDS
     )
     raw_override = os.getenv("LORELOCK_OPENAI_TIMEOUT_SECONDS", "").strip()
@@ -166,12 +213,14 @@ def get_openai_client(
     base_url: str | None = None,
     api_key: str | None = None,
 ) -> OpenAI:
-    """Return a thread-local cached OpenAI client for deepseek or local."""
+    """Return a thread-local cached OpenAI client for deepseek, openrouter, or local."""
     resolved_url = resolve_base_url(provider, base_url)
     if api_key is not None:
         resolved_key = api_key
     elif provider == "deepseek":
         resolved_key = os.getenv("DEEPSEEK_API_KEY", "")
+    elif provider == "openrouter":
+        resolved_key = os.getenv("OPENROUTER_API_KEY", "")
     else:
         resolved_key = os.getenv("LOCAL_API_KEY") or "local-no-key"
 
@@ -183,12 +232,15 @@ def get_openai_client(
     cache_key = (provider, resolved_url, resolved_key, timeout_key)
     client = cache.get(cache_key)
     if client is None:
-        client = OpenAI(
-            api_key=resolved_key,
-            base_url=resolved_url,
-            timeout=timeout_cfg,
-            max_retries=OPENAI_SDK_MAX_RETRIES,
-        )
+        client_kwargs: dict[str, Any] = {
+            "api_key": resolved_key,
+            "base_url": resolved_url,
+            "timeout": timeout_cfg,
+            "max_retries": OPENAI_SDK_MAX_RETRIES,
+        }
+        if provider == "openrouter":
+            client_kwargs["default_headers"] = dict(OPENROUTER_HEADERS)
+        client = OpenAI(**client_kwargs)
         cache[cache_key] = client
         _thread_local.openai_clients = cache
     return client

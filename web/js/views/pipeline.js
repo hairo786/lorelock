@@ -16,12 +16,14 @@ const PROVIDER_DEFAULT_MODELS = {
   anthropic: "claude-haiku-5-5",
   gemini: "gemini-3.8-flash",
   deepseek: "deepseek-flash",
+  openrouter: "google/gemini-2.5-flash",
 };
 
 const PROVIDER_ANCHOR_MODELS = {
   anthropic: "claude-sonnet-5-5",
   gemini: "gemini-3.8-flash",
   deepseek: "deepseek-flash",
+  openrouter: "google/gemini-2.5-flash",
 };
 
 const QUALITY_MODES = [
@@ -458,11 +460,16 @@ export async function render(container, params = {}) {
     escalation_provider: "anthropic",
     tl_notes: false,
     auto_cover: true,
+    lookahead_pct: 10,
     glossary_pack: "",
     slice: "",
   };
 
   function getJobOptionsPayload() {
+    const rawLookahead = Number(config.lookahead_pct);
+    const safeLookahead = Number.isFinite(rawLookahead)
+      ? Math.max(0, Math.min(25, rawLookahead))
+      : 10;
     const payload = {
       provider: config.provider,
       source_lang: config.source_lang || "auto",
@@ -478,6 +485,7 @@ export async function render(container, params = {}) {
       escalation_provider: config.escalation_provider,
       tl_notes: Boolean(config.tl_notes),
       auto_cover: Boolean(config.auto_cover),
+      lookahead_pct: safeLookahead,
     };
     if (config.model.trim()) payload.model = config.model.trim();
     if (config.anchor_model.trim()) payload.anchor_model = config.anchor_model.trim();
@@ -986,7 +994,7 @@ export async function render(container, params = {}) {
                   <div>
                     <label for="cfg-provider">AI Provider</label>
                     <select id="cfg-provider" class="select">
-                      ${["anthropic", "gemini", "deepseek"]
+                      ${["anthropic", "gemini", "deepseek", "openrouter"]
                         .map(
                           (p) =>
                             `<option value="${p}" ${config.provider === p ? "selected" : ""}>${p}</option>`
@@ -1060,7 +1068,7 @@ export async function render(container, params = {}) {
                         <span>Subtext &amp; Pun Scout</span>
                       </label>
                       <select id="cfg-scout-provider" class="select" aria-label="Scout Provider">
-                        ${["deepseek", "gemini", "anthropic"]
+                        ${["deepseek", "gemini", "anthropic", "openrouter"]
                           .map(
                             (p) =>
                               `<option value="${p}" ${
@@ -1077,7 +1085,7 @@ export async function render(container, params = {}) {
                         <span>Literary Verse Polish</span>
                       </label>
                       <select id="cfg-escalation-provider" class="select" aria-label="Escalation Provider">
-                        ${["anthropic", "gemini", "deepseek"]
+                        ${["anthropic", "gemini", "deepseek", "openrouter"]
                           .map(
                             (p) =>
                               `<option value="${p}" ${
@@ -1097,6 +1105,23 @@ export async function render(container, params = {}) {
                       <input id="cfg-auto-cover" type="checkbox" ${config.auto_cover ? "checked" : ""} />
                       <span>Auto-Generate Cover</span>
                     </label>
+                  </div>
+
+                  <div style="display:flex; flex-direction:column; gap:0.3rem; margin-top:0.2rem;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.84rem;">
+                      <label for="cfg-lookahead-pct">Next-Chapter Lookahead (%)</label>
+                      <span id="cfg-lookahead-pct-val" class="font-mono" style="font-size:0.82rem; color:var(--text-muted, #94a3b8);">${
+                        Number(config.lookahead_pct) <= 0 ? "Off (0%)" : `${escapeHtml(String(config.lookahead_pct))}%`
+                      }</span>
+                    </div>
+                    <input
+                      id="cfg-lookahead-pct"
+                      type="range"
+                      min="0"
+                      max="25"
+                      step="1"
+                      value="${escapeHtml(String(config.lookahead_pct ?? 10))}"
+                    />
                   </div>
                 </div>
               </div>
@@ -1286,6 +1311,14 @@ export async function render(container, params = {}) {
     container.querySelector("#cfg-auto-cover")?.addEventListener("change", (e) => {
       config.auto_cover = e.target.checked;
     });
+    container.querySelector("#cfg-lookahead-pct")?.addEventListener("input", (e) => {
+      const val = Math.max(0, Math.min(25, Number(e.target.value) || 0));
+      config.lookahead_pct = val;
+      const labelEl = container.querySelector("#cfg-lookahead-pct-val");
+      if (labelEl) {
+        labelEl.textContent = val <= 0 ? "Off (0%)" : `${val}%`;
+      }
+    });
 
     container.querySelector("#btn-estimate-cost")?.addEventListener("click", () => {
       runEstimate();
@@ -1353,6 +1386,12 @@ export async function render(container, params = {}) {
       }
       if (def.default_service_tier === "standard" || def.default_service_tier === "flex") {
         config.service_tier = def.default_service_tier;
+      }
+      if (def.lookahead_pct !== undefined && def.lookahead_pct !== null) {
+        const pct = Number(def.lookahead_pct);
+        if (Number.isFinite(pct)) {
+          config.lookahead_pct = Math.max(0, Math.min(25, pct));
+        }
       }
     }
 

@@ -24,6 +24,7 @@ API_SECRET_KEYS: tuple[str, ...] = (
     "GEMINI_API_KEY",
     "ANTHROPIC_API_KEY",
     "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
     "LOCAL_API_KEY",
 )

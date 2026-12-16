@@ -31,6 +31,12 @@ const PROVIDER_CARDS = [
     description: "Low-cost OpenAI-compatible translation and Subtext Scout backend.",
   },
   {
+    id: "openrouter",
+    name: "OpenRouter (1 Key for All Models)",
+    envVar: "OPENROUTER_API_KEY",
+    description: "Use a single OpenRouter API key to route across Gemini, Claude, DeepSeek, and more.",
+  },
+  {
     id: "openai",
     name: "OpenAI (TTS Audiobooks)",
     envVar: "OPENAI_API_KEY",
@@ -49,12 +55,14 @@ function normalizeProvidersResponse(res) {
     gemini: { configured: false, masked: "" },
     anthropic: { configured: false, masked: "" },
     deepseek: { configured: false, masked: "" },
+    openrouter: { configured: false, masked: "" },
     openai: { configured: false, masked: "" },
   };
   const defaults = {
     budget_cap_usd: 95.0,
     default_provider: "anthropic",
     default_service_tier: "standard",
+    lookahead_pct: 10,
   };
   const secretStorage = {
     backend: String(res?.secret_storage?.backend || ""),
@@ -100,6 +108,12 @@ function normalizeProvidersResponse(res) {
   if (defSource.default_service_tier) {
     defaults.default_service_tier = String(defSource.default_service_tier);
   }
+  if (defSource.lookahead_pct !== undefined && defSource.lookahead_pct !== null) {
+    const pct = Number(defSource.lookahead_pct);
+    if (Number.isFinite(pct)) {
+      defaults.lookahead_pct = Math.max(0, Math.min(25, pct));
+    }
+  }
 
   return { providerStates, defaults, secretStorage };
 }
@@ -121,16 +135,18 @@ export async function render(container) {
     gemini: { configured: false, masked: "" },
     anthropic: { configured: false, masked: "" },
     deepseek: { configured: false, masked: "" },
+    openrouter: { configured: false, masked: "" },
     openai: { configured: false, masked: "" },
   };
   let defaults = {
     budget_cap_usd: 95.0,
     default_provider: "anthropic",
     default_service_tier: "standard",
+    lookahead_pct: 10,
   };
   let secretStorage = { backend: "", encrypted: false };
-  const keyInputs = { gemini: "", anthropic: "", deepseek: "", openai: "" };
-  const keyVisible = { gemini: false, anthropic: false, deepseek: false, openai: false };
+  const keyInputs = { gemini: "", anthropic: "", deepseek: "", openrouter: "", openai: "" };
+  const keyVisible = { gemini: false, anthropic: false, deepseek: false, openrouter: false, openai: false };
 
   let activeCalqueLang = "zh";
   let calquesWrapped = false;
@@ -363,10 +379,13 @@ export async function render(container) {
     renderView();
 
     try {
+      const rawPct = Number(defaults.lookahead_pct);
+      const safePct = Number.isFinite(rawPct) ? Math.max(0, Math.min(25, rawPct)) : 10;
       const payload = {
         budget_cap_usd: Math.max(0, Number(defaults.budget_cap_usd) || 0),
         default_provider: defaults.default_provider,
         default_service_tier: defaults.default_service_tier,
+        lookahead_pct: safePct,
       };
       const res = await apiPut("/api/settings/providers", payload);
       if (aborted) return;
@@ -1189,7 +1208,7 @@ export async function render(container) {
             <div>
               <label for="def-provider">Default Provider</label>
               <select id="def-provider" class="select">
-                ${["anthropic", "gemini", "deepseek"]
+                ${["anthropic", "gemini", "deepseek", "openrouter"]
                   .map(
                     (p) =>
                       `<option value="${p}" ${defaults.default_provider === p ? "selected" : ""}>${p}</option>`
@@ -1203,6 +1222,21 @@ export async function render(container) {
                 <option value="standard" ${defaults.default_service_tier === "standard" ? "selected" : ""}>standard</option>
                 <option value="flex" ${defaults.default_service_tier === "flex" ? "selected" : ""}>flex</option>
               </select>
+            </div>
+            <div>
+              <label for="def-lookahead-pct">Next-Chapter Lookahead (%)</label>
+              <input
+                id="def-lookahead-pct"
+                class="input"
+                type="number"
+                min="0"
+                max="25"
+                step="1"
+                value="${escapeHtml(String(defaults.lookahead_pct ?? 10))}"
+              />
+              <p style="margin:0.25rem 0 0; font-size:0.76rem; color:var(--text-muted, #94a3b8);">
+                0% = Off, default 10% (120–2,000 chars)
+              </p>
             </div>
           </div>
         </div>
@@ -1429,6 +1463,10 @@ export async function render(container) {
     });
     container.querySelector("#def-service-tier")?.addEventListener("change", (e) => {
       defaults.default_service_tier = e.target.value;
+    });
+    container.querySelector("#def-lookahead-pct")?.addEventListener("input", (e) => {
+      const val = Number(e.target.value);
+      defaults.lookahead_pct = Number.isFinite(val) ? Math.max(0, Math.min(25, val)) : 10;
     });
     container.querySelector("#btn-save-defaults")?.addEventListener("click", saveStudioDefaults);
 

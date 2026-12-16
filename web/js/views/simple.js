@@ -55,6 +55,17 @@ const SIMPLE_PROVIDERS = [
       { id: "deepseek-flash", label: "DeepSeek Flash — Lowest Cost" },
     ],
   },
+  {
+    id: "openrouter",
+    name: "OpenRouter (1 Key for All Models)",
+    hint: "Use one API key for Gemini, Claude, and DeepSeek models.",
+    models: [
+      { id: "google/gemini-2.5-flash", label: "Gemini 2.5 Flash — Fast & Balanced" },
+      { id: "anthropic/claude-haiku-4.5", label: "Claude Haiku 4.5 — Fast & Affordable" },
+      { id: "anthropic/claude-sonnet-4.5", label: "Claude Sonnet 4.5 — Best Quality" },
+      { id: "deepseek/deepseek-chat", label: "DeepSeek Chat — Lowest Cost" },
+    ],
+  },
 ];
 
 const TARGET_LANGUAGES = [
@@ -103,6 +114,7 @@ function normalizeProviders(res) {
     gemini: { configured: false, masked: "" },
     anthropic: { configured: false, masked: "" },
     deepseek: { configured: false, masked: "" },
+    openrouter: { configured: false, masked: "" },
   };
   let defaultProvider = "gemini";
 
@@ -460,6 +472,7 @@ export async function openSimpleApiKeysModal(onSaved = null) {
       gemini: { configured: false, masked: "" },
       anthropic: { configured: false, masked: "" },
       deepseek: { configured: false, masked: "" },
+      openrouter: { configured: false, masked: "" },
     },
     defaultProvider: "gemini",
   };
@@ -685,6 +698,7 @@ export async function render(container, params = {}) {
         gemini: { configured: false, masked: "" },
         anthropic: { configured: false, masked: "" },
         deepseek: { configured: false, masked: "" },
+        openrouter: { configured: false, masked: "" },
       },
       defaultProvider: "gemini",
     };
@@ -769,7 +783,7 @@ export async function render(container, params = {}) {
                 <div class="sm-banner" id="sm-setup-banner">
                   <div class="sm-banner-text">
                     <span class="sm-banner-title">Step 1: Add an AI API key to start translating</span>
-                    <span class="sm-banner-desc">Works with Google Gemini, Anthropic Claude, or DeepSeek.</span>
+                    <span class="sm-banner-desc">Works with Google Gemini, Anthropic Claude, DeepSeek, or OpenRouter (1 key).</span>
                   </div>
                   <button type="button" class="btn btn-primary btn-sm" id="sm-banner-key-btn">Set Up API Key</button>
                 </div>
@@ -1257,6 +1271,7 @@ export async function render(container, params = {}) {
         gemini: { configured: false, masked: "" },
         anthropic: { configured: false, masked: "" },
         deepseek: { configured: false, masked: "" },
+        openrouter: { configured: false, masked: "" },
       },
       defaultProvider: "gemini",
     };
