@@ -1,0 +1,554 @@
+"""Subtext Scout (Pass 1.5), Literary Escalation (Pass 2.5), and TL footnote helpers."""
+
+import random
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+from google.genai import types
+from pydantic import BaseModel, Field
+
+_SRC_DIR = str(Path(__file__).resolve().parent.parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+import lang_profiles
+import llm_client
+import qa_utils
+
+from .checkpoints import load_subtext_notes_checkpoint, save_subtext_notes_checkpoint
+from .common import (
+    COLLOQUIAL_END_PARTICLES,
+    COLLOQUIAL_PROSE_MARKERS,
+    HANZI_RE,
+    LITERARY_CLAUSE_SPLIT_RE,
+    MAX_API_BACKOFF_ATTEMPTS,
+    NARRATIVE_PARTICLES,
+    OPERA_LYRIC_CUE_RE,
+    POETRY_CUE_RE,
+    _chapter_hanzi_count,
+    _critical_issue_count,
+    _get_thread_client,
+    _is_retryable_api_error,
+    _print_lock,
+    _resolve_chapter_source_lang,
+    _split_paragraphs,
+    _usage_dict_to_tuple,
+    call_with_optional_facade,
+    detect_meta_chatter,
+    detect_refusal,
+    resolve_facade_attr,
+    sanitize_chapter_markdown,
+)
+from .prompts import (
+    build_literary_escalation_system_instruction,
+    build_subtext_scout_system_instruction,
+)
+from .surgery import splice_repaired_paragraphs
+
+
+def _facade_required_invoke(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("_invoke_translation_model requires _facade")
+
+
+def _facade_required_run_qa(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("run_qa_checks requires _facade")
+
+class SubtextNote(BaseModel):
+    term_zh: str
+    explanation: str
+    suggested_en: str
+    needs_tl_note: bool = False
+    tl_note: str = ""
+
+class ChapterSubtextReport(BaseModel):
+    notes: list[SubtextNote] = Field(default_factory=list)
+
+def scout_chapter_subtext(
+    chapter: dict[str, Any],
+    *,
+    provider: str = "local",
+    model: str | None = None,
+    base_url: str | None = None,
+    service_tier: str = "standard",
+    source_lang: str = "auto",
+    _facade: Any = None,
+) -> tuple[list[dict[str, Any]], tuple[int, int, int, int, int]]:
+    """Scan one raw novel chapter for puns, ACG memes, double-meaning names, and allusions."""
+    _client_fn = resolve_facade_attr(_facade, "_get_thread_client", _get_thread_client)
+    _llm = resolve_facade_attr(_facade, "llm_client", llm_client)
+    _time = resolve_facade_attr(_facade, "time", time)
+    _build_sys = resolve_facade_attr(_facade, "build_subtext_scout_system_instruction", build_subtext_scout_system_instruction)
+    _retryable_fn = resolve_facade_attr(_facade, "_is_retryable_api_error", _is_retryable_api_error)
+    resolved_model = _llm.resolve_model(provider, model)
+    resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
+    scout_sys_inst = _build_sys(resolved_lang)
+    prompt = (
+        f"Chapter Index: {chapter['index']}\n"
+        f"Chapter Title: {chapter.get('title', '')}\n\n"
+        f"{chapter.get('text', '')}"
+    )
+    if provider == "anthropic":
+        ant_client = _llm.get_anthropic_client(base_url=base_url)
+        report, usage = _llm.call_anthropic_json(
+            ant_client,
+            model=resolved_model,
+            system_instruction=scout_sys_inst,
+            prompt=prompt,
+            schema_cls=ChapterSubtextReport,
+            thinking_level="LOW",
+        )
+        toks = _usage_dict_to_tuple(usage)
+    elif provider == "gemini":
+        client = _client_fn(service_tier)
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": scout_sys_inst,
+            "temperature": 0.2,
+            "response_mime_type": "application/json",
+            "response_schema": ChapterSubtextReport,
+            "thinking_config": types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.LOW,
+            ),
+        }
+        if service_tier == "flex":
+            config_kwargs["service_tier"] = "flex"
+        response = None
+        for attempt in range(MAX_API_BACKOFF_ATTEMPTS + 1):
+            try:
+                response = client.models.generate_content(
+                    model=resolved_model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+                break
+            except Exception as exc:
+                if attempt >= MAX_API_BACKOFF_ATTEMPTS or not _retryable_fn(exc):
+                    raise
+                delay = min(30.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+                _time.sleep(delay)
+        if response is None:
+            raise RuntimeError("Subtext scout failed to receive Gemini response.")
+        if isinstance(response.parsed, ChapterSubtextReport):
+            report = response.parsed
+        elif response.text:
+            report = ChapterSubtextReport.model_validate_json(response.text)
+        else:
+            report = ChapterSubtextReport(notes=[])
+        usage_meta = getattr(response, "usage_metadata", None)
+        toks = (
+            (usage_meta.prompt_token_count or 0) if usage_meta else 0,
+            (usage_meta.candidates_token_count or 0) if usage_meta else 0,
+            (usage_meta.thoughts_token_count or 0) if usage_meta else 0,
+            0,
+            0,
+        )
+    else:
+        oai_client = _llm.get_openai_client(provider, base_url=base_url)
+        report, usage = _llm.call_openai_json(
+            oai_client,
+            provider=provider,
+            model=resolved_model,
+            system_instruction=scout_sys_inst,
+            prompt=prompt,
+            schema_cls=ChapterSubtextReport,
+            enable_thinking=False,
+        )
+        toks = _usage_dict_to_tuple(usage)
+
+    cleaned_notes: list[dict[str, Any]] = []
+    for item in report.notes:
+        term_zh = item.term_zh.strip()
+        if not term_zh:
+            continue
+        needs_note = bool(item.needs_tl_note and item.tl_note.strip())
+        cleaned_notes.append(
+            {
+                "term_zh": term_zh,
+                "explanation": item.explanation.strip(),
+                "suggested_en": item.suggested_en.strip(),
+                "needs_tl_note": needs_note,
+                "tl_note": item.tl_note.strip() if needs_note else "",
+            }
+        )
+    return cleaned_notes, toks
+
+def run_subtext_scout_pass(
+    chapters: list[dict[str, Any]],
+    checkpoint_path: Path,
+    *,
+    provider: str = "local",
+    model: str | None = None,
+    base_url: str | None = None,
+    workers: int = 4,
+    resume: bool = True,
+    service_tier: str = "standard",
+    source_lang: str = "auto",
+    _facade: Any = None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Run lightweight pre-Pass-2 subtext scout with checkpoint resume."""
+    def _scout_wrapped(*a: Any, **kw: Any) -> Any:
+        return call_with_optional_facade(_scout_fn, _facade, *a, **kw)
+    _scout_fn = resolve_facade_attr(_facade, "scout_chapter_subtext", scout_chapter_subtext)
+    _load_cp = resolve_facade_attr(_facade, "load_subtext_notes_checkpoint", load_subtext_notes_checkpoint)
+    _save_cp = resolve_facade_attr(_facade, "save_subtext_notes_checkpoint", save_subtext_notes_checkpoint)
+    _lock = resolve_facade_attr(_facade, "_print_lock", _print_lock)
+    notes_by_index = _load_cp(checkpoint_path) if resume else {}
+    pending = [ch for ch in chapters if int(ch["index"]) not in notes_by_index]
+    if not pending:
+        return notes_by_index
+
+    resolved_model = llm_client.resolve_model(provider, model)
+    print(
+        f"[Subtext Scout] Scanning {len(pending)} chapter(s) "
+        f"[provider={provider}, model={resolved_model}]..."
+    )
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(pending)))) as executor:
+        future_map = {
+            executor.submit(
+                _scout_wrapped,
+                ch,
+                provider=provider,
+                model=resolved_model,
+                base_url=base_url,
+                service_tier=service_tier,
+                **(
+                    {"source_lang": source_lang}
+                    if source_lang != "auto"
+                    else {}
+                ),
+            ): int(ch["index"])
+            for ch in pending
+        }
+        for future in as_completed(future_map):
+            ch_idx = future_map[future]
+            ch_notes, _toks = future.result()
+            notes_by_index[ch_idx] = ch_notes
+            call_with_optional_facade(_save_cp, _facade, notes_by_index, checkpoint_path)
+    return notes_by_index
+
+def detect_literary_paragraphs(
+    raw_text: str,
+    scout_notes: list[dict[str, Any]] | None = None,
+) -> list[int]:
+    """Flag ~3-5% high-craft raw paragraphs: 5/7-char couplets, opera/lyrics, or scout puns."""
+    paragraphs = _split_paragraphs(raw_text)
+    if not paragraphs:
+        return []
+
+    scout_terms = [
+        str(n.get("term_zh", "")).strip()
+        for n in (scout_notes or [])
+        if isinstance(n, dict) and str(n.get("term_zh", "")).strip()
+    ]
+    flagged: list[int] = []
+
+    for idx, para in enumerate(paragraphs):
+        if any(term in para for term in scout_terms):
+            flagged.append(idx)
+            continue
+
+        if OPERA_LYRIC_CUE_RE.search(para):
+            flagged.append(idx)
+            continue
+
+        lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+        if len(lines) >= 3 and all(
+            not ln.startswith(("[", "【"))
+            and 2 <= len(HANZI_RE.findall(ln)) <= 18
+            for ln in lines
+        ):
+            flagged.append(idx)
+            continue
+
+        raw_clauses = [
+            c.strip(" \"“”「」『』'‘’（）()《》【】[]\t")
+            for c in LITERARY_CLAUSE_SPLIT_RE.split(para)
+        ]
+        clauses = [c for c in raw_clauses if c]
+        if len(clauses) < 2:
+            continue
+
+        clause_lengths: list[int | None] = []
+        for clause in clauses:
+            h_cnt = len(HANZI_RE.findall(clause))
+            if (
+                h_cnt in (5, 7)
+                and len(clause) == h_cnt
+                and clause[-1] not in COLLOQUIAL_END_PARTICLES
+                and not any(marker in clause for marker in COLLOQUIAL_PROSE_MARKERS)
+            ):
+                clause_lengths.append(h_cnt)
+            else:
+                clause_lengths.append(None)
+
+        matched_count = sum(1 for cl in clause_lengths if cl is not None)
+        has_adjacent_pair = any(
+            clause_lengths[i] is not None and clause_lengths[i] == clause_lengths[i + 1]
+            for i in range(len(clause_lengths) - 1)
+        )
+        if not has_adjacent_pair:
+            continue
+
+        all_verse = matched_count == len(clauses)
+        has_quatrain = matched_count >= 4
+        has_cue = bool(POETRY_CUE_RE.search(para))
+        clean_adjacent = any(
+            clause_lengths[i] is not None
+            and clause_lengths[i] == clause_lengths[i + 1]
+            and not any(ch in NARRATIVE_PARTICLES for ch in clauses[i])
+            and not any(ch in NARRATIVE_PARTICLES for ch in clauses[i + 1])
+            for i in range(len(clause_lengths) - 1)
+        )
+        if all_verse or has_quatrain or has_cue or clean_adjacent:
+            flagged.append(idx)
+
+    return flagged
+
+def build_literary_escalation_prompt(
+    chapter: dict[str, Any],
+    context: dict[str, Any],
+    translation_blocks: list[str],
+    target_indices: list[int],
+    source_snippets: list[str],
+    scout_notes: list[dict[str, Any]] | None = None,
+) -> str:
+    """Format a surgical transcreation prompt for high-craft paragraphs."""
+    sections: list[str] = [
+        f"Chapter Index: {chapter['index']}",
+        "Goal: Preserve meter, rhythm, wordplay, and emotional punch in natural English while respecting all locked names.",
+        "",
+    ]
+    if context.get("characters"):
+        sections.append("=== LOCKED CHARACTERS ===")
+        for char in context["characters"]:
+            char_en = qa_utils.normalize_brackets(str(char.get("en", ""))).strip()
+            sections.append(f"- {char['zh']} -> {char_en} ({char['gender']})")
+        sections.append("")
+
+    if context.get("hierarchies"):
+        sections.append("=== LOCKED HIERARCHY TERMS ===")
+        for ladder in context["hierarchies"]:
+            for tier in ladder["tiers"]:
+                tier_en = qa_utils.normalize_brackets(str(tier.get("en", ""))).strip()
+                sections.append(f"- {tier['zh']} -> {tier_en}")
+        sections.append("")
+
+    if context.get("lore_entries"):
+        sections.append("=== LOCKED LORE TERMS ===")
+        for entry in context["lore_entries"]:
+            entry_en = qa_utils.normalize_brackets(str(entry.get("en", ""))).strip()
+            sections.append(f"- {entry['zh']} -> {entry_en}")
+        sections.append("")
+
+    if scout_notes:
+        sections.append("=== SUBTEXT & WORDPLAY NOTES ===")
+        for note in scout_notes:
+            term_zh = str(note.get("term_zh", "")).strip()
+            if term_zh:
+                sections.append(
+                    f"- {term_zh} -> {note.get('suggested_en', '')} ({note.get('explanation', '')})"
+                )
+        sections.append("")
+
+    if source_snippets:
+        sections.append("=== CHINESE SOURCE PASSAGES ===")
+        sections.extend(source_snippets)
+        sections.append("")
+
+    target_set = set(target_indices)
+    first_t, last_t = target_indices[0], target_indices[-1]
+    if first_t > 0 and (first_t - 1) not in target_set:
+        sections.append(f"[CONTEXT BEFORE (read-only)]\n{translation_blocks[first_t - 1]}\n")
+    if last_t + 1 < len(translation_blocks) and (last_t + 1) not in target_set:
+        sections.append(f"[CONTEXT AFTER (read-only)]\n{translation_blocks[last_t + 1]}\n")
+
+    sections.append("=== TRANSLATED PARAGRAPHS TO TRANSCREATE ===")
+    for idx in target_indices:
+        sections.append(f"[PARAGRAPH {idx}]")
+        sections.append(translation_blocks[idx])
+        sections.append("")
+
+    sections.append(
+        "Return ONLY the transcreated paragraphs using the exact `[PARAGRAPH N]` header before each block. "
+        "Keep every locked term intact and leave zero Chinese characters."
+    )
+    return "\n".join(sections)
+
+def escalate_literary_paragraphs(
+    chapter: dict[str, Any],
+    context: dict[str, Any],
+    base_translation: str,
+    base_issues: list[str],
+    base_word_count: int,
+    base_ratio: float,
+    *,
+    escalation_provider: str = "anthropic",
+    escalation_model: str = "claude-sonnet-5-5",
+    base_url: str | None = None,
+    scout_notes: list[dict[str, Any]] | None = None,
+    service_tier: str = "standard",
+    source_lang: str = "auto",
+    target_lang: str = "en",
+    _facade: Any = None,
+) -> tuple[str, list[str], int, float, dict[str, Any] | None]:
+    """Surgically transcreate high-craft paragraphs and revert cleanly if QA degrades."""
+    _build_sys = resolve_facade_attr(_facade, "build_literary_escalation_system_instruction", build_literary_escalation_system_instruction)
+    _invoke_fn = resolve_facade_attr(_facade, "_invoke_translation_model", _facade_required_invoke)
+    _run_qa = resolve_facade_attr(_facade, "run_qa_checks", _facade_required_run_qa)
+    _splice_fn = resolve_facade_attr(_facade, "splice_repaired_paragraphs", splice_repaired_paragraphs)
+    raw_text = str(chapter.get("text", ""))
+    raw_title = str(chapter.get("title", ""))
+    index = int(chapter["index"])
+    resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
+    resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    profile = lang_profiles.get_language_profile(resolved_lang)
+    hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
+
+    flagged_raw_indices = detect_literary_paragraphs(raw_text, scout_notes)
+    if not flagged_raw_indices:
+        return base_translation, base_issues, base_word_count, base_ratio, None
+
+    if (
+        not base_translation.strip()
+        or base_ratio < profile.completeness_min_ratio
+        or detect_refusal(base_translation)
+        or detect_meta_chatter(base_translation)
+    ):
+        return base_translation, base_issues, base_word_count, base_ratio, None
+
+    blocks = _split_paragraphs(base_translation)
+    has_heading = bool(blocks and blocks[0].startswith("## "))
+    body_start = 1 if has_heading else 0
+    body_len = len(blocks) - body_start
+    src_paragraphs = _split_paragraphs(raw_text)
+    if body_len <= 0 or not src_paragraphs:
+        return base_translation, base_issues, base_word_count, base_ratio, None
+
+    target_indices_set: set[int] = set()
+    source_snippets: list[str] = []
+    for raw_idx in flagged_raw_indices:
+        if 0 <= raw_idx < len(src_paragraphs):
+            source_snippets.append(f"[Source Paragraph {raw_idx + 1}] {src_paragraphs[raw_idx]}")
+        if body_len == len(src_paragraphs):
+            mapped_idx = body_start + raw_idx
+        else:
+            rel_pos = raw_idx / max(1, len(src_paragraphs))
+            mapped_idx = body_start + min(body_len - 1, int(rel_pos * body_len))
+        if body_start <= mapped_idx < len(blocks):
+            target_indices_set.add(mapped_idx)
+
+    target_indices = sorted(target_indices_set)[:9]
+    if not target_indices:
+        return base_translation, base_issues, base_word_count, base_ratio, None
+
+    prompt = build_literary_escalation_prompt(
+        chapter=chapter,
+        context=context,
+        translation_blocks=blocks,
+        target_indices=target_indices,
+        source_snippets=source_snippets,
+        scout_notes=scout_notes,
+    )
+    esc_tier = service_tier if escalation_provider == "gemini" else "standard"
+    esc_tokens = (0, 0, 0, 0, 0)
+    esc_sys_inst = _build_sys(
+        resolved_lang, resolved_target
+    )
+    try:
+        raw_esc, esc_tokens = _invoke_fn(
+            prompt,
+            types.ThinkingLevel.MEDIUM,
+            model=escalation_model,
+            provider=escalation_provider,
+            base_url=base_url,
+            system_instruction=esc_sys_inst,
+            service_tier=esc_tier,
+        )
+    except llm_client.AnthropicRefusalError as exc:
+        esc_tokens = _usage_dict_to_tuple(exc.usage)
+        raw_esc = ""
+
+    tok_dict = {
+        "input": esc_tokens[0],
+        "output": esc_tokens[1],
+        "thought": esc_tokens[2],
+    }
+    if esc_tokens[3]:
+        tok_dict["cached_input"] = esc_tokens[3]
+    if esc_tokens[4]:
+        tok_dict["cache_write_input"] = esc_tokens[4]
+
+    meta: dict[str, Any] = {
+        "provider": escalation_provider,
+        "model": escalation_model,
+        "paragraphs": target_indices,
+        "accepted": False,
+        "tokens": tok_dict,
+    }
+
+    spliced = _splice_fn(blocks, target_indices, raw_esc) if raw_esc else None
+    if spliced is None:
+        return base_translation, base_issues, base_word_count, base_ratio, meta
+
+    sanitized = sanitize_chapter_markdown(
+        spliced,
+        index,
+        raw_title,
+        raw_text=raw_text,
+        hanzi_count=hanzi_count,
+        source_lang=resolved_lang,
+        target_lang=resolved_target,
+    )
+    cand_issues, cand_words, cand_ratio = _run_qa(
+        sanitized,
+        hanzi_count,
+        context["required_glossary"],
+        raw_text=raw_text,
+        raw_title=raw_title,
+        source_lang=resolved_lang,
+        target_lang=resolved_target,
+    )
+    cand_rank = (_critical_issue_count(cand_issues), len(cand_issues))
+    base_rank = (_critical_issue_count(base_issues), len(base_issues))
+    if cand_rank > base_rank:
+        return base_translation, base_issues, base_word_count, base_ratio, meta
+
+    meta["accepted"] = True
+    return sanitized, cand_issues, cand_words, cand_ratio, meta
+
+def build_chapter_tl_notes(
+    translation: str,
+    scout_notes: list[dict[str, Any]] | None = None,
+    *,
+    enable_tl_notes: bool = False,
+) -> tuple[str, list[dict[str, str]]]:
+    """Collect structured EPUB 3 translator's notes from scout flags and/or inline [TL: ...] markers."""
+    scout_tl_items = [
+        n
+        for n in (scout_notes or [])
+        if isinstance(n, dict) and n.get("needs_tl_note") and str(n.get("tl_note", "")).strip()
+    ]
+    if not enable_tl_notes and not scout_tl_items:
+        return translation, []
+
+    tl_notes: list[dict[str, str]] = []
+    seen_notes: set[str] = set()
+    next_id = 1
+
+    for item in scout_tl_items:
+        note_text = str(item.get("tl_note", "")).strip()
+        if not note_text or note_text in seen_notes:
+            continue
+        seen_notes.add(note_text)
+        anchor = str(item.get("suggested_en") or item.get("term_zh") or "").strip()
+        tl_notes.append(
+            {
+                "id": f"fn-{next_id}",
+                "anchor_text": anchor,
+                "note": note_text,
+            }
+        )
+        next_id += 1
+
+    return translation, tl_notes

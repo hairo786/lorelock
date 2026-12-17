@@ -1,0 +1,832 @@
+"""System instructions, calque loading, and chapter prompt builders."""
+
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+_SRC_DIR = str(Path(__file__).resolve().parent.parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+import app_paths
+import lang_profiles
+import qa_utils
+
+from .common import (
+    CONTINUATION_SYSTEM_INSTRUCTION,
+    DEFAULT_LOOKAHEAD_PCT,
+    LITERARY_ESCALATION_SYSTEM_INSTRUCTION,
+    LOOKAHEAD_MAX_CHARS,
+    LOOKAHEAD_MIN_CHARS,
+    MAX_BOOK_CACHE_CHARS,
+    MAX_LOOKAHEAD_PCT,
+    MIN_LOOKAHEAD_PCT,
+    NO_SILENT_LYRIC_OMISSION_RULE,
+    PARAGRAPH_SURGERY_SYSTEM_INSTRUCTION,
+    SUBTEXT_SCOUT_SYSTEM_INSTRUCTION,
+    SYSTEM_INSTRUCTION,
+    _resolve_chapter_source_lang,
+)
+
+def resolve_calques_path(
+    source_lang: str = "zh", calques_path: Path | None = None
+) -> Path:
+    """Resolve explicit --calques override or language-default calques JSON path."""
+    if calques_path is not None:
+        return calques_path
+    profile = lang_profiles.get_language_profile(source_lang)
+    return app_paths.resolve_calques_file(profile.calques_filename)
+
+def load_calques(
+    path: Path | None = None, *, source_lang: str = "zh"
+) -> dict[str, str]:
+    """Load optional calques JSON map (source term -> natural English guidance), returning {} if missing."""
+    target = resolve_calques_path(source_lang=source_lang, calques_path=path)
+    if not target.is_file():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    mapping: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            term = str(k).strip()
+            guide = str(v).strip()
+            if term and guide:
+                mapping[term] = guide
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                term = str(
+                    item.get("zh") or item.get("term") or item.get("source") or ""
+                ).strip()
+                guide = str(item.get("guidance") or item.get("en") or "").strip()
+                if term and guide:
+                    mapping[term] = guide
+    return mapping
+
+def build_system_instruction(
+    source_lang: str = "zh",
+    target_lang: str = "en",
+) -> str:
+    """Build Pass 2 translation system instruction for the active source/target languages."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    target_profile = lang_profiles.get_target_language_profile(target_lang)
+    if profile.code == "zh" and target_profile.code == "en":
+        return SYSTEM_INSTRUCTION
+    if profile.code == target_profile.code:
+        return f"""You are a professional literary editor and web-novel localization specialist polishing an existing {target_profile.name} translation or rough machine translation (MTL) into publication-grade {target_profile.name} prose.
+
+Refine and rewrite the provided {target_profile.name} chapter into natural, fluid, engaging {target_profile.name} ({target_profile.native_name}) prose that matches the novel's tone and narrative voice.
+
+Strict editorial polish rules:
+1. Enforce EVERY locked character name, gender/pronoun, speech_style/voice, form of address, hierarchy tier, and lore term provided in the chapter context with 100% consistency (unifying any drifted or garbled rough/MTL spellings onto the canonical locked terms).
+2. Repair MTL pronoun swaps (he/she/they), awkward literal calques/translationese, broken syntax, and repetitive phrasing while elevating cadence and clarity.
+3. Preserve 100% of plot beats, scene order, dialogue meaning, character intent, paragraph breaks, and [System] / status panel formatting cleanly.
+4. Zero omissions, zero summarizing, zero invented plot events, and zero editorial notes or commentary.
+5. {NO_SILENT_LYRIC_OMISSION_RULE}
+6. Output ONLY the polished chapter in {target_profile.name}, starting strictly on the first line with:
+## {target_profile.chapter_word} {{index}}: {{Polished Title}}
+followed by a single blank line and the complete polished body. Do not wrap output in markdown code fences."""
+    if target_profile.code == "en":
+        return f"""You are a professional {profile.name}-to-English web novel translator.
+
+Translate the provided {profile.name} web novel chapter into natural, fluid, engaging English prose that matches the novel's tone and narrative voice.
+
+Strict translation rules:
+1. Follow EVERY locked character name, gender/pronoun, speech_style/voice, form of address, hierarchy tier, and lore term provided in the chapter context with 100% consistency (note: the `zh` key in context entries holds the original {profile.name} term).
+2. {profile.localization_guidance}
+3. Translate the chapter title using the exact same locked glossary terms.
+4. Preserve all paragraph breaks and [System] / status panel formatting cleanly.
+5. Zero omissions, zero summarizing, zero {profile.name} characters left behind, and zero translator notes or commentary.
+6. {NO_SILENT_LYRIC_OMISSION_RULE}
+7. Output ONLY the translated chapter, starting strictly on the first line with:
+## Chapter {{index}}: {{Translated Title}}
+followed by a single blank line and the complete translated body. Do not wrap output in markdown code fences."""
+
+    same_script_note = (
+        ""
+        if profile.code == target_profile.code
+        else f"zero leftover {profile.name} source text, "
+    )
+    return f"""You are a professional {profile.name}-to-{target_profile.name} web novel translator.
+
+Translate the provided {profile.name} web novel chapter into natural, fluid, engaging {target_profile.name} ({target_profile.native_name}) prose that matches the novel's tone and narrative voice.
+
+Strict translation rules:
+1. Follow EVERY locked character name, gender/pronoun, speech_style/voice, form of address, hierarchy tier, and lore term provided in the chapter context with 100% consistency (note: `zh` holds the source {profile.name} term and `en` holds the canonical reference gloss—adapt concepts naturally into {target_profile.name} while keeping character names consistent).
+2. {target_profile.style_guidance}
+3. {profile.localization_guidance}
+4. Translate the chapter title into {target_profile.name} using the exact same consistent terminology.
+5. Preserve all paragraph breaks and [System] / status panel formatting cleanly.
+6. Zero omissions, zero summarizing, {same_script_note}and zero translator notes or commentary.
+7. {NO_SILENT_LYRIC_OMISSION_RULE}
+8. Output ONLY the translated chapter in {target_profile.name}, starting strictly on the first line with:
+## {target_profile.chapter_word} {{index}}: {{Translated Title}}
+followed by a single blank line and the complete translated body. Do not wrap output in markdown code fences."""
+
+def build_continuation_system_instruction(
+    source_lang: str = "zh",
+    target_lang: str = "en",
+) -> str:
+    """Build Pass 2 continuation-chunk system instruction for the active source/target languages."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    target_profile = lang_profiles.get_target_language_profile(target_lang)
+    if profile.code == "zh" and target_profile.code == "en":
+        return CONTINUATION_SYSTEM_INSTRUCTION
+    if profile.code == target_profile.code:
+        return f"""You are a professional literary editor and web-novel localization specialist polishing an existing continuation segment of a {target_profile.name} translation or rough machine translation (MTL) into publication-grade {target_profile.name} prose.
+
+Strict editorial polish rules:
+1. Enforce EVERY locked character name, gender/pronoun, speech_style/voice, form of address, hierarchy tier, and lore term provided in the chapter context with 100% consistency.
+2. Repair MTL pronoun swaps (he/she/they), awkward literal calques/translationese, broken syntax, and repetitive phrasing while preserving 100% of plot beats and paragraph breaks.
+3. Zero omissions, zero summarizing, zero invented plot events, and zero editorial notes or commentary.
+4. {NO_SILENT_LYRIC_OMISSION_RULE}
+5. Continue seamlessly from the previous segment. Output ONLY the continued polished {target_profile.name} body prose with NO `## {target_profile.chapter_word}` heading, NO "Part 2" or continuation labels, and NO recap or meta-commentary. Do not wrap output in markdown code fences."""
+    if target_profile.code == "en":
+        return f"""You are a professional {profile.name}-to-English web novel translator.
+
+Translate the provided continuation segment of a {profile.name} web novel chapter into natural, fluid, engaging English prose that matches the novel's tone and narrative voice.
+
+Strict translation rules:
+1. Follow EVERY locked character name, gender/pronoun, speech_style/voice, form of address, hierarchy tier, and lore term provided in the chapter context with 100% consistency (note: the `zh` key in context entries holds the original {profile.name} term).
+2. {profile.localization_guidance}
+3. Preserve all paragraph breaks and [System] / status panel formatting cleanly.
+4. Zero omissions, zero summarizing, zero {profile.name} characters left behind, and zero translator notes or commentary.
+5. {NO_SILENT_LYRIC_OMISSION_RULE}
+6. Continue seamlessly from the previous segment. Output ONLY the continued body prose with NO `## Chapter` heading, NO "Part 2" or continuation labels, and NO recap or meta-commentary. Do not wrap output in markdown code fences."""
+
+    return f"""You are a professional {profile.name}-to-{target_profile.name} web novel translator.
+
+Translate the provided continuation segment of a {profile.name} web novel chapter into natural, fluid, engaging {target_profile.name} prose that matches the novel's tone and narrative voice.
+
+Strict translation rules:
+1. Follow EVERY locked character name, gender/pronoun, speech_style/voice, form of address, hierarchy tier, and lore term provided in the chapter context with 100% consistency.
+2. {target_profile.style_guidance}
+3. {profile.localization_guidance}
+4. Preserve all paragraph breaks and [System] / status panel formatting cleanly.
+5. Zero omissions, zero summarizing, and zero translator notes or commentary.
+6. {NO_SILENT_LYRIC_OMISSION_RULE}
+7. Continue seamlessly from the previous segment. Output ONLY the continued {target_profile.name} body prose with NO `## {target_profile.chapter_word}` heading, NO "Part 2" or continuation labels, and NO recap or meta-commentary. Do not wrap output in markdown code fences."""
+
+def build_paragraph_surgery_system_instruction(
+    source_lang: str = "zh",
+    target_lang: str = "en",
+) -> str:
+    """Build Paragraph Surgery system instruction for the active source/target languages."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    target_profile = lang_profiles.get_target_language_profile(target_lang)
+    if profile.code == "zh" and target_profile.code == "en":
+        return PARAGRAPH_SURGERY_SYSTEM_INSTRUCTION
+    if profile.code == target_profile.code:
+        return f"""You are a professional {target_profile.name} web-novel line editor performing targeted Paragraph Surgery on a polished chapter.
+
+You will receive ONLY the specific paragraph(s) that failed automated QA checks (missing locked canonical glossary terms or structural defects), along with the matching draft snippets and locked terminology.
+
+Rules:
+1. Repair ONLY the provided `[PARAGRAPH N]` blocks in natural, fluid {target_profile.name} to fix every listed QA issue while enforcing all locked names and terminology.
+2. Output ONLY the repaired blocks using the exact `[PARAGRAPH N]` header before each block.
+3. Zero editorial commentary, zero notes, and do not add extra paragraphs."""
+    if target_profile.code == "en":
+        return f"""You are a professional {profile.name}-to-English web novel localization editor performing targeted Paragraph Surgery.
+
+You will receive ONLY the specific paragraph(s) from a translated chapter that failed automated QA checks (leftover {profile.name} characters or missing locked glossary terms), along with matching {profile.name} source snippets and locked terminology.
+
+Rules:
+1. Repair ONLY the provided `[PARAGRAPH N]` blocks to fix every listed QA issue while keeping natural prose and locked terminology/names.
+2. Output ONLY the repaired blocks using the exact `[PARAGRAPH N]` header before each block.
+3. Zero leftover {profile.name} characters, zero translator notes, and do not add extra paragraphs."""
+
+    return f"""You are a professional {profile.name}-to-{target_profile.name} web novel localization editor performing targeted Paragraph Surgery.
+
+You will receive ONLY the specific paragraph(s) from a translated chapter that failed automated QA checks, along with matching {profile.name} source snippets and locked terminology.
+
+Rules:
+1. Repair ONLY the provided `[PARAGRAPH N]` blocks in natural {target_profile.name} to fix every listed QA issue while keeping locked names consistent.
+2. Output ONLY the repaired blocks using the exact `[PARAGRAPH N]` header before each block.
+3. Zero translator notes, zero commentary, and do not add extra paragraphs."""
+
+def build_subtext_scout_system_instruction(source_lang: str = "zh") -> str:
+    """Build Subtext Scout system instruction for the active source language."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    if profile.code == "zh":
+        return SUBTEXT_SCOUT_SYSTEM_INSTRUCTION
+    if profile.code == "en":
+        return """You are a senior English web-novel continuity and MTL-rescue editor scouting a draft English chapter for translationese and consistency traps.
+
+Identify ONLY genuine editorial traps that a quick polish pass might overlook:
+- garbled idioms, literal calques, or awkward MTL phrasing whose intended meaning needs clarification
+- pronoun swaps (he/she/they) or ambiguous speaker attribution
+- inconsistent character names, titles, realm tiers, or skill renderings that conflict with Story Bible conventions
+
+Rules:
+1. If a chapter has NO genuine editorial traps, return `notes: []`. Never pad with ordinary vocabulary.
+2. Keep each `explanation` and `suggested_en` concise and actionable (store the problematic draft phrase in `term_zh`).
+3. Set `needs_tl_note: true` ONLY when a brief 1–2 sentence pop-up footnote (`tl_note`) genuinely helps a reader; otherwise set `needs_tl_note: false` and `tl_note: ""`."""
+    return f"""You are a {profile.name}-native web novel editor scouting a raw {profile.name} chapter for non-literal translation traps.
+
+Identify ONLY genuine subtext traps that a literal translation would botch:
+- wordplay, puns, double-meaning names, and honorific/register shifts
+- ACG / gaming / {profile.name} internet slang or pop-culture references
+- idioms, proverbs, or cultural/historical allusions with crucial backstory
+
+Rules:
+1. If a chapter has NO genuine subtext traps, return `notes: []`. Never pad with ordinary vocabulary.
+2. Keep each `explanation` and `suggested_en` concise and actionable (store the source term in `term_zh`).
+3. Set `needs_tl_note: true` ONLY when a brief 1–2 sentence pop-up footnote (`tl_note`) genuinely enhances a reader's understanding; otherwise set `needs_tl_note: false` and `tl_note: ""`."""
+
+def build_literary_escalation_system_instruction(
+    source_lang: str = "zh",
+    target_lang: str = "en",
+) -> str:
+    """Build Literary Escalation system instruction for the active source/target languages."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    target_profile = lang_profiles.get_target_language_profile(target_lang)
+    if profile.code == "zh" and target_profile.code == "en":
+        return LITERARY_ESCALATION_SYSTEM_INSTRUCTION
+    if profile.code == target_profile.code:
+        return f"""You are an award-winning {target_profile.name} literary line editor elevating high-craft passages in an existing {target_profile.name} web-novel draft.
+
+Refine rhythm, cadence, emotional resonance, and clarity in natural {target_profile.name} while respecting every locked name, lore term, and plot beat.
+
+Rules:
+1. Polish ONLY the provided `[PARAGRAPH N]` blocks, matching the exact `[PARAGRAPH N]` header before each block.
+2. Keep the exact paragraph count and do NOT output `[CONTEXT BEFORE]` or `[CONTEXT AFTER]` lines.
+3. Zero editorial commentary or notes, and never drop or alter any locked character name or glossary term."""
+    return f"""You are an award-winning literary {profile.name}-to-{target_profile.name} translator performing targeted transcreation on high-craft passages.
+
+Preserve meter, rhythm, wordplay, and emotional punch in natural {target_profile.name} while respecting all locked names and terminology.
+
+Rules:
+1. Transcreate ONLY the provided `[PARAGRAPH N]` blocks, matching the exact `[PARAGRAPH N]` header before each block.
+2. Keep the exact paragraph count and do NOT output `[CONTEXT BEFORE]` or `[CONTEXT AFTER]` lines.
+3. Zero commentary or translator notes, and never drop or alter any locked character name."""
+
+def _load_json(path: Path, label: str) -> Any:
+    """Read and parse a UTF-8 JSON file, raising a clear error if missing."""
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} file not found: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+def _is_strict_entry(entry: dict[str, Any]) -> bool:
+    """Return True unless entry explicitly sets strict=False."""
+    strict = entry.get("strict", True)
+    return True if strict is None else bool(strict)
+
+_SENTENCE_END_RE = re.compile(r"[。！？.!?…][”」』\"'\u2019)]?")
+
+_CLAUSE_BREAK_RE = re.compile(r"[，,;；\s]")
+
+def _normalize_lookahead_pct(lookahead_pct: float | None) -> float:
+    """Clamp optional lookahead percentage into [MIN_LOOKAHEAD_PCT, MAX_LOOKAHEAD_PCT]."""
+    if lookahead_pct is None:
+        return DEFAULT_LOOKAHEAD_PCT
+    val = float(lookahead_pct)
+    if val <= MIN_LOOKAHEAD_PCT:
+        return MIN_LOOKAHEAD_PCT
+    return min(MAX_LOOKAHEAD_PCT, val)
+
+def _trim_to_clean_boundary(text: str, budget: int) -> str:
+    """Trim text within budget to the cleanest paragraph, sentence, or clause boundary."""
+    if budget <= 0:
+        return ""
+    if len(text) <= budget:
+        return text
+    window = text[:budget]
+
+    para_floor = int(budget * 0.55)
+    last_para = window.rfind("\n\n")
+    if last_para >= para_floor:
+        trimmed = window[:last_para].rstrip()
+        if trimmed:
+            return trimmed
+
+    sent_floor = int(budget * 0.55)
+    last_sent_end = -1
+    for m in _SENTENCE_END_RE.finditer(window):
+        if m.end() >= sent_floor:
+            last_sent_end = m.end()
+    if last_sent_end > 0:
+        trimmed = window[:last_sent_end].rstrip()
+        if trimmed:
+            return trimmed
+
+    clause_floor = int(budget * 0.75)
+    last_clause_end = -1
+    for m in _CLAUSE_BREAK_RE.finditer(window):
+        if m.start() >= clause_floor:
+            last_clause_end = m.end() if m.group(0) in ("，", ",", ";", "；") else m.start()
+    if last_clause_end > 0:
+        trimmed = window[:last_clause_end].rstrip()
+        if trimmed:
+            return trimmed
+
+    return window.rstrip()
+
+def extract_lookahead_preview(
+    next_chapter: dict[str, Any] | None,
+    max_chars: int | None = None,
+    *,
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
+    min_chars: int = LOOKAHEAD_MIN_CHARS,
+    max_cap_chars: int = LOOKAHEAD_MAX_CHARS,
+) -> str | None:
+    """Return normalized opening preview of the next chapter's text, or None."""
+    if not next_chapter or not isinstance(next_chapter, dict):
+        return None
+    if max_chars is not None:
+        if max_chars <= 0:
+            return None
+        flat = re.sub(r"\s+", " ", str(next_chapter.get("text") or "")).strip()
+        if not flat:
+            return None
+        return flat if len(flat) <= max_chars else flat[:max_chars].rstrip()
+
+    raw = str(next_chapter.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = [
+        re.sub(r"[ \t\n]+", " ", block).strip()
+        for block in re.split(r"\n\s*\n", raw)
+        if block.strip()
+    ]
+    normalized = "\n\n".join(paragraphs).strip()
+    if not normalized:
+        return None
+
+    pct = _normalize_lookahead_pct(lookahead_pct)
+    if pct <= 0.0:
+        return None
+    raw_target = int(round(len(normalized) * (pct / 100.0)))
+    effective_floor = min(len(normalized), max(0, int(min_chars)))
+    effective_ceil = max(effective_floor, int(max_cap_chars))
+    budget = min(len(normalized), max(effective_floor, min(effective_ceil, raw_target)))
+
+    trimmed = _trim_to_clean_boundary(normalized, budget)
+    return trimmed or None
+
+def build_next_chapter_map(
+    chapters: list[dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    """Map each chapter index to the immediate next chapter when index+1 exists."""
+    by_index: dict[int, dict[str, Any]] = {}
+    for ch in chapters:
+        if isinstance(ch, dict) and "index" in ch:
+            by_index[int(ch["index"])] = ch
+    return {
+        idx: by_index[idx + 1]
+        for idx in by_index
+        if (idx + 1) in by_index
+    }
+
+def match_bible_entries(
+    source_blob: str,
+    bible: dict[str, Any],
+) -> dict[str, Any]:
+    """Match Story Bible entries using longest-match-first span masking."""
+    candidate_terms: set[str] = set()
+    for char in bible.get("characters", []):
+        zh = str(char.get("zh", "")).strip()
+        if zh:
+            candidate_terms.add(zh)
+        for alias in char.get("aliases", []):
+            cleaned = str(alias).strip()
+            if cleaned:
+                candidate_terms.add(cleaned)
+
+    for ladder in bible.get("hierarchies", []):
+        for tier in ladder.get("tiers", []):
+            zh = str(tier.get("zh", "")).strip()
+            if zh:
+                candidate_terms.add(zh)
+
+    for entry in bible.get("lore_entries", []):
+        zh = str(entry.get("zh", "")).strip()
+        if zh:
+            candidate_terms.add(zh)
+
+    remaining_blob = source_blob
+    matched_terms: set[str] = set()
+    for term in sorted(candidate_terms, key=lambda t: (-len(t), t)):
+        if term in remaining_blob:
+            matched_terms.add(term)
+            remaining_blob = remaining_blob.replace(term, "\x00" * len(term))
+
+    matched_characters: list[dict[str, Any]] = []
+    required_glossary: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def _add_glossary_pair(zh: str, en: str) -> None:
+        key = (zh.strip(), qa_utils.normalize_brackets(en).strip())
+        if key[0] and key[1] and key not in seen_pairs:
+            seen_pairs.add(key)
+            required_glossary.append(key)
+
+    for char in bible.get("characters", []):
+        zh = str(char.get("zh", "")).strip()
+        en = str(char.get("en", "")).strip()
+        aliases = [str(a).strip() for a in char.get("aliases", []) if str(a).strip()]
+        zh_matched = bool(zh and zh in matched_terms)
+        alias_matched = any(alias in matched_terms for alias in aliases)
+        if zh_matched or alias_matched:
+            matched_characters.append(char)
+            if zh_matched and _is_strict_entry(char):
+                _add_glossary_pair(zh, en)
+
+    matched_hierarchies: list[dict[str, Any]] = []
+    for ladder in bible.get("hierarchies", []):
+        tiers = sorted(ladder.get("tiers", []), key=lambda t: int(t.get("order", 0)))
+        matched_tiers = [
+            tier for tier in tiers if str(tier.get("zh", "")).strip() in matched_terms
+        ]
+        if matched_tiers:
+            ladder_out: dict[str, Any] = {"name": ladder.get("name", ""), "tiers": tiers}
+            if "strict" in ladder:
+                ladder_out["strict"] = ladder.get("strict")
+            matched_hierarchies.append(ladder_out)
+            ladder_strict = _is_strict_entry(ladder)
+            for tier in matched_tiers:
+                if ladder_strict and _is_strict_entry(tier):
+                    _add_glossary_pair(
+                        str(tier.get("zh", "")),
+                        str(tier.get("en", "")),
+                    )
+
+    matched_lore: list[dict[str, Any]] = []
+    for entry in bible.get("lore_entries", []):
+        zh = str(entry.get("zh", "")).strip()
+        if zh and zh in matched_terms:
+            matched_lore.append(entry)
+            if _is_strict_entry(entry):
+                _add_glossary_pair(zh, str(entry.get("en", "")))
+
+    return {
+        "characters": matched_characters,
+        "hierarchies": matched_hierarchies,
+        "lore_entries": matched_lore,
+        "required_glossary": required_glossary,
+    }
+
+def build_chapter_context(
+    chapter: dict[str, Any],
+    bible: dict[str, Any],
+    recap_by_index: dict[int, str],
+    calques: dict[str, str] | None = None,
+    scout_notes: list[dict[str, Any]] | None = None,
+    *,
+    source_lang: str = "auto",
+    next_chapter_preview: str | None = None,
+) -> dict[str, Any]:
+    """Pre-filter Story Bible context, calques, lookahead preview, and subtext scout notes."""
+    source_blob = f"{chapter['title']}\n{chapter['text']}"
+    index = int(chapter["index"])
+    resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
+
+    world_profile = bible.get("world_profile", {})
+    prev_recap = recap_by_index.get(index - 1)
+    matched = match_bible_entries(source_blob, bible)
+    calque_map = (
+        load_calques(source_lang=resolved_lang) if calques is None else calques
+    )
+    matched_calques = [
+        {"zh": zh, "guidance": guide}
+        for zh, guide in calque_map.items()
+        if zh and zh in source_blob
+    ]
+    cleaned_preview = (
+        re.sub(r"\s+", " ", str(next_chapter_preview)).strip() or None
+        if next_chapter_preview
+        else None
+    )
+
+    return {
+        "world_profile": {
+            "genre": world_profile.get("genre", ""),
+            "tone": world_profile.get("tone", ""),
+            "naming_rules": world_profile.get("naming_rules", ""),
+        },
+        "prev_recap": prev_recap,
+        "next_chapter_preview": cleaned_preview,
+        "characters": matched["characters"],
+        "hierarchies": matched["hierarchies"],
+        "lore_entries": matched["lore_entries"],
+        "required_glossary": matched["required_glossary"],
+        "calques": matched_calques,
+        "scout_notes": [dict(n) for n in (scout_notes or []) if isinstance(n, dict)],
+    }
+
+def build_book_cache_prefix(
+    bible: dict[str, Any],
+    *,
+    target_lang: str = "en",
+    max_chars: int = MAX_BOOK_CACHE_CHARS,
+) -> str:
+    """Build a deterministic, recap-free per-book Story Bible reference prefix for prompt caching."""
+    if not isinstance(bible, dict) or max_chars <= 0:
+        return ""
+    wp = bible.get("world_profile") if isinstance(bible.get("world_profile"), dict) else {}
+    resolved_target = lang_profiles.normalize_target_lang(target_lang)
+
+    lines: list[str] = [
+        "=== BOOK-WIDE LOCKED STORY BIBLE REFERENCE (PER-BOOK CACHE) ===",
+        f"Genre: {str(wp.get('genre') or '').strip()}",
+        f"Tone: {str(wp.get('tone') or '').strip()}",
+        f"Naming Rules: {str(wp.get('naming_rules') or '').strip()}",
+    ]
+    if resolved_target != "en":
+        t_profile = lang_profiles.get_target_language_profile(resolved_target)
+        lines.append(f"Target Language: {t_profile.name} ({t_profile.native_name})")
+
+    hierarchies = [h for h in (bible.get("hierarchies") or []) if isinstance(h, dict)]
+    if hierarchies:
+        lines.append("")
+        lines.append("Locked Hierarchies:")
+        for ladder in hierarchies:
+            tiers = sorted(
+                [t for t in (ladder.get("tiers") or []) if isinstance(t, dict)],
+                key=lambda t: int(t.get("order", 0)),
+            )
+            if not tiers:
+                continue
+            ladder_strict = _is_strict_entry(ladder)
+            tiers_str = " -> ".join(
+                f"{int(t.get('order', 0))}. {str(t.get('zh', '')).strip()}="
+                f"{qa_utils.normalize_brackets(str(t.get('en', ''))).strip()}"
+                + ("" if (ladder_strict and _is_strict_entry(t)) else " [reference]")
+                for t in tiers
+            )
+            lines.append(f"- {str(ladder.get('name') or '').strip()}: {tiers_str}")
+
+    characters = [c for c in (bible.get("characters") or []) if isinstance(c, dict)]
+    if characters:
+        lines.append("")
+        lines.append("Locked Character Roster:")
+        for ch in characters:
+            zh = str(ch.get("zh") or "").strip()
+            en = qa_utils.normalize_brackets(str(ch.get("en") or "")).strip()
+            if not zh or not en:
+                continue
+            gender = str(ch.get("gender") or "unknown").strip()
+            aliases = [str(a).strip() for a in (ch.get("aliases") or []) if str(a).strip()]
+            alias_part = f" | aliases: {', '.join(aliases)}" if aliases else ""
+            voice = str(ch.get("speech_style") or "").strip()
+            voice_part = f" | voice: {voice}" if voice else ""
+            ref_tag = "" if _is_strict_entry(ch) else " [reference]"
+            lines.append(f"- {zh} -> {en}{ref_tag} | {gender}{alias_part}{voice_part}")
+
+    lore_entries = [e for e in (bible.get("lore_entries") or []) if isinstance(e, dict)]
+    if lore_entries:
+        lines.append("")
+        lines.append("Locked Lore Glossary:")
+        for entry in lore_entries:
+            zh = str(entry.get("zh") or "").strip()
+            en = qa_utils.normalize_brackets(str(entry.get("en") or "")).strip()
+            if not zh or not en:
+                continue
+            topic = str(entry.get("topic") or "lore").strip()
+            ref_tag = "" if _is_strict_entry(entry) else " [reference]"
+            lines.append(f"- {zh} -> {en}{ref_tag} [{topic}]")
+
+    out: list[str] = []
+    total = 0
+    for line in lines:
+        add_len = len(line) + 1
+        if total + add_len > max_chars:
+            break
+        out.append(line)
+        total += add_len
+    return "\n".join(out).strip()
+
+_WORDPLAY_PUZZLE_RULE = (
+    "WORDPLAY / CHARACTER PUZZLE RULE: If the source text discusses splitting, combining, or referencing "
+    "specific Chinese/CJK characters or radicals, NEVER leave raw CJK characters in the output. Instead, "
+    "render them using romanized pinyin plus English meaning (e.g., \"the character 'shi' (scholar)\" or "
+    "\"the radical 'mu' (wood)\") so the puzzle stays clear in English with zero raw CJK characters."
+)
+
+def _has_leftover_source_char_issue(qa_feedback: list[str] | None) -> bool:
+    """Return True when QA feedback mentions leftover/untranslated source characters."""
+    for item in qa_feedback or ():
+        lower = str(item).lower()
+        if "leftover" in lower or "hanzi" in lower or "untranslated" in lower:
+            return True
+    return False
+
+def _load_all_audit_overrides(book_dir: Path) -> dict[str, set[int]]:
+    """Read accepted Hanzi and truncated-ending overrides from `book_dir/_audit_overrides.json`."""
+    override_path = book_dir / "_audit_overrides.json"
+    result: dict[str, set[int]] = {"hanzi": set(), "truncated": set()}
+    if not override_path.is_file():
+        return result
+    try:
+        payload = json.loads(override_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return result
+    if not isinstance(payload, dict):
+        return result
+    for dest_key, field in (
+        ("hanzi", "accepted_hanzi_chapters"),
+        ("truncated", "accepted_truncated_chapters"),
+    ):
+        for item in payload.get(field) or []:
+            try:
+                idx = int(item)
+                if idx > 0:
+                    result[dest_key].add(idx)
+            except (TypeError, ValueError):
+                continue
+    return result
+
+def _load_accepted_hanzi_overrides(book_dir: Path) -> set[int]:
+    """Read accepted Hanzi wordplay chapter indices from `book_dir/_audit_overrides.json`."""
+    return _load_all_audit_overrides(book_dir)["hanzi"]
+
+def _is_hanzi_only_defect(defect: str) -> bool:
+    """Return True when a critical defect string is strictly a leftover-source-char warning."""
+    lower = str(defect or "").lower()
+    return lower.startswith("leftover ") or "hanzi" in lower or "source characters" in lower
+
+def _is_truncated_only_defect(defect: str) -> bool:
+    """Return True when a defect string is strictly a truncated-ending flag."""
+    return str(defect or "").lower().startswith("truncated ending")
+
+def _is_duplicate_paragraph_defect(defect: str) -> bool:
+    """Return True when a defect string is strictly a non-critical duplicate-paragraph warning."""
+    return str(defect or "").lower().startswith("duplicate paragraph")
+
+def build_translation_prompt(
+    chapter: dict[str, Any],
+    context: dict[str, Any],
+    qa_feedback: list[str] | None = None,
+    *,
+    target_lang: str = "en",
+) -> str:
+    """Format chapter source text and filtered Story Bible context into a prompt."""
+    wp = context["world_profile"]
+    resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    sections: list[str] = [
+        "=== WORLD PROFILE ===",
+        f"Genre: {wp['genre']}",
+        f"Tone: {wp['tone']}",
+        f"Naming Rules: {wp['naming_rules']}",
+    ]
+    if resolved_target != "en":
+        t_profile = lang_profiles.get_target_language_profile(resolved_target)
+        sections.append(
+            f"Target Language: {t_profile.name} ({t_profile.native_name})"
+        )
+    sections.append("")
+
+    if context["prev_recap"]:
+        sections.extend(
+            [
+                f"=== PREVIOUS CHAPTER RECAP (Chapter {int(chapter['index']) - 1}) ===",
+                context["prev_recap"],
+                "",
+            ]
+        )
+
+    if context["characters"]:
+        sections.append("=== LOCKED CHARACTERS (USE EXACT NAMES & GENDERS) ===")
+        for char in context["characters"]:
+            aliases = ", ".join(char.get("aliases", [])) or "none"
+            speech_style = str(char.get("speech_style", "")).strip()
+            style_part = f" | speech_style: {speech_style}" if speech_style else ""
+            char_en = qa_utils.normalize_brackets(str(char.get("en", ""))).strip()
+            ref_tag = "" if _is_strict_entry(char) else " [reference]"
+            sections.append(
+                f"- {char['zh']} -> {char_en}{ref_tag} | gender: {char.get('gender', 'unknown')} | "
+                f"aliases: {aliases} | role: {char.get('role', '')}{style_part} | address: {char.get('address_notes', '')}"
+            )
+        sections.append("")
+
+    if context["hierarchies"]:
+        sections.append("=== LOCKED HIERARCHY LADDERS (LOWEST TO HIGHEST) ===")
+        for ladder in context["hierarchies"]:
+            ladder_strict = _is_strict_entry(ladder)
+            tiers_str = " -> ".join(
+                f"{tier.get('order', 0)}. {tier['zh']} = {qa_utils.normalize_brackets(str(tier.get('en', ''))).strip()}"
+                + ("" if (ladder_strict and _is_strict_entry(tier)) else " [reference]")
+                for tier in ladder["tiers"]
+            )
+            sections.append(f"- {ladder['name']}: {tiers_str}")
+        sections.append("")
+
+    if context["lore_entries"]:
+        sections.append("=== LOCKED LORE TERMS ===")
+        for entry in context["lore_entries"]:
+            entry_en = qa_utils.normalize_brackets(str(entry.get("en", ""))).strip()
+            ref_tag = "" if _is_strict_entry(entry) else " [reference]"
+            sections.append(
+                f"- {entry['zh']} -> {entry_en}{ref_tag} [{entry.get('topic', 'lore')}]: {entry.get('usage_note', '')}"
+            )
+        sections.append("")
+
+    if context.get("scout_notes"):
+        sections.append("=== SUBTEXT, PUNS & CULTURAL NOTES (THIS CHAPTER) ===")
+        for note in context["scout_notes"]:
+            term_zh = str(note.get("term_zh", "")).strip()
+            suggested = str(note.get("suggested_en", "")).strip()
+            explanation = str(note.get("explanation", "")).strip()
+            if term_zh:
+                sections.append(
+                    f"- {term_zh} -> suggested: {suggested or '(adapt naturally)'} | nuance: {explanation}"
+                )
+        sections.append("")
+
+    if context.get("calques"):
+        sections.append("=== IDIOM & CALQUE GUIDANCE (LOCALIZE NATURALLY) ===")
+        for item in context["calques"]:
+            sections.append(f"- {item['zh']} -> {item['guidance']}")
+        sections.append("")
+
+    next_preview = str(context.get("next_chapter_preview") or "").strip()
+    if next_preview:
+        sections.extend(
+            [
+                "=== NEXT CHAPTER OPENING (READ-ONLY CONTEXT — DO NOT TRANSLATE) ===",
+                next_preview,
+                "Warning: Read-only continuity preview — do NOT translate or summarize any part of this next-chapter opening into the current chapter.",
+                "",
+            ]
+        )
+
+    if qa_feedback:
+        sections.append("=== QA FIXES REQUIRED (RETRY) ===")
+        sections.append(
+            "Your previous translation failed automated QA checks. Fix every issue below:"
+        )
+        for issue in qa_feedback:
+            sections.append(f"- {issue}")
+        if _has_leftover_source_char_issue(qa_feedback):
+            sections.append(f"- {_WORDPLAY_PUZZLE_RULE}")
+        sections.append("")
+
+    sections.extend(
+        [
+            "=== SOURCE CHAPTER TO TRANSLATE ===",
+            f"Chapter Index: {chapter['index']}",
+            f"Source Title: {chapter['title']}",
+            "",
+            chapter["text"],
+        ]
+    )
+    return "\n".join(sections)
+
+def build_chapter_prompt_preview(
+    chapter: dict[str, Any],
+    bible: dict[str, Any],
+    recap_by_index: dict[int, str],
+    *,
+    next_chapter: dict[str, Any] | None = None,
+    calques: dict[str, str] | None = None,
+    scout_notes: list[dict[str, Any]] | None = None,
+    source_lang: str = "auto",
+    target_lang: str = "en",
+    lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
+) -> dict[str, Any]:
+    """Build a zero-cost preview of system_instruction, user_prompt, context, and prompt stats."""
+    resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
+    resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    effective_pct = _normalize_lookahead_pct(lookahead_pct)
+    next_preview = extract_lookahead_preview(
+        next_chapter, lookahead_pct=effective_pct
+    )
+    context = build_chapter_context(
+        chapter,
+        bible,
+        recap_by_index,
+        calques=calques,
+        scout_notes=scout_notes,
+        source_lang=resolved_lang,
+        next_chapter_preview=next_preview,
+    )
+    system_instruction = build_system_instruction(resolved_lang, resolved_target)
+    user_prompt = build_translation_prompt(
+        chapter,
+        context,
+        qa_feedback=None,
+        target_lang=resolved_target,
+    )
+    total_chars = len(system_instruction) + len(user_prompt)
+    stats = {
+        "characters": len(context["characters"]),
+        "hierarchies": len(context["hierarchies"]),
+        "lore_entries": len(context["lore_entries"]),
+        "required_glossary": len(context["required_glossary"]),
+        "calques": len(context["calques"]),
+        "scout_notes": len(context["scout_notes"]),
+        "has_prev_recap": bool(context.get("prev_recap")),
+        "has_next_lookahead": bool(context.get("next_chapter_preview")),
+        "lookahead_pct": effective_pct,
+        "lookahead_chars": len(next_preview or ""),
+        "system_chars": len(system_instruction),
+        "user_chars": len(user_prompt),
+        "approx_tokens": max(1, (total_chars + 3) // 4),
+    }
+    return {
+        "system_instruction": system_instruction,
+        "user_prompt": user_prompt,
+        "context": context,
+        "stats": stats,
+    }
