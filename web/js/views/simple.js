@@ -60,10 +60,11 @@ const SIMPLE_PROVIDERS = [
     name: "OpenRouter (1 Key for All Models)",
     hint: "Use one API key for Gemini, Claude, and DeepSeek models.",
     models: [
-      { id: "google/gemini-2.5-flash", label: "Gemini 2.5 Flash — Fast & Balanced" },
-      { id: "anthropic/claude-haiku-4.5", label: "Claude Haiku 4.5 — Fast & Affordable" },
-      { id: "anthropic/claude-sonnet-4.5", label: "Claude Sonnet 4.5 — Best Quality" },
-      { id: "deepseek/deepseek-chat", label: "DeepSeek Chat — Lowest Cost" },
+      { id: "google/gemini-3.8-flash", label: "Gemini 3.8 Flash — Fast & Balanced" },
+      { id: "anthropic/claude-haiku-5.5", label: "Claude Haiku 5.5 — Fast & Affordable" },
+      { id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5 — Best Quality" },
+      { id: "anthropic/claude-opus-5.5", label: "Claude Opus 5.5 — Flagship" },
+      { id: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash — Lowest Cost" },
     ],
   },
 ];

@@ -27,7 +27,7 @@ DEFAULT_MODELS: dict[str, str] = {
     "deepseek": "deepseek-flash",
     "local": "qwen3.5-9b",
     "anthropic": "claude-sonnet-5-5",
-    "openrouter": "google/gemini-2.5-flash",
+    "openrouter": "google/gemini-3.8-flash",
 }
 
 DEFAULT_BASE_URLS: dict[str, str] = {
@@ -40,8 +40,8 @@ DEEPSEEK_INPUT_COST_PER_M = 0.15
 DEEPSEEK_CACHED_INPUT_COST_PER_M = 0.003
 DEEPSEEK_OUTPUT_COST_PER_M = 0.60
 
-OPENROUTER_DEFAULT_INPUT_COST_PER_M = 0.30
-OPENROUTER_DEFAULT_OUTPUT_COST_PER_M = 1.20
+OPENROUTER_DEFAULT_INPUT_COST_PER_M = 0.75
+OPENROUTER_DEFAULT_OUTPUT_COST_PER_M = 3.75
 OPENROUTER_HEADERS: dict[str, str] = {
     "HTTP-Referer": "https://github.com/hairo786/lorelock",
     "X-Title": "LoreLock Studio",
@@ -118,18 +118,28 @@ def get_openrouter_pricing(model: str | None) -> tuple[float, float]:
     if not lower:
         return OPENROUTER_DEFAULT_INPUT_COST_PER_M, OPENROUTER_DEFAULT_OUTPUT_COST_PER_M
     if "haiku" in lower:
+        if "5.5" in lower or "5-5" in lower:
+            return 0.10, 0.50
         return 1.00, 5.00
     if "sonnet" in lower:
+        if "5.5" in lower or "5-5" in lower:
+            return 2.00, 10.00
         return 3.00, 15.00
     if "opus" in lower:
+        if "5.5" in lower or "5-5" in lower:
+            return 4.00, 20.00
         return 15.00, 75.00
     if "gemini" in lower:
         if "pro" in lower:
             return 1.25, 10.00
-        return 0.30, 1.20
+        if "2.5" in lower:
+            return 0.30, 1.20
+        return 0.75, 3.75
     if "deepseek" in lower:
         if "r1" in lower or "reasoner" in lower:
             return 0.55, 2.19
+        if "v4.1" in lower or "v4-1" in lower or "flash" in lower:
+            return 0.10, 0.40
         return 0.27, 1.10
     return OPENROUTER_DEFAULT_INPUT_COST_PER_M, OPENROUTER_DEFAULT_OUTPUT_COST_PER_M
 

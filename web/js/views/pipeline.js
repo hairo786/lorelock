@@ -16,14 +16,14 @@ const PROVIDER_DEFAULT_MODELS = {
   anthropic: "claude-haiku-5-5",
   gemini: "gemini-3.8-flash",
   deepseek: "deepseek-flash",
-  openrouter: "google/gemini-2.5-flash",
+  openrouter: "google/gemini-3.8-flash",
 };
 
 const PROVIDER_ANCHOR_MODELS = {
   anthropic: "claude-sonnet-5-5",
   gemini: "gemini-3.8-flash",
   deepseek: "deepseek-flash",
-  openrouter: "google/gemini-2.5-flash",
+  openrouter: "google/gemini-3.8-flash",
 };
 
 const QUALITY_MODES = [

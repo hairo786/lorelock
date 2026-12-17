@@ -47,17 +47,17 @@ class TestOpenRouterLlmClient(unittest.TestCase):
 
     def test_constants_and_defaults(self) -> None:
         self.assertIn("openrouter", llm_client.PROVIDERS)
-        self.assertEqual(llm_client.DEFAULT_MODELS["openrouter"], "google/gemini-2.5-flash")
+        self.assertEqual(llm_client.DEFAULT_MODELS["openrouter"], "google/gemini-3.8-flash")
         self.assertEqual(llm_client.DEFAULT_BASE_URLS["openrouter"], "https://openrouter.ai/api/v1")
-        self.assertAlmostEqual(llm_client.OPENROUTER_DEFAULT_INPUT_COST_PER_M, 0.30)
-        self.assertAlmostEqual(llm_client.OPENROUTER_DEFAULT_OUTPUT_COST_PER_M, 1.20)
+        self.assertAlmostEqual(llm_client.OPENROUTER_DEFAULT_INPUT_COST_PER_M, 0.75)
+        self.assertAlmostEqual(llm_client.OPENROUTER_DEFAULT_OUTPUT_COST_PER_M, 3.75)
         self.assertEqual(
             llm_client.resolve_model("openrouter", None),
-            "google/gemini-2.5-flash",
+            "google/gemini-3.8-flash",
         )
         self.assertEqual(
-            llm_client.resolve_model("openrouter", "anthropic/claude-sonnet-4.5"),
-            "anthropic/claude-sonnet-4.5",
+            llm_client.resolve_model("openrouter", "anthropic/claude-sonnet-5.5"),
+            "anthropic/claude-sonnet-5.5",
         )
 
     def test_validate_provider_env_openrouter(self) -> None:
@@ -74,21 +74,38 @@ class TestOpenRouterLlmClient(unittest.TestCase):
         usage = {"input": 1_000_000, "output": 1_000_000}
         default_cost = llm_client.estimate_openrouter_cost("some-vendor/unknown-model", usage)
         none_cost = llm_client.estimate_openrouter_cost(None, usage)
-        flash_cost = llm_client.estimate_openrouter_cost("google/gemini-2.5-flash", usage)
-        haiku_cost = llm_client.estimate_openrouter_cost("anthropic/claude-haiku-4.5", usage)
-        sonnet_cost = llm_client.estimate_openrouter_cost("anthropic/claude-sonnet-4.5", usage)
-        opus_cost = llm_client.estimate_openrouter_cost("anthropic/claude-opus-4.5", usage)
-        ds_cost = llm_client.estimate_openrouter_cost("deepseek/deepseek-chat", usage)
+        flash38_cost = llm_client.estimate_openrouter_cost("google/gemini-3.8-flash", usage)
+        haiku55_cost = llm_client.estimate_openrouter_cost("anthropic/claude-haiku-5.5", usage)
+        sonnet55_cost = llm_client.estimate_openrouter_cost("anthropic/claude-sonnet-5.5", usage)
+        opus55_cost = llm_client.estimate_openrouter_cost("anthropic/claude-opus-5.5", usage)
+        ds41_cost = llm_client.estimate_openrouter_cost("deepseek/deepseek-v4.1-flash", usage)
 
-        self.assertAlmostEqual(default_cost, 1.50)
-        self.assertAlmostEqual(none_cost, 1.50)
-        self.assertAlmostEqual(flash_cost, 1.50)
-        self.assertGreater(haiku_cost, flash_cost)
-        self.assertGreater(sonnet_cost, haiku_cost)
-        self.assertGreater(opus_cost, sonnet_cost)
-        self.assertGreater(ds_cost, 0.0)
-        self.assertLess(ds_cost, haiku_cost)
-        self.assertEqual(llm_client.estimate_openrouter_cost("google/gemini-2.5-flash", {}), 0.0)
+        self.assertAlmostEqual(default_cost, 4.50)
+        self.assertAlmostEqual(none_cost, 4.50)
+        self.assertAlmostEqual(flash38_cost, 4.50)
+        self.assertAlmostEqual(haiku55_cost, 0.60)
+        self.assertAlmostEqual(sonnet55_cost, 12.00)
+        self.assertAlmostEqual(opus55_cost, 24.00)
+        self.assertAlmostEqual(ds41_cost, 0.50)
+
+        # Backward compatibility for legacy OpenRouter model IDs
+        self.assertAlmostEqual(
+            llm_client.estimate_openrouter_cost("google/gemini-2.5-flash", usage),
+            1.50,
+        )
+        self.assertAlmostEqual(
+            llm_client.estimate_openrouter_cost("anthropic/claude-haiku-4.5", usage),
+            6.00,
+        )
+        self.assertAlmostEqual(
+            llm_client.estimate_openrouter_cost("anthropic/claude-sonnet-4.5", usage),
+            18.00,
+        )
+        self.assertAlmostEqual(
+            llm_client.estimate_openrouter_cost("deepseek/deepseek-chat", usage),
+            1.37,
+        )
+        self.assertEqual(llm_client.estimate_openrouter_cost("google/gemini-3.8-flash", {}), 0.0)
 
     def test_resolve_timeout_and_get_openai_client_headers(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -205,7 +222,7 @@ class TestOpenRouterVaultAndStore(unittest.TestCase):
                 self.assertEqual(initial["providers"]["openrouter"]["env_var"], "OPENROUTER_API_KEY")
                 self.assertEqual(
                     initial["providers"]["openrouter"]["default_model"],
-                    "google/gemini-2.5-flash",
+                    "google/gemini-3.8-flash",
                 )
                 self.assertEqual(
                     initial["providers"]["openrouter"]["base_url"],
@@ -241,7 +258,7 @@ class TestOpenRouterEstimatorBibleSmokeCast(unittest.TestCase):
 
     def test_cost_estimator_openrouter(self) -> None:
         anchor, worker, p2 = cost_estimator._resolve_provider_models("openrouter", None, None, None)
-        self.assertEqual((anchor, worker, p2), ("google/gemini-2.5-flash",) * 3)
+        self.assertEqual((anchor, worker, p2), ("google/gemini-3.8-flash",) * 3)
 
         est_flash = cost_estimator.estimate_cost(
             chapters_count=20,
@@ -253,13 +270,13 @@ class TestOpenRouterEstimatorBibleSmokeCast(unittest.TestCase):
             chapters_count=20,
             total_hanzi=60_000,
             provider="openrouter",
-            pass1_anchor_model="anthropic/claude-sonnet-4.5",
-            pass1_worker_model="anthropic/claude-sonnet-4.5",
-            pass2_model="anthropic/claude-sonnet-4.5",
+            pass1_anchor_model="anthropic/claude-sonnet-5.5",
+            pass1_worker_model="anthropic/claude-sonnet-5.5",
+            pass2_model="anthropic/claude-sonnet-5.5",
             batch=False,
         )
         self.assertEqual(est_flash["provider"], "openrouter")
-        self.assertEqual(est_flash["models"]["pass2"], "google/gemini-2.5-flash")
+        self.assertEqual(est_flash["models"]["pass2"], "google/gemini-3.8-flash")
         self.assertGreater(est_flash["costs_usd"]["total"], 0.0)
         self.assertGreater(est_sonnet["costs_usd"]["total"], est_flash["costs_usd"]["total"])
 
@@ -335,9 +352,9 @@ class TestOpenRouterEstimatorBibleSmokeCast(unittest.TestCase):
             1_000_000,
             0,
             provider="openrouter",
-            model="google/gemini-2.5-flash",
+            model="google/gemini-3.8-flash",
         )
-        self.assertAlmostEqual(cost, 1.50, places=4)
+        self.assertAlmostEqual(cost, 4.50, places=4)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -404,14 +421,14 @@ class TestOpenRouterEstimatorBibleSmokeCast(unittest.TestCase):
         call_prose.assert_called_once()
         out = buf.getvalue()
         self.assertIn("Provider: openrouter", out)
-        self.assertIn("Model: google/gemini-2.5-flash", out)
+        self.assertIn("Model: google/gemini-3.8-flash", out)
         self.assertIn("Input tokens: 14", out)
         self.assertIn("Output tokens: 6", out)
 
     def test_audiobook_cast_openrouter_tagger(self) -> None:
         self.assertEqual(
             audiobook_cast.DEFAULT_TAGGER_MODELS["openrouter"],
-            "google/gemini-2.5-flash",
+            "google/gemini-3.8-flash",
         )
         fake_client = object()
         fake_batch = audiobook_cast.DialogueTagBatch(
@@ -447,15 +464,16 @@ class TestOpenRouterStudioUiFiles(unittest.TestCase):
         self.assertIn("OPENROUTER_API_KEY", settings_js)
         self.assertIn('"openrouter"', settings_js)
 
-        self.assertIn('openrouter: "google/gemini-2.5-flash"', pipeline_js)
+        self.assertIn('openrouter: "google/gemini-3.8-flash"', pipeline_js)
         self.assertIn('"openrouter"', pipeline_js)
 
         self.assertIn("OpenRouter (1 Key for All Models)", simple_js)
         for model_id in (
-            "google/gemini-2.5-flash",
-            "anthropic/claude-haiku-4.5",
-            "anthropic/claude-sonnet-4.5",
-            "deepseek/deepseek-chat",
+            "google/gemini-3.8-flash",
+            "anthropic/claude-haiku-5.5",
+            "anthropic/claude-sonnet-5.5",
+            "anthropic/claude-opus-5.5",
+            "deepseek/deepseek-v4.1-flash",
         ):
             self.assertIn(model_id, simple_js)
 

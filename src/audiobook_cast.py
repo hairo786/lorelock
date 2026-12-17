@@ -25,7 +25,7 @@ DEFAULT_TAGGER_MODELS: dict[str, str] = {
     "gemini": "gemini-3.8-flash",
     "deepseek": "deepseek-flash",
     "local": "qwen3.5-9b",
-    "openrouter": "google/gemini-2.5-flash",
+    "openrouter": "google/gemini-3.8-flash",
 }
 
 

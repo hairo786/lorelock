@@ -529,7 +529,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         type=str,
         default=None,
-        help="Model name for Story Bible extraction (defaults by provider: gemini-3.8-flash, deepseek-flash, qwen3.5-9b, claude-sonnet-5-5, google/gemini-2.5-flash).",
+        help="Model name for Story Bible extraction (defaults by provider: gemini-3.8-flash, deepseek-flash, qwen3.5-9b, claude-sonnet-5-5, google/gemini-3.8-flash).",
     )
     parser.add_argument(
         "--lint",
