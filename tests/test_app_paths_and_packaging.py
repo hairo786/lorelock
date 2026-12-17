@@ -217,6 +217,50 @@ class TestAppPathsAndPackaging(unittest.TestCase):
             self.assertFalse(src.exists())
             self.assertEqual(dst.read_text(encoding="utf-8"), '{"ok": true}')
 
+    def test_resolve_python_executable_prefers_pythonw_when_windowless_on_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / ".venv" / "Scripts"
+            scripts_dir.mkdir(parents=True)
+            py_exe = scripts_dir / "python.exe"
+            pyw_exe = scripts_dir / "pythonw.exe"
+            py_exe.write_bytes(b"")
+            pyw_exe.write_bytes(b"")
+
+            with mock.patch.object(windows_scheduler.os, "name", "nt"):
+                self.assertEqual(
+                    windows_scheduler.resolve_python_executable(root, windowless=True),
+                    pyw_exe,
+                )
+                self.assertEqual(
+                    windows_scheduler.resolve_python_executable(root, windowless=False),
+                    py_exe,
+                )
+                pyw_exe.unlink()
+                self.assertEqual(
+                    windows_scheduler.resolve_python_executable(root, windowless=True),
+                    py_exe,
+                )
+
+    def test_cli_main_handles_none_stdio_in_windowless_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch.object(cli, "REPO_ROOT", root),
+                mock.patch.object(cli.sys, "stdout", None),
+                mock.patch.object(cli.sys, "stderr", None),
+                mock.patch.object(cli, "_load_env"),
+            ):
+                try:
+                    with self.assertRaises(SystemExit) as ctx:
+                        cli.main(["--help"])
+                    self.assertEqual(ctx.exception.code, 0)
+                finally:
+                    for stream in (cli.sys.stdout, cli.sys.stderr):
+                        if stream is not None:
+                            stream.close()
+            self.assertTrue((root / "work" / "_desktop_app.log").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

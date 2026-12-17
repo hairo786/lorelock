@@ -24,12 +24,23 @@ TASK_NAME_SERVER = "LoreLockStudioServer"
 TASK_XML_NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 
 
-def resolve_python_executable(root_dir: Path) -> Path:
-    """Resolve the workspace `.venv\\Scripts\\python.exe`, falling back to `sys.executable`."""
+def resolve_python_executable(root_dir: Path, *, windowless: bool = True) -> Path:
+    """Resolve `.venv` Python (`pythonw.exe` when windowless on Windows), falling back to `sys.executable`."""
     root = Path(root_dir).resolve()
-    venv_win = root / ".venv" / "Scripts" / "python.exe"
-    if venv_win.is_file():
-        return venv_win
+    if os.name == "nt":
+        if windowless:
+            venv_win_w = root / ".venv" / "Scripts" / "pythonw.exe"
+            if venv_win_w.is_file():
+                return venv_win_w
+        venv_win = root / ".venv" / "Scripts" / "python.exe"
+        if venv_win.is_file():
+            return venv_win
+        exe = Path(sys.executable).resolve()
+        if windowless and exe.name.lower() == "python.exe":
+            sibling_w = exe.with_name("pythonw.exe")
+            if sibling_w.is_file():
+                return sibling_w
+        return exe
     venv_posix = root / ".venv" / "bin" / "python"
     if venv_posix.is_file():
         return venv_posix
@@ -120,7 +131,11 @@ def build_tracker_task_xml(
         raise ValueError("interval_minutes must be at least 1.")
 
     root = Path(root_dir).resolve()
-    py = Path(python_exe) if python_exe is not None else resolve_python_executable(root)
+    py = (
+        Path(python_exe)
+        if python_exe is not None
+        else resolve_python_executable(root, windowless=True)
+    )
 
     cli_args = ["-m", "src.cli", "track", "run-once"]
     if dry_run_flag:
@@ -164,7 +179,11 @@ def build_logon_server_task_xml(
         raise ValueError("port must be between 1 and 65535.")
 
     root = Path(root_dir).resolve()
-    py = Path(python_exe) if python_exe is not None else resolve_python_executable(root)
+    py = (
+        Path(python_exe)
+        if python_exe is not None
+        else resolve_python_executable(root, windowless=True)
+    )
 
     cli_args = ["-m", "src.cli", "serve", "--host", str(host), "--port", str(port_num)]
     if lan:
