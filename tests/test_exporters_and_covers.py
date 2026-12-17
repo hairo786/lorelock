@@ -305,7 +305,7 @@ class TestExporters(unittest.TestCase):
 
             work_epub = work_book_dir / f"{slug}.epub"
             generated_cover = work_book_dir / "cover.png"
-            self.assertEqual(lib_epub, library_dir / f"{slug}.epub")
+            self.assertEqual(lib_epub.resolve(), (library_dir / f"{slug}.epub").resolve())
             self.assertTrue(work_epub.is_file())
             self.assertTrue(lib_epub.is_file())
             self.assertTrue(generated_cover.is_file())

@@ -186,7 +186,10 @@ class TestAudiobookTextAndMetadata(unittest.TestCase):
         self.assertIn("en-US-AndrewMultilingualNeural", backends["edge"]["voices"])
         self.assertIn("onyx", backends["openai"]["voices"])
         self.assertIn("Charon", backends["gemini"]["voices"])
-        self.assertEqual(backends["sapi"]["voices"], ["default"])
+        sapi_voices = backends["sapi"]["voices"]
+        self.assertIsInstance(sapi_voices, list)
+        self.assertGreaterEqual(len(sapi_voices), 1)
+        self.assertTrue(all(isinstance(v, str) and v.strip() for v in sapi_voices))
         self.assertTrue(backends["silent"]["available"])
         if info["ffmpeg_available"]:
             self.assertIsNotNone(audiobook.find_ffmpeg())

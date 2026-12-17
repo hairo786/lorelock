@@ -115,7 +115,7 @@ class TestLoreLockDB(unittest.TestCase):
 
     def test_wal_mode_and_status(self) -> None:
         status = self.db.status()
-        self.assertEqual(Path(status["db_path"]), self.root / "work" / "lorelock.db")
+        self.assertEqual(Path(status["db_path"]).resolve(), (self.root / "work" / "lorelock.db").resolve())
         self.assertTrue(status["wal_active"])
         self.assertEqual(status["journal_mode"], "wal")
         self.assertGreater(status["size_bytes"], 0)
