@@ -24,10 +24,15 @@ TASK_NAME_SERVER = "LoreLockStudioServer"
 TASK_XML_NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 
 
+def _is_windows() -> bool:
+    """Return True when running on Windows."""
+    return os.name == "nt"
+
+
 def resolve_python_executable(root_dir: Path, *, windowless: bool = True) -> Path:
     """Resolve `.venv` Python (`pythonw.exe` when windowless on Windows), falling back to `sys.executable`."""
     root = Path(root_dir).resolve()
-    if os.name == "nt":
+    if _is_windows():
         if windowless:
             venv_win_w = root / ".venv" / "Scripts" / "pythonw.exe"
             if venv_win_w.is_file():

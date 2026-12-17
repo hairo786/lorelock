@@ -219,7 +219,7 @@ class TestAppPathsAndPackaging(unittest.TestCase):
 
     def test_resolve_python_executable_prefers_pythonw_when_windowless_on_windows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             scripts_dir = root / ".venv" / "Scripts"
             scripts_dir.mkdir(parents=True)
             py_exe = scripts_dir / "python.exe"
@@ -227,7 +227,7 @@ class TestAppPathsAndPackaging(unittest.TestCase):
             py_exe.write_bytes(b"")
             pyw_exe.write_bytes(b"")
 
-            with mock.patch.object(windows_scheduler.os, "name", "nt"):
+            with mock.patch.object(windows_scheduler, "_is_windows", return_value=True):
                 self.assertEqual(
                     windows_scheduler.resolve_python_executable(root, windowless=True),
                     pyw_exe,
