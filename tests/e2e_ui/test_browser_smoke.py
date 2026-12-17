@@ -1,0 +1,444 @@
+"""Playwright browser smoke tests covering core LoreLock Studio UI flows."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+try:
+    from playwright.sync_api import Page, sync_playwright
+except ImportError:  # pragma: no cover - optional in non-browser unit-test CI
+    Page = Any  # type: ignore[assignment,misc]
+    sync_playwright = None  # type: ignore[assignment]
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from server.app import LoreLockServer  # noqa: E402
+
+ENV_KEYS_TO_RESTORE = (
+    "GEMINI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
+    "LOCAL_API_KEY",
+    "LOCAL_BASE_URL",
+    "DEEPSEEK_BASE_URL",
+    "OPENROUTER_BASE_URL",
+)
+
+
+def _seed_browser_workspace(root: Path) -> None:
+    """Populate an isolated LoreLock workspace with real web assets and demo book fixtures."""
+    shutil.copytree(
+        SRC_DIR,
+        root / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copytree(REPO_ROOT / "web", root / "web")
+    for calque_name in ("calques.json", "calques_ja.json", "calques_ko.json"):
+        src_calque = REPO_ROOT / calque_name
+        if src_calque.is_file():
+            shutil.copy2(src_calque, root / calque_name)
+
+    (root / "raw" / "_inbox").mkdir(parents=True, exist_ok=True)
+    (root / "library").mkdir(parents=True, exist_ok=True)
+    (root / ".env").write_text("", encoding="utf-8")
+
+    catalog = [
+        {
+            "slug": "demo_book",
+            "zh_title": "问道长生",
+            "en_title": "Seeking Immortality",
+            "author": "墨羽",
+            "genre": "Xianxia",
+            "book_id": "10001",
+        }
+    ]
+    (root / "catalog.json").write_text(
+        json.dumps(catalog, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    book_dir = root / "work" / "demo_book"
+    book_dir.mkdir(parents=True, exist_ok=True)
+
+    chapters = [
+        {
+            "index": 1,
+            "title": "第1章 踏入山门",
+            "text": (
+                "林默站在青石台阶前，抬头望向云雾缭绕的问道宗山门。\n\n"
+                "他握紧袖中的炼气玉佩，心中不由得想起玄机子的叮嘱。"
+            ),
+            "hanzi_count": 50,
+        },
+        {
+            "index": 2,
+            "title": "第2章 镇妖之令",
+            "text": (
+                "大殿之内烛火微明，林默肃立在问道宗长老面前。\n\n"
+                "玄机子展开灵卷，沉声说道：“镇妖关危机四伏。”"
+            ),
+            "hanzi_count": 46,
+        },
+    ]
+    (book_dir / "chapters.json").write_text(
+        json.dumps(chapters, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    story_bible = {
+        "world_profile": {
+            "genre": "Xianxia",
+            "tone": "Atmospheric cultivation drama",
+            "naming_rules": "Pinyin for personal names; English for sects and realms",
+            "discovered_topics": ["cultivation", "locations"],
+        },
+        "characters": [
+            {
+                "zh": "林默",
+                "en": "Lin Mo",
+                "aliases": ["阿默"],
+                "gender": "male",
+                "role": "Protagonist",
+                "address_notes": "Addressed as Junior Brother.",
+                "speech_style": "Measured",
+                "strict": True,
+            },
+            {
+                "zh": "玄机子",
+                "en": "Master Xuanji",
+                "aliases": [],
+                "gender": "male",
+                "role": "Sect Elder",
+                "address_notes": "",
+                "speech_style": "Authoritative",
+                "strict": True,
+            },
+        ],
+        "hierarchies": [
+            {
+                "name": "Cultivation Realms",
+                "tiers": [
+                    {"order": 1, "zh": "炼气", "en": "Qi Condensation", "strict": True},
+                    {"order": 2, "zh": "筑基", "en": "Foundation Establishment", "strict": True},
+                ],
+            }
+        ],
+        "lore_entries": [
+            {
+                "topic": "locations",
+                "zh": "镇妖关",
+                "en": "Demon-Suppressing Pass",
+                "usage_note": "Northern frontier fortress.",
+                "strict": True,
+            }
+        ],
+        "chapter_recaps": [
+            {"index": 1, "recap": "Lin Mo arrives at the Dao-Seeking Sect mountain gate."},
+            {"index": 2, "recap": "Master Xuanji assigns Lin Mo to Demon-Suppressing Pass."},
+        ],
+    }
+    (book_dir / "story_bible.json").write_text(
+        json.dumps(story_bible, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    translated_payload = {
+        "metadata": {
+            "total_chapters": 2,
+            "estimated_cost_usd": 0.04,
+            "qa_summary": {
+                "passed_first_try": 2,
+                "auto_healed": 0,
+                "flagged": 0,
+            },
+        },
+        "chapters": [
+            {
+                "index": 1,
+                "source_title": "第1章 踏入山门",
+                "hanzi_count": 50,
+                "english_word_count": 44,
+                "completeness_ratio": 0.88,
+                "qa_status": "passed_first_try",
+                "qa_issues": [],
+                "initial_qa_issues": [],
+                "retries": 0,
+                "tl_notes": [],
+                "matched_context": {"characters": ["Lin Mo"]},
+                "translation": (
+                    "## Chapter 1: Stepping Through the Mountain Gate\n\n"
+                    "Lin Mo stood before the mossy bluestone steps and gazed up at the mist-wreathed gate.\n\n"
+                    "He tightened his grip on the Qi Condensation jade pendant inside his sleeve."
+                ),
+            },
+            {
+                "index": 2,
+                "source_title": "第2章 镇妖之令",
+                "hanzi_count": 46,
+                "english_word_count": 36,
+                "completeness_ratio": 0.78,
+                "qa_status": "passed_first_try",
+                "qa_issues": [],
+                "initial_qa_issues": [],
+                "retries": 0,
+                "tl_notes": [],
+                "matched_context": {"characters": ["Lin Mo", "Master Xuanji"]},
+                "translation": (
+                    "## Chapter 2: Decree of Demon-Suppressing Pass\n\n"
+                    "Candlelight flickered inside the great hall while Lin Mo stood quietly before the elder.\n\n"
+                    "Master Xuanji unrolled the spirit scroll and warned of danger at Demon-Suppressing Pass."
+                ),
+            },
+        ],
+    }
+    (book_dir / "translated.json").write_text(
+        json.dumps(translated_payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+@unittest.skipIf(
+    sync_playwright is None and not os.getenv("LORELOCK_REQUIRE_PLAYWRIGHT"),
+    "playwright is not installed",
+)
+class BrowserSmokeTests(unittest.TestCase):
+    """Real Chromium smoke tests for LoreLock Studio Simple Mode & Advanced Studio."""
+
+    _tmp_dir: tempfile.TemporaryDirectory[str]
+    _saved_env: dict[str, str | None]
+    _server: LoreLockServer
+    _thread: threading.Thread
+    _base_url: str
+    _playwright: object
+    _browser: object
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._saved_env = {k: os.environ.get(k) for k in ENV_KEYS_TO_RESTORE}
+        for key in ENV_KEYS_TO_RESTORE:
+            os.environ.pop(key, None)
+
+        cls._tmp_dir = tempfile.TemporaryDirectory()
+        root = Path(cls._tmp_dir.name)
+        _seed_browser_workspace(root)
+
+        cls._server = LoreLockServer(root, host="127.0.0.1", port=0)
+        cls._thread = threading.Thread(target=cls._server.serve_forever, daemon=True)
+        cls._thread.start()
+        cls._base_url = f"http://127.0.0.1:{cls._server.port}"
+
+        cls._playwright = sync_playwright().start()
+        cls._browser = cls._playwright.chromium.launch(headless=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            cls._browser.close()
+        finally:
+            cls._playwright.stop()
+            cls._server.shutdown()
+            cls._server.server_close()
+            cls._thread.join(timeout=5)
+            cls._tmp_dir.cleanup()
+            for key, val in cls._saved_env.items():
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+
+    def setUp(self) -> None:
+        self._page_errors: list[str] = []
+        self._console_errors: list[str] = []
+        self._server_500s: list[str] = []
+        self._context = self._browser.new_context(viewport={"width": 1440, "height": 900})
+        self.page: Page = self._context.new_page()
+        self.page.on("pageerror", lambda err: self._page_errors.append(str(err)))
+        self.page.on(
+            "console",
+            lambda msg: self._console_errors.append(msg.text)
+            if msg.type == "error"
+            else None,
+        )
+        self.page.on(
+            "response",
+            lambda resp: self._server_500s.append(f"{resp.status} {resp.url}")
+            if resp.status >= 500
+            else None,
+        )
+
+    def tearDown(self) -> None:
+        try:
+            self._context.close()
+        finally:
+            self.assertEqual(self._page_errors, [], f"Uncaught page errors: {self._page_errors}")
+            self.assertEqual(self._console_errors, [], f"Console errors: {self._console_errors}")
+            self.assertEqual(self._server_500s, [], f"HTTP 5xx responses: {self._server_500s}")
+
+    def test_01_simple_home_and_theme_toggle(self) -> None:
+        self.page.goto(self._base_url, wait_until="networkidle")
+        self.page.get_by_role("heading", name="Translate & Read Your Books").wait_for()
+        self.page.locator(".sm-book-title", has_text="Seeking Immortality").wait_for()
+
+        self.page.locator("#simple-theme-btn").click()
+        self.assertEqual(
+            self.page.locator("html").get_attribute("data-theme"),
+            "light",
+        )
+        self.page.reload(wait_until="networkidle")
+        self.assertEqual(
+            self.page.locator("html").get_attribute("data-theme"),
+            "light",
+        )
+        self.page.locator("#simple-theme-btn").click()
+        self.assertIsNone(self.page.locator("html").get_attribute("data-theme"))
+
+    def test_02_api_key_vault_modal(self) -> None:
+        self.page.goto(self._base_url, wait_until="networkidle")
+        self.page.locator("#simple-keys-btn").click()
+        self.page.locator('[data-key-input="openrouter"]').fill("sk-or-v1-smoke1234")
+        self.page.locator('[data-key-save="openrouter"]').click()
+        self.page.locator('[data-key-badge="openrouter"]').get_by_text("Saved").wait_for()
+
+        self.page.locator("#sm-default-provider-select").select_option("openrouter")
+        self.page.get_by_role("button", name="Done").click()
+
+        self.page.reload(wait_until="networkidle")
+        self.page.locator("#simple-keys-btn").click()
+        self.page.locator('[data-key-badge="openrouter"]').get_by_text("Saved").wait_for()
+        self.assertEqual(
+            self.page.locator("#sm-default-provider-select").input_value(),
+            "openrouter",
+        )
+
+        # Clean up saved test key via Playwright APIRequestContext
+        resp = self.page.request.delete(
+            f"{self._base_url}/api/settings/providers/openrouter"
+        )
+        self.assertEqual(resp.status, 200)
+
+    def test_03_simple_mode_book_import(self) -> None:
+        self.page.goto(self._base_url, wait_until="networkidle")
+        self.page.locator("#sm-toggle-paste-btn").click()
+        self.page.locator("#sm-paste-title").fill("Jade Dawn")
+        self.page.locator("#sm-paste-lang").select_option("zh")
+        self.page.locator("#sm-paste-text").fill(
+            "第1章 初入宗门\n林尘推开山门，望见满山灵雾。\n\n"
+            "第2章 青云试炼\n石台之上钟声响起，众弟子齐聚。"
+        )
+        self.page.locator("#sm-import-paste-btn").click()
+
+        self.page.wait_for_url("**/simple/book/jade_dawn/translate", timeout=10000)
+        self.page.locator(".sm-book-header-title", has_text="Jade Dawn").wait_for()
+        self.page.locator(".sm-book-header-sub", has_text="Imported manuscript").wait_for()
+
+    def test_04_translate_workspace_and_live_cost_estimator(self) -> None:
+        self.page.goto(f"{self._base_url}/#/simple/book/demo_book/translate", wait_until="networkidle")
+        self.page.locator("#sm-cost-box .sm-cost-value").wait_for(timeout=10000)
+        self.assertIn("$", self.page.locator("#sm-cost-box").inner_text())
+
+        for provider in ("gemini", "anthropic", "deepseek", "openrouter"):
+            self.page.locator("#sm-provider-select").select_option(provider)
+            self.page.locator("#sm-cost-box .sm-cost-value").wait_for(timeout=10000)
+            self.assertIn("$", self.page.locator("#sm-cost-box").inner_text())
+
+        model_values = self.page.locator("#sm-model-select option").evaluate_all(
+            "els => els.map(e => e.value)"
+        )
+        self.assertIn("google/gemini-3.8-flash", model_values)
+        self.assertIn("anthropic/claude-sonnet-5.5", model_values)
+        self.assertIn("deepseek/deepseek-v4.1-flash", model_values)
+
+        self.page.locator("#sm-batch-check").click()
+        self.page.locator("#sm-cost-box .sm-cost-value").wait_for(timeout=10000)
+        self.assertIn("$", self.page.locator("#sm-cost-box").inner_text())
+
+    def test_05_story_bible_and_glossary_crud(self) -> None:
+        self.page.goto(f"{self._base_url}/#/bible/demo_book", wait_until="networkidle")
+        self.page.locator('[data-bb-tab="characters"]').click()
+        self.page.locator("#bb-add-char-btn").click()
+        self.page.locator("#bb-m-char-zh").fill("苏晚晴")
+        self.page.locator("#bb-m-char-en").fill("Su Wanqing")
+        self.page.locator("#bb-m-char-strict").uncheck()
+        self.page.locator("#bb-m-char-save").click()
+
+        self.page.get_by_text("Su Wanqing").wait_for()
+        self.page.get_by_text("Reference").first.wait_for()
+
+        self.page.locator('[data-bb-tab="lore"]').click()
+        self.page.locator("#bb-add-lore-btn").click()
+        self.page.locator("#bb-m-lore-zh").fill("灵玉简")
+        self.page.locator("#bb-m-lore-en").fill("Spirit Jade Slip")
+        self.page.locator("#bb-m-lore-topic").fill("artifacts")
+        self.page.locator("#bb-m-lore-save").click()
+
+        self.page.get_by_text("Spirit Jade Slip").wait_for()
+
+        self.page.reload(wait_until="networkidle")
+        self.page.locator('[data-bb-tab="characters"]').click()
+        self.page.get_by_text("Su Wanqing").wait_for()
+        self.page.locator('[data-bb-tab="lore"]').click()
+        self.page.get_by_text("Spirit Jade Slip").wait_for()
+
+    def test_06_reader_bilingual_and_inline_edit(self) -> None:
+        self.page.goto(f"{self._base_url}/#/simple/book/demo_book/read", wait_until="networkidle")
+        self.page.get_by_text("mossy bluestone steps").wait_for()
+
+        self.page.locator("#sm-split-toggle").click()
+        self.page.locator(".sm-reader-split").wait_for()
+        self.page.get_by_text("林默站在青石台阶前").wait_for()
+
+        self.page.locator("#sm-edit-toggle").click()
+        edited_text = (
+            "## Chapter 1: Stepping Through the Mountain Gate\n\n"
+            "Lin Mo stood at the top of the polished marble steps and breathed in the mountain mist."
+        )
+        self.page.locator("#sm-edit-textarea").fill(edited_text)
+        self.page.locator("#sm-edit-save").click()
+
+        self.page.get_by_text("polished marble steps").wait_for()
+        self.page.reload(wait_until="networkidle")
+        self.page.get_by_text("polished marble steps").wait_for()
+
+    def test_07_prompt_inspector_modal(self) -> None:
+        self.page.goto(f"{self._base_url}/#/reader/demo_book/1", wait_until="networkidle")
+        self.page.locator("#reader-inspect-prompt-btn").wait_for()
+        self.page.locator("#reader-inspect-prompt-btn").click()
+
+        prompt_body = self.page.locator("#reader-prompt-body")
+        prompt_body.locator(".reader-prompt-stats").wait_for(timeout=10000)
+        text = prompt_body.inner_text()
+        self.assertIn("tokens", text)
+        self.assertIn("Lookahead:", text)
+        self.assertIn("Lin Mo", text)
+
+    def test_08_simple_and_advanced_studio_navigation(self) -> None:
+        self.page.goto(self._base_url, wait_until="networkidle")
+        self.page.locator("#simple-to-advanced-btn").click()
+        self.page.locator("#advanced-topbar").wait_for()
+
+        for route_name in ("library", "pipeline", "bible", "reader", "settings"):
+            self.page.locator(f'#sidebar-nav .nav-item[data-route="{route_name}"]').click()
+            self.page.locator("#view-root").wait_for()
+            self.assertIn(f"#/{route_name}", self.page.url)
+
+        self.page.locator("#advanced-to-simple-btn").click()
+        self.page.locator("#simple-topbar").wait_for()
+        self.page.get_by_role("heading", name="Translate & Read Your Books").wait_for()
+
+
+if __name__ == "__main__":
+    unittest.main()
