@@ -1,4 +1,4 @@
-# LoreLock Studio v1.1 — User Help Guide
+# LoreLock Studio v1.2 — User Help Guide
 
 Welcome to **LoreLock Studio**! This plain-English guide walks you through installing the app on Windows, setting up an AI key, translating your first book without surprises, reading or exporting to an e-reader, and keeping your data safe.
 
@@ -21,7 +21,7 @@ Welcome to **LoreLock Studio**! This plain-English guide walks you through insta
 
 ## 1. Installing LoreLock on Windows
 
-1. Go to the [GitHub Releases](https://github.com/hairo786/lorelock/releases) page and download **`LoreLockStudio-v1.1.0-Windows.zip`**.
+1. Go to the [GitHub Releases](https://github.com/hairo786/lorelock/releases) page and download **`LoreLockStudio-v1.2.0-Windows.zip`**.
 2. Right-click the downloaded ZIP file and choose **Extract All…** (do **not** run files directly from inside the compressed ZIP preview).
 3. Open the extracted folder and double-click **`Install-LoreLock.bat`**.
    - The installer copies the app to `%LOCALAPPDATA%\LoreLock\App` and creates **LoreLock Studio** shortcuts on your **Desktop** and **Start Menu**.
@@ -33,9 +33,9 @@ Because LoreLock Studio is a free, community open-source tool without a paid Mic
 - Click **More info** → **Run anyway**.
 - Want to double-check your download wasn't altered? Download the `.sha256` file from the same release and run in PowerShell:
   ```powershell
-  Get-FileHash .\LoreLockStudio-v1.1.0-Windows.zip -Algorithm SHA256
+  Get-FileHash .\LoreLockStudio-v1.2.0-Windows.zip -Algorithm SHA256
   ```
-  Compare the printed hash with the contents of `LoreLockStudio-v1.1.0-Windows.zip.sha256`.
+  Compare the printed hash with the contents of `LoreLockStudio-v1.2.0-Windows.zip.sha256`.
 
 ---
 

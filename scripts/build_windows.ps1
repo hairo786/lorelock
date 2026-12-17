@@ -4,7 +4,7 @@ Builds LoreLockStudio.exe via PyInstaller and packages a clean portable Windows 
 #>
 
 param(
-    [string]$Version = "1.1.0"
+    [string]$Version = "1.2.0"
 )
 
 $ErrorActionPreference = "Stop"
