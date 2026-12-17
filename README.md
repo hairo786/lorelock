@@ -71,6 +71,7 @@ Read in distraction-free **Dark Ink** or **Warm Parchment** mode, toggle **Side-
 - **Multi-Language Support:** Supports **Chinese**, **Japanese**, **Korean**, and **English**, with multi-language output including right-to-left (**Arabic**).
 - **Self-Healing QA & Audit Guards:** Automatically detects truncated endings, leaked source characters, literal idiom calques, **Filler Density**, **adjacent-chapter duplicates**, and **stray third-language scripts**, repairing flagged paragraphs surgically.
 - **Multi-Voice Audiobooks (8 TTS Backends):** Export chaptered **M4B / MP3** audiobooks using **free Microsoft Edge Neural TTS**, **offline local TTS** (**Piper**, **Kokoro**, **Windows SAPI**), or cloud/self-hosted voices (**OpenAI**, **Gemini**, **ElevenLabs**, and OpenAI-compatible servers like Fish Speech, XTTS, or Chatterbox) — with automatic **Story Bible character casting** and dialogue speaker attribution.
+- **Built for Long Novels & Large Libraries (v1.2):** Cached large-book Reader with neighbor chapter prefetch, windowed chapter picker, HTTP gzip & ETag caching, single-pass multi-book Library scanning, and crash-safe incremental translation checkpointing with smart API rate-limit pacing.
 - **100% Local Library:** Your manuscripts, Story Bibles, covers, and exports stay on your own PC with zero telemetry or external uploads.
 
 ---
@@ -124,6 +125,7 @@ New to LoreLock or API keys? Read the step-by-step plain-English guide:
 4. **Run automated tests & JS syntax checks:**
    ```powershell
    .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -q
+   .\.venv\Scripts\python.exe -m unittest discover -s tests/e2e_ui -p "test_*.py" -v
    Get-ChildItem web\js -Recurse -Filter *.js | ForEach-Object { node --check $_.FullName }
    ```
 

@@ -88,7 +88,7 @@ Click a book card and open the **Translate & Export** tab.
 - **Optional Repeated Lines Review:** If LoreLock detects identical lines repeating across multiple chapters (such as PDF running headers or footers), it lists them for review — nothing is removed unless you explicitly tick the lines and click **Remove Selected**.
 
 ### How pausing & resuming works (No double-paying)
-- LoreLock checkpoints progress as chapters finish.
+- LoreLock writes fast incremental crash-safe checkpoints as chapters finish so even 1,000+ chapter runs stay responsive without losing progress on power loss or interruption.
 - If your internet drops, your PC sleeps, or you stop a translation partway through, clicking **Translate** again **skips already-passing chapters** and resumes from where it stopped.
 
 ### Choosing a model
@@ -108,6 +108,7 @@ Open the **Read** tab on any translated book.
 ![Side-by-Side Bilingual Reader](screenshots/03-bilingual-reader.png)
 
 - **Reading Themes:** Use the top-bar theme button to switch between **Dark Ink** (easy on the eyes at night) and **Warm Parchment** (paper-like daytime reading).
+- **Fast Large-Book Reading:** LoreLock caches chapter lists, preloads the next chapter in the background, and filters chapters in place for instant navigation even on 1,000+ chapter novels.
 - **Side-by-Side View:** Click **Side-by-Side** in the reader toolbar to see the original text next to your translation paragraph by paragraph.
 - **Text Size:** Use **A-** and **A+** to adjust reading comfort.
 - **Inline Editing:** Spot an awkward sentence? Click **Edit**, tweak the paragraph right in place, and click **Save Changes**.
