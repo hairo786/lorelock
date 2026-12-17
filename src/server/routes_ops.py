@@ -14,6 +14,7 @@ import re
 import secrets
 import sys
 import tempfile
+import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -54,7 +55,7 @@ from .route_helpers import (
     _rebuild_translated_md,
     _try_delegate,
 )
-from .security import resolve_client_ip
+from .security import LOOPBACK_HOSTS, resolve_client_ip
 from .store import (
     DEFAULT_WORKSPACE_ID,
     atomic_write_json,
@@ -280,6 +281,26 @@ class OpsRoutesMixin:
     def _handle_settings_delete_key(self, handler: BaseHTTPRequestHandler, params: dict[str, str]) -> None:
         send_json(handler, 200, self.store.delete_provider_key(params["provider"]))
 
+    def _handle_settings_test_key(self, handler: BaseHTTPRequestHandler, params: dict[str, str]) -> None:
+        provider = str(params.get("provider") or "").strip().lower()
+        if provider not in ("gemini", "anthropic", "deepseek", "openrouter", "local", "openai"):
+            raise ValueError(f"Unsupported provider: {provider!r}")
+        payload = read_json_body(handler, allow_empty=True)
+        if not isinstance(payload, dict):
+            raise ValueError("Provider test payload must be a JSON object.")
+        api_key = payload.get("api_key")
+        base_url = payload.get("base_url")
+        model = payload.get("model")
+        smoke_mod = self._import_module("00_smoke_test")
+        result = smoke_mod.test_provider_connection(
+            provider,
+            api_key=str(api_key).strip() if api_key is not None and str(api_key).strip() else None,
+            base_url=str(base_url).strip() if base_url is not None and str(base_url).strip() else None,
+            model=str(model).strip() if model is not None and str(model).strip() else None,
+            data_dir=self.root_dir,
+        )
+        send_json(handler, 200, result)
+
     def _import_module(self, module_name: str) -> Any:
         """Import a v4.0 module from `src/`, raising HTTP 501 if missing."""
         try:
@@ -429,6 +450,64 @@ class OpsRoutesMixin:
         if isinstance(result, dict) and result.get("slug"):
             self.db.set_book_workspace(str(result["slug"]), target_ws)
         send_json(handler, 201, result)
+
+    def _handle_book_append_chapters(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        q = parse_query_params(handler.path)
+        content_type = (handler.headers.get("Content-Type") or "").lower()
+        if "application/json" in content_type:
+            payload = read_json_body(handler)
+            if not isinstance(payload, dict):
+                raise ValueError("Append chapters payload must be a JSON object.")
+            raw_content = payload.get("text") if payload.get("text") is not None else payload.get("content")
+            if raw_content is None:
+                raise ValueError("Append chapters JSON requires 'text' or 'content'.")
+            text_val: str | None = str(raw_content)
+            data_bytes: bytes | None = None
+            filename = str(
+                payload.get("filename")
+                or get_query_param(q, "filename")
+                or "append.txt"
+            ).strip()
+            source_lang = str(
+                payload.get("source_lang") or get_query_param(q, "source_lang") or "auto"
+            ).strip()
+            skip_duplicates = bool(
+                payload.get("skip_duplicates", get_query_bool(q, "skip_duplicates", True))
+            )
+        else:
+            filename, data_bytes, fields = extract_upload_payload(handler)
+            filename = filename or get_query_param(q, "filename") or "append.txt"
+            text_val = None
+            source_lang = str(
+                fields.get("source_lang") or get_query_param(q, "source_lang") or "auto"
+            ).strip()
+            raw_skip = fields.get("skip_duplicates")
+            if raw_skip is not None:
+                skip_duplicates = str(raw_skip).strip().lower() not in ("0", "false", "no", "off")
+            else:
+                skip_duplicates = get_query_bool(q, "skip_duplicates", True)
+
+        acquirer_mod = self._import_module("acquirer")
+        result = acquirer_mod.append_chapters_to_book(
+            root_dir=self.root_dir,
+            slug=slug,
+            filename=filename,
+            raw_bytes=data_bytes,
+            text=text_val,
+            source_lang=source_lang or "auto",
+            skip_duplicates=skip_duplicates,
+        )
+        try:
+            reader_api_mod = importlib.import_module("server.reader_api")
+            if hasattr(reader_api_mod, "invalidate_book_cache"):
+                reader_api_mod.invalidate_book_cache(self.store.work_dir, slug)
+        except Exception:
+            pass
+        self.db.sync_from_workspace(self.root_dir)
+        send_json(handler, 200, result)
 
     def _handle_profiles_list(self, handler: BaseHTTPRequestHandler, _params: dict[str, str]) -> None:
         result = self._call_module(
@@ -867,4 +946,56 @@ class OpsRoutesMixin:
                 "path": str(resolved_target),
             },
         )
+
+    def _handle_system_shutdown(
+        self, handler: BaseHTTPRequestHandler, _params: dict[str, str]
+    ) -> None:
+        if not self.auth.is_enabled():
+            client_ip = resolve_client_ip(handler, trust_proxy=self.trust_proxy)
+            if self.lan_mode or client_ip not in LOOPBACK_HOSTS:
+                raise ForbiddenError(
+                    "Shutdown endpoint is restricted to localhost when authentication is disabled."
+                )
+
+        payload = read_json_body(handler, allow_empty=True)
+        if not isinstance(payload, dict):
+            raise ValueError("Shutdown payload must be a JSON object.")
+
+        force = bool(payload.get("force", False))
+        dry_run = bool(payload.get("dry_run", False))
+        active = self.jobs.active_job_count()
+        if active > 0 and not force:
+            send_error_json(
+                handler,
+                409,
+                f"{active} job(s) are still running.",
+                extra={"active_jobs": active, "requires_force": True},
+            )
+            return
+
+        if dry_run:
+            send_json(
+                handler,
+                200,
+                {
+                    "ok": True,
+                    "shutting_down": False,
+                    "dry_run": True,
+                    "active_jobs": active,
+                },
+            )
+            return
+
+        send_json(
+            handler,
+            200,
+            {
+                "ok": True,
+                "shutting_down": True,
+                "active_jobs": active,
+            },
+        )
+        t = threading.Timer(0.25, self.shutdown)
+        t.daemon = True
+        t.start()
 

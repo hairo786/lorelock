@@ -360,6 +360,8 @@ def _build_output_payload(
     source_lang: str | None = None,
     target_lang: str | None = None,
     estimated_cost_usd: float | None = None,
+    budget_paused: bool = False,
+    max_cost_usd: float | None = None,
     *,
     _facade: Any = None,
 ) -> dict[str, Any]:
@@ -438,6 +440,10 @@ def _build_output_payload(
             )
         ),
     }
+    if budget_paused:
+        metadata_payload["budget_paused"] = True
+    if max_cost_usd is not None:
+        metadata_payload["max_cost_usd"] = round(float(max_cost_usd), 6)
     if fallback_chapters > 0:
         fb_meta_toks: dict[str, int] = {
             "input": fb_in,
@@ -513,6 +519,8 @@ def save_translation_checkpoint(
     source_lang: str | None = None,
     target_lang: str | None = None,
     estimated_cost_usd: float | None = None,
+    budget_paused: bool = False,
+    max_cost_usd: float | None = None,
     *,
     _facade: Any = None,
 ) -> dict[str, Any]:
@@ -533,6 +541,8 @@ def save_translation_checkpoint(
             source_lang=source_lang,
             target_lang=target_lang,
             estimated_cost_usd=estimated_cost_usd,
+            budget_paused=budget_paused,
+            max_cost_usd=max_cost_usd,
         )
         _atomic_write_json(out_json, payload)
         clear_checkpoint_journal(out_json)

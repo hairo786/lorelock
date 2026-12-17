@@ -34,6 +34,7 @@ SRC_MODULES = [
     "qrcode_svg",
     "secret_store",
     "windows_scheduler",
+    "windows_tray",
 ]
 
 hidden_imports = list(SRC_MODULES)

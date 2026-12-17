@@ -1,8 +1,8 @@
 {
   "name": "LoreLock Studio",
   "short_name": "LoreLock",
-  "description": "Bilingual Chinese-to-English Web Novel Translation Studio",
-  "start_url": "/#/dashboard",
+  "description": "Local-first multi-language novel translation workstation, Story Bible editor, bilingual reader, and audiobook studio.",
+  "start_url": "/#/simple",
   "display": "standalone",
   "background_color": "#0f1218",
   "theme_color": "#d4a853",

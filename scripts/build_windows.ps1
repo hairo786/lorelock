@@ -4,7 +4,8 @@ Builds LoreLockStudio.exe via PyInstaller and packages a clean portable Windows 
 #>
 
 param(
-    [string]$Version = "1.2.0"
+    [string]$Version = "1.3.0",
+    [string]$PythonExe = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,13 +14,20 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
 Set-Location $RepoRoot
 
-$VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path $VenvPython)) {
-    throw "Virtual environment Python not found at $VenvPython"
+if ($PythonExe -and (Test-Path $PythonExe)) {
+    $ResolvedPython = $PythonExe
+} elseif (Test-Path (Join-Path $RepoRoot ".venv\Scripts\python.exe")) {
+    $ResolvedPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+} else {
+    $SysPy = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $SysPy) {
+        throw "Python executable not found (checked -PythonExe, .venv\Scripts\python.exe, and PATH)."
+    }
+    $ResolvedPython = $SysPy.Source
 }
 
-Write-Host "Building LoreLockStudio.exe with PyInstaller..." -ForegroundColor Cyan
-& $VenvPython -m PyInstaller --noconfirm --clean (Join-Path $RepoRoot "lorelock.spec")
+Write-Host "Building LoreLockStudio.exe with PyInstaller ($ResolvedPython)..." -ForegroundColor Cyan
+& $ResolvedPython -m PyInstaller --noconfirm --clean (Join-Path $RepoRoot "lorelock.spec")
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller build failed with exit code $LASTEXITCODE"
 }
@@ -29,11 +37,17 @@ if (-not (Test-Path (Join-Path $DistBundle "LoreLockStudio.exe"))) {
     throw "Expected output missing: $DistBundle\LoreLockStudio.exe"
 }
 
-# Copy 1-click installer helpers & third-party notices into the distributable folder
+# Copy 1-click installer helpers, license, & third-party notices into the distributable folder
 Copy-Item (Join-Path $RepoRoot "scripts\Install-LoreLock.ps1") (Join-Path $DistBundle "Install-LoreLock.ps1") -Force
 Copy-Item (Join-Path $RepoRoot "scripts\Install-LoreLock.bat") (Join-Path $DistBundle "Install-LoreLock.bat") -Force
 if (Test-Path (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.txt")) {
     Copy-Item (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.txt") (Join-Path $DistBundle "THIRD_PARTY_NOTICES.txt") -Force
+}
+if (Test-Path (Join-Path $RepoRoot "LICENSE")) {
+    Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $DistBundle "LICENSE") -Force
+}
+if (Test-Path (Join-Path $RepoRoot "COMMERCIAL_LICENSE.md")) {
+    Copy-Item (Join-Path $RepoRoot "COMMERCIAL_LICENSE.md") (Join-Path $DistBundle "COMMERCIAL_LICENSE.md") -Force
 }
 
 # Guard: verify NO private workspace files or secrets leaked into dist\LoreLockStudio

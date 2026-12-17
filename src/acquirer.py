@@ -782,3 +782,221 @@ def import_pasted_text(
         source_lang=source_lang,
         workspace_id=workspace_id,
     )
+
+
+def _chapter_fingerprint(text: str) -> str:
+    """Compute a whitespace-insensitive prefix hash for duplicate chapter detection."""
+    compact = re.sub(r"\s+", "", str(text or "")).lower()[:240]
+    return hashlib.sha1(compact.encode("utf-8")).hexdigest()
+
+
+def _norm_chapter_title(title: str) -> str:
+    """Normalize a chapter heading for duplicate title comparisons."""
+    return re.sub(r"\s+", " ", str(title or "").strip()).lower()
+
+
+def append_chapters_to_book(
+    *,
+    root_dir: Path,
+    slug: str,
+    filename: str = "append.txt",
+    raw_bytes: bytes | None = None,
+    text: str | None = None,
+    source_lang: str = "auto",
+    skip_duplicates: bool = True,
+) -> dict[str, Any]:
+    """Append new chapters to an existing book's `raw/<slug>/<slug>.txt` and `chapters.json`."""
+    valid_slug = validate_slug(str(slug or "").strip())
+    root_path = Path(root_dir).resolve()
+    raw_book_dir = resolve_contained_path(resolve_contained_path(root_path, "raw"), valid_slug)
+    work_book_dir = resolve_contained_path(resolve_contained_path(root_path, "work"), valid_slug)
+    catalog_path = resolve_contained_path(root_path, "catalog.json")
+
+    in_catalog = False
+    catalog_lang = ""
+    if catalog_path.is_file():
+        for entry in _load_catalog_entries(catalog_path):
+            if entry["slug"] == valid_slug:
+                in_catalog = True
+                catalog_lang = str(entry.get("source_lang") or "").strip()
+                break
+
+    if not raw_book_dir.exists() and not work_book_dir.exists() and not in_catalog:
+        raise FileNotFoundError(f"Book not found: {valid_slug!r}")
+
+    if raw_bytes is not None:
+        payload_bytes = bytes(raw_bytes)
+    elif text is not None:
+        payload_bytes = str(text).encode("utf-8")
+    else:
+        raise ValueError("Provide either `raw_bytes` or `text` to append chapters.")
+
+    if not payload_bytes.strip():
+        raise ValueError("Appended chapter content cannot be empty.")
+
+    raw_book_dir.mkdir(parents=True, exist_ok=True)
+    work_book_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = resolve_contained_path(raw_book_dir, f"{valid_slug}.txt")
+    chapters_path = resolve_contained_path(work_book_dir, "chapters.json")
+
+    ingest_mod = _import_src_module("01_ingest")
+
+    existing_chapters: list[dict[str, Any]] = []
+    if chapters_path.is_file():
+        raw_existing = json.loads(chapters_path.read_text(encoding="utf-8"))
+        if isinstance(raw_existing, list):
+            existing_chapters = [dict(ch) for ch in raw_existing if isinstance(ch, dict)]
+    elif raw_path.is_file():
+        existing_raw_text, _enc = _decode_bytes_with_ingest(
+            raw_path.read_bytes(), ingest_mod, source_lang=catalog_lang or "auto"
+        )
+        existing_cleaned = ingest_mod.clean_text(
+            existing_raw_text, source_lang=catalog_lang or "auto"
+        )
+        existing_chapters = ingest_mod.split_chapters(
+            existing_cleaned,
+            source_lang=catalog_lang or "auto",
+        )
+
+    effective_lang = str(source_lang or "auto").strip() or "auto"
+    if effective_lang == "auto":
+        for ch in existing_chapters:
+            ch_lang = str(ch.get("source_lang") or "").strip()
+            if ch_lang and ch_lang != "auto":
+                effective_lang = ch_lang
+                break
+        if effective_lang == "auto" and catalog_lang and catalog_lang != "auto":
+            effective_lang = catalog_lang
+
+    clean_name = Path(filename or "append.txt").name.strip() or "append.txt"
+    extracted = extract_source_text(clean_name, payload_bytes, source_lang=effective_lang)
+    detected_lang = str(extracted.get("source_lang") or effective_lang or "zh")
+    if detected_lang == "auto":
+        detected_lang = "zh"
+
+    cleaned_incoming = ingest_mod.clean_text(extracted["text"], source_lang=detected_lang)
+    candidates = ingest_mod.split_chapters(
+        cleaned_incoming,
+        min_hanzi=1,
+        source_lang=detected_lang,
+    )
+    if not candidates:
+        body_text = cleaned_incoming.strip()
+        if not body_text:
+            raise ValueError("No readable chapter content found in appended input.")
+        char_count = (
+            ingest_mod.count_hanzi(body_text)
+            if detected_lang == "zh"
+            else lang_profiles.count_source_chars(body_text, detected_lang)
+        )
+        fallback_title = (
+            Path(clean_name).stem.strip()
+            if Path(clean_name).stem.strip() not in ("", "append", "pasted", "pasted_novel")
+            else f"Chapter {max((int(c.get('index') or 0) for c in existing_chapters), default=0) + 1}"
+        )
+        candidates = [
+            {
+                "index": 1,
+                "title": fallback_title,
+                "text": body_text,
+                "hanzi_count": char_count,
+                "source_char_count": char_count,
+                "source_lang": detected_lang,
+            }
+        ]
+
+    existing_fps: set[str] = set()
+    existing_title_lens: dict[str, list[int]] = {}
+    for ch in existing_chapters:
+        body = str(ch.get("text") or "")
+        existing_fps.add(_chapter_fingerprint(body))
+        norm_t = _norm_chapter_title(str(ch.get("title") or ""))
+        if norm_t:
+            compact_len = len(re.sub(r"\s+", "", body))
+            existing_title_lens.setdefault(norm_t, []).append(compact_len)
+
+    next_index = max((int(c.get("index") or 0) for c in existing_chapters), default=0) + 1
+    new_chapters: list[dict[str, Any]] = []
+    skipped_duplicates = 0
+
+    for cand in candidates:
+        body = str(cand.get("text") or "").strip()
+        title = str(cand.get("title") or "").strip() or f"Chapter {next_index}"
+        fp = _chapter_fingerprint(body)
+        norm_t = _norm_chapter_title(title)
+        compact_len = len(re.sub(r"\s+", "", body))
+
+        is_dup = False
+        if skip_duplicates:
+            if fp in existing_fps:
+                is_dup = True
+            elif norm_t and norm_t in existing_title_lens:
+                for prev_len in existing_title_lens[norm_t]:
+                    if prev_len == compact_len or (
+                        max(prev_len, compact_len) > 0
+                        and abs(prev_len - compact_len) / max(prev_len, compact_len) <= 0.05
+                    ):
+                        is_dup = True
+                        break
+        if is_dup:
+            skipped_duplicates += 1
+            continue
+
+        existing_fps.add(fp)
+        if norm_t:
+            existing_title_lens.setdefault(norm_t, []).append(compact_len)
+
+        char_count = int(
+            cand.get("source_char_count")
+            or cand.get("hanzi_count")
+            or (
+                ingest_mod.count_hanzi(body)
+                if detected_lang == "zh"
+                else lang_profiles.count_source_chars(body, detected_lang)
+            )
+        )
+        new_chapters.append(
+            {
+                "index": next_index,
+                "title": title,
+                "text": body,
+                "hanzi_count": char_count,
+                "source_char_count": char_count,
+                "source_lang": str(cand.get("source_lang") or detected_lang),
+            }
+        )
+        next_index += 1
+
+    merged_chapters = list(existing_chapters) + new_chapters
+    if new_chapters:
+        appended_raw_blocks = "\n\n".join(
+            f"{ch['title']}\n\n{ch['text']}" for ch in new_chapters
+        )
+        if raw_path.is_file():
+            prev_raw = raw_path.read_text(encoding="utf-8", errors="replace").rstrip()
+            updated_raw = f"{prev_raw}\n\n{appended_raw_blocks}\n" if prev_raw else f"{appended_raw_blocks}\n"
+        else:
+            existing_raw_blocks = "\n\n".join(
+                f"{ch.get('title', '')}\n\n{ch.get('text', '')}".strip()
+                for ch in existing_chapters
+                if str(ch.get("text") or "").strip()
+            )
+            updated_raw = (
+                f"{existing_raw_blocks}\n\n{appended_raw_blocks}\n"
+                if existing_raw_blocks
+                else f"{appended_raw_blocks}\n"
+            )
+        atomic_write_text(raw_path, updated_raw, backup=raw_path.exists())
+        atomic_write_json(chapters_path, merged_chapters, backup=chapters_path.is_file())
+
+    return {
+        "slug": valid_slug,
+        "existing_chapters": len(existing_chapters),
+        "added_chapters": len(new_chapters),
+        "skipped_duplicates": skipped_duplicates,
+        "total_chapters": len(merged_chapters),
+        "start_index": new_chapters[0]["index"] if new_chapters else None,
+        "end_index": new_chapters[-1]["index"] if new_chapters else None,
+        "source_lang": detected_lang,
+        "sample_titles": [ch["title"] for ch in new_chapters[:5]],
+    }

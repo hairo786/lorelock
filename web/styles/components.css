@@ -86,7 +86,8 @@
 .app-shell.sidebar-collapsed .brand-text,
 .app-shell.sidebar-collapsed .nav-label,
 .app-shell.sidebar-collapsed .nav-section-label,
-.app-shell.sidebar-collapsed .sidebar-status-text {
+.app-shell.sidebar-collapsed .sidebar-status-text,
+.app-shell.sidebar-collapsed .sidebar-quit-btn {
   display: none;
 }
 

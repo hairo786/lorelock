@@ -532,8 +532,10 @@ export async function openSimpleApiKeysModal(onSaved = null) {
                 placeholder="${info.configured ? "Enter new key to replace…" : "Paste API key here…"}"
                 autocomplete="off"
               />
+              <button type="button" class="btn btn-secondary btn-sm" data-key-test="${p.id}">Test</button>
               <button type="button" class="btn btn-primary btn-sm" data-key-save="${p.id}">Save</button>
             </div>
+            <div data-key-status="${p.id}" style="font-size:12px; min-height:0; margin-top:4px;"></div>
           </div>
         `;
       }).join("")}
@@ -600,6 +602,217 @@ export async function openSimpleApiKeysModal(onSaved = null) {
             btn.textContent = "Save";
           }
         });
+      });
+
+      modalEl.querySelectorAll("[data-key-test]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-key-test");
+          const input = modalEl.querySelector(`[data-key-input="${id}"]`);
+          const statusEl = modalEl.querySelector(`[data-key-status="${id}"]`);
+          const rawKey = String(input?.value || "").trim();
+          if (!rawKey && !provData.providers[id]?.configured) {
+            if (statusEl) {
+              statusEl.style.color = "var(--status-warn, #f59e0b)";
+              statusEl.textContent = "Paste or save an API key first to test.";
+            }
+            return;
+          }
+          btn.disabled = true;
+          btn.textContent = "Testing…";
+          if (statusEl) {
+            statusEl.style.color = "var(--text-muted, #94a3b8)";
+            statusEl.textContent = "Checking connection…";
+          }
+          try {
+            const payload = rawKey ? { api_key: rawKey } : {};
+            const res = await apiPost(`/api/settings/providers/${encodeURIComponent(id)}/test`, payload);
+            if (res?.ok) {
+              if (statusEl) {
+                statusEl.style.color = "var(--status-pass, #22c55e)";
+                statusEl.textContent = `✓ ${res.message || "Connected"}`;
+              }
+            } else {
+              if (statusEl) {
+                statusEl.style.color = "var(--status-fail, #ef4444)";
+                statusEl.textContent = `✗ ${res?.error || "Connection failed."}`;
+              }
+            }
+          } catch (err) {
+            if (statusEl) {
+              statusEl.style.color = "var(--status-fail, #ef4444)";
+              statusEl.textContent = `✗ ${err?.message || "Connection test failed."}`;
+            }
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "Test";
+          }
+        });
+      });
+    },
+  });
+}
+
+export function openAppendChaptersModal(slug, bookTitle = "", onAppended = null) {
+  let mode = "file";
+  let selectedFile = null;
+  let submitting = false;
+
+  const displayTitle = bookTitle || slug;
+  showModal({
+    title: `Add Chapters — ${displayTitle}`,
+    bodyHtml: `
+      <div style="display:flex; flex-direction:column; gap:14px;">
+        <p class="text-secondary" style="margin:0; font-size:13px;">
+          Append newly released chapters to this ongoing book. Existing chapters and finished translations stay untouched; clicking Resume later will extend the Story Bible and translate only the new chapters.
+        </p>
+
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn btn-primary btn-sm" id="sm-append-tab-file">Upload File</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="sm-append-tab-paste">Paste Text</button>
+        </div>
+
+        <div id="sm-append-file-pane" style="display:flex; flex-direction:column; gap:8px;">
+          <label class="form-label" for="sm-append-file-input">Chapter File (.txt, .epub, .docx, .pdf, .md, .html, .zip)</label>
+          <input id="sm-append-file-input" type="file" class="input" accept="${SUPPORTED_EXTENSIONS}" />
+          <div id="sm-append-file-name" class="text-muted" style="font-size:12px;">No file selected.</div>
+        </div>
+
+        <div id="sm-append-paste-pane" class="hidden" style="display:flex; flex-direction:column; gap:8px;">
+          <label class="form-label" for="sm-append-paste-text">Paste New Chapters</label>
+          <textarea
+            id="sm-append-paste-text"
+            class="textarea"
+            rows="8"
+            placeholder="Paste one or more new chapters here (e.g. 第501章 ... or Chapter 501 ...)"
+          ></textarea>
+        </div>
+
+        <label class="sm-checkbox-row" style="margin:0;">
+          <input type="checkbox" id="sm-append-skip-dupes" checked />
+          <span>Skip duplicate chapters already in this book</span>
+        </label>
+
+        <div id="sm-append-err" class="text-fail" style="font-size:12px; min-height:16px;"></div>
+
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn btn-secondary btn-sm" data-modal-close="1">Cancel</button>
+          <button type="button" class="btn btn-primary btn-sm" id="sm-append-submit-btn">Add Chapters</button>
+        </div>
+      </div>
+    `,
+    onMount: (modalEl) => {
+      const tabFile = modalEl.querySelector("#sm-append-tab-file");
+      const tabPaste = modalEl.querySelector("#sm-append-tab-paste");
+      const filePane = modalEl.querySelector("#sm-append-file-pane");
+      const pastePane = modalEl.querySelector("#sm-append-paste-pane");
+      const fileInput = modalEl.querySelector("#sm-append-file-input");
+      const fileNameEl = modalEl.querySelector("#sm-append-file-name");
+      const pasteEl = modalEl.querySelector("#sm-append-paste-text");
+      const skipDupesEl = modalEl.querySelector("#sm-append-skip-dupes");
+      const errEl = modalEl.querySelector("#sm-append-err");
+      const submitBtn = modalEl.querySelector("#sm-append-submit-btn");
+
+      const syncTabs = () => {
+        if (mode === "file") {
+          tabFile?.classList.replace("btn-secondary", "btn-primary");
+          tabPaste?.classList.replace("btn-primary", "btn-secondary");
+          filePane?.classList.remove("hidden");
+          pastePane?.classList.add("hidden");
+        } else {
+          tabPaste?.classList.replace("btn-secondary", "btn-primary");
+          tabFile?.classList.replace("btn-primary", "btn-secondary");
+          pastePane?.classList.remove("hidden");
+          filePane?.classList.add("hidden");
+        }
+      };
+
+      tabFile?.addEventListener("click", () => {
+        mode = "file";
+        syncTabs();
+      });
+      tabPaste?.addEventListener("click", () => {
+        mode = "paste";
+        syncTabs();
+        pasteEl?.focus();
+      });
+
+      fileInput?.addEventListener("change", () => {
+        selectedFile = fileInput.files?.[0] || null;
+        if (fileNameEl) {
+          fileNameEl.textContent = selectedFile ? `Selected: ${selectedFile.name}` : "No file selected.";
+        }
+      });
+
+      submitBtn?.addEventListener("click", async () => {
+        if (submitting) return;
+        if (errEl) errEl.textContent = "";
+        const skipDupes = Boolean(skipDupesEl?.checked ?? true);
+
+        if (mode === "file" && !selectedFile) {
+          if (errEl) errEl.textContent = "Choose a file first, or switch to Paste Text.";
+          return;
+        }
+        const pasted = String(pasteEl?.value || "").trim();
+        if (mode === "paste" && !pasted) {
+          if (errEl) errEl.textContent = "Paste at least one chapter first.";
+          return;
+        }
+
+        submitting = true;
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Adding…";
+        try {
+          let res;
+          if (mode === "file" && selectedFile) {
+            const qs = new URLSearchParams({
+              skip_duplicates: skipDupes ? "1" : "0",
+            });
+            res = await apiUpload(
+              `/api/books/${encodeURIComponent(slug)}/append-chapters?${qs.toString()}`,
+              selectedFile
+            );
+          } else {
+            res = await apiPost(`/api/books/${encodeURIComponent(slug)}/append-chapters`, {
+              text: pasted,
+              skip_duplicates: skipDupes,
+            });
+          }
+
+          const added = Number(res?.added_chapters || 0);
+          const skipped = Number(res?.skipped_duplicates || 0);
+          const startIdx = res?.start_index;
+          const endIdx = res?.end_index;
+          closeModal();
+
+          if (added > 0) {
+            const rangeText =
+              startIdx && endIdx
+                ? startIdx === endIdx
+                  ? ` (Ch. ${startIdx})`
+                  : ` (Ch. ${startIdx}–${endIdx})`
+                : "";
+            const skipNote = skipped > 0 ? ` Skipped ${skipped} duplicate(s).` : "";
+            showToast(
+              `Added ${added} new chapter(s)${rangeText}.${skipNote} Click Resume to extend Story Bible and translate them.`,
+              "success"
+            );
+          } else {
+            showToast(
+              skipped > 0
+                ? `No new chapters added — all ${skipped} chapter(s) matched existing chapters.`
+                : "No new chapters were added.",
+              "info"
+            );
+          }
+
+          await store.refreshDashboard().catch(() => {});
+          if (typeof onAppended === "function") await onAppended(res);
+        } catch (err) {
+          if (errEl) errEl.textContent = err?.message || "Failed to append chapters.";
+          submitting = false;
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Add Chapters";
+        }
       });
     },
   });
@@ -1345,12 +1558,26 @@ export async function render(container, params = {}) {
             <a href="#/simple/book/${slugEnc}/translate" class="sm-tab-btn ${activeTab === "translate" ? "active" : ""}">Translate &amp; Export</a>
             <a href="#/simple/book/${slugEnc}/read" class="sm-tab-btn ${activeTab === "read" ? "active" : ""}">Read</a>
             <a href="#/simple/book/${slugEnc}/glossary" class="sm-tab-btn ${activeTab === "glossary" ? "active" : ""}">Names &amp; Glossary</a>
+            <button type="button" class="btn btn-secondary btn-sm" id="sm-append-chapters-btn" title="Append new chapters to this ongoing book">+ Add Chapters</button>
           </div>
         </div>
 
         <div id="sm-workspace-body"></div>
       </div>
     `;
+
+    host.querySelector("#sm-append-chapters-btn")?.addEventListener("click", () => {
+      openAppendChaptersModal(slug, bookTitle, async (res) => {
+        if (disposed) return;
+        const subEl = host.querySelector(".sm-book-header-sub");
+        if (subEl && Number(res?.total_chapters || 0) > 0) {
+          subEl.textContent = `${formatNumber(Number(res.total_chapters))} chapters`;
+        }
+        if (Number(res?.added_chapters || 0) > 0) {
+          await renderBookWorkspace(host, slug, activeTab);
+        }
+      });
+    });
 
     const bodyEl = host.querySelector("#sm-workspace-body");
     if (!bodyEl) return;
@@ -1373,6 +1600,7 @@ export async function render(container, params = {}) {
       SIMPLE_PROVIDERS.find((p) => p.id === selectedProvider)?.models[0]?.id || "gemini-3.8-flash";
     let targetLang = "en";
     let batchMode = true;
+    let maxCostUsd = "";
 
     let estimateLoading = false;
     let estimateCost = null;
@@ -1722,6 +1950,21 @@ export async function render(container, params = {}) {
               <span>Use Batch / Flex mode (up to 50% cheaper, may take longer)</span>
             </label>
 
+            <div class="sm-field">
+              <label for="sm-max-cost-input">Spending Safety Cap (USD, optional)</label>
+              <input
+                type="number"
+                id="sm-max-cost-input"
+                class="input"
+                min="0.01"
+                step="0.25"
+                placeholder="No limit (e.g. 2.00)"
+                value="${escapeHtml(maxCostUsd)}"
+                ${isRunning ? "disabled" : ""}
+              />
+              <span class="text-muted" style="font-size:12px;">If set, LoreLock pauses cleanly once this run hits your dollar cap so you never overspend.</span>
+            </div>
+
             <div class="sm-cost-box" id="sm-cost-box"></div>
           </section>
 
@@ -1813,6 +2056,10 @@ export async function render(container, params = {}) {
         runEstimate();
       });
 
+      bodyEl.querySelector("#sm-max-cost-input")?.addEventListener("input", (e) => {
+        maxCostUsd = String(e.target.value || "").trim();
+      });
+
       bodyEl.querySelector("#sm-start-translate-btn")?.addEventListener("click", async () => {
         if (!provData.providers[selectedProvider]?.configured) {
           showToast(`Please add your ${selectedProvider} API key first.`, "warning");
@@ -1825,7 +2072,7 @@ export async function render(container, params = {}) {
         try {
           jobLogs = [];
           currentStep = 1;
-          const res = await apiPost("/api/jobs", {
+          const jobPayload = {
             type: "factory",
             slug,
             provider: selectedProvider,
@@ -1835,7 +2082,12 @@ export async function render(container, params = {}) {
             service_tier: batchMode ? "flex" : "standard",
             auto_cover: true,
             workers: 4,
-          });
+          };
+          const parsedCap = Number(maxCostUsd);
+          if (maxCostUsd && Number.isFinite(parsedCap) && parsedCap > 0) {
+            jobPayload.max_cost = parsedCap;
+          }
+          const res = await apiPost("/api/jobs", jobPayload);
           const jobId = res?.id || res?.job_id || res?.job?.id;
           if (!jobId) {
             showToast("Translation started.", "success");

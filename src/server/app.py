@@ -114,6 +114,13 @@ class _StudioHTTPServer(ThreadingHTTPServer):
         self.studio = studio
         super().__init__(server_address, request_handler_class)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Silence normal client-aborted socket disconnects (e.g. Windows WinError 10053)."""
+        _exc_type, exc_val, _tb = sys.exc_info()
+        if isinstance(exc_val, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
 
 class _StudioRequestHandler(BaseHTTPRequestHandler):
     """HTTP/1.1 request dispatcher for LoreLock Studio."""
@@ -411,7 +418,12 @@ class LoreLockServer(
         self.httpd.serve_forever()
 
     def shutdown(self) -> None:
-        """Signal the HTTP server loop and inbox watcher to stop."""
+        """Signal active jobs, inbox watcher, and HTTP server loop to stop."""
+        if getattr(self, "jobs", None) is not None and hasattr(self.jobs, "cancel_all_active"):
+            try:
+                self.jobs.cancel_all_active()
+            except Exception:
+                pass
         if getattr(self, "watcher", None) is not None and hasattr(self.watcher, "stop"):
             try:
                 self.watcher.stop()
@@ -513,6 +525,7 @@ class LoreLockServer(
         # Reader & Audit endpoints
         r.add("GET", "/api/books/{slug}/boilerplate", self._handle_book_boilerplate_get)
         r.add("POST", "/api/books/{slug}/boilerplate/remove", self._handle_book_boilerplate_remove)
+        r.add("POST", "/api/books/{slug}/append-chapters", self._handle_book_append_chapters)
         r.add("GET", "/api/books/{slug}/chapters", self._handle_chapters_list)
         r.add("GET", "/api/books/{slug}/chapters/{index}", self._handle_chapter_get)
         r.add(
@@ -541,6 +554,7 @@ class LoreLockServer(
         r.add("PUT", "/api/calques", self._handle_calques_put)
         r.add("GET", "/api/settings/providers", self._handle_settings_get)
         r.add("PUT", "/api/settings/providers", self._handle_settings_put)
+        r.add("POST", "/api/settings/providers/{provider}/test", self._handle_settings_test_key)
         r.add("DELETE", "/api/settings/providers/{provider}", self._handle_settings_delete_key)
 
         # v4.0 Source Acquisition Hub
@@ -680,9 +694,10 @@ class LoreLockServer(
         r.add("POST", "/api/scheduler/windows/remove", self._handle_windows_scheduler_remove)
         r.add("POST", "/api/scheduler/windows/run-now", self._handle_windows_scheduler_run_now)
 
-        # Local Folder Discovery & Open-Folder
+        # Local Folder Discovery, Open-Folder & Graceful Shutdown
         r.add("GET", "/api/system/paths", self._handle_system_paths)
         r.add("POST", "/api/system/open-folder", self._handle_system_open_folder)
+        r.add("POST", "/api/system/shutdown", self._handle_system_shutdown)
 
 
 

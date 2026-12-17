@@ -1,4 +1,4 @@
-# LoreLock Studio v1.2 — User Help Guide
+# LoreLock Studio v1.3 — User Help Guide
 
 Welcome to **LoreLock Studio**! This plain-English guide walks you through installing the app on Windows, setting up an AI key, translating your first book without surprises, reading or exporting to an e-reader, and keeping your data safe.
 
@@ -21,7 +21,7 @@ Welcome to **LoreLock Studio**! This plain-English guide walks you through insta
 
 ## 1. Installing LoreLock on Windows
 
-1. Go to the [GitHub Releases](https://github.com/hairo786/lorelock/releases) page and download **`LoreLockStudio-v1.2.0-Windows.zip`**.
+1. Go to the [GitHub Releases](https://github.com/hairo786/lorelock/releases) page and download **`LoreLockStudio-v1.3.0-Windows.zip`**.
 2. Right-click the downloaded ZIP file and choose **Extract All…** (do **not** run files directly from inside the compressed ZIP preview).
 3. Open the extracted folder and double-click **`Install-LoreLock.bat`**.
    - The installer copies the app to `%LOCALAPPDATA%\LoreLock\App` and creates **LoreLock Studio** shortcuts on your **Desktop** and **Start Menu**.
@@ -29,13 +29,13 @@ Welcome to **LoreLock Studio**! This plain-English guide walks you through insta
 4. Double-click **LoreLock Studio** on your Desktop to open it.
 
 ### Windows SmartScreen ("Windows protected your PC")
-Because LoreLock Studio is a free, community open-source tool without a paid Microsoft Authenticode certificate, Windows SmartScreen may pop up the first time you run `Install-LoreLock.bat` or `LoreLockStudio.exe`:
+Because LoreLock Studio is a free-for-personal-use, community tool without a paid Microsoft Authenticode certificate, Windows SmartScreen may pop up the first time you run `Install-LoreLock.bat` or `LoreLockStudio.exe`:
 - Click **More info** → **Run anyway**.
 - Want to double-check your download wasn't altered? Download the `.sha256` file from the same release and run in PowerShell:
   ```powershell
-  Get-FileHash .\LoreLockStudio-v1.2.0-Windows.zip -Algorithm SHA256
+  Get-FileHash .\LoreLockStudio-v1.3.0-Windows.zip -Algorithm SHA256
   ```
-  Compare the printed hash with the contents of `LoreLockStudio-v1.2.0-Windows.zip.sha256`.
+  Compare the printed hash with the contents of `LoreLockStudio-v1.3.0-Windows.zip.sha256`.
 
 ---
 
@@ -47,7 +47,7 @@ LoreLock runs locally on your PC and connects directly to the AI provider **you*
 
 ### How to add a key in LoreLock
 1. Click **API Keys** in the top bar (or **Set Up API Key** on the home screen).
-2. Paste your key next to **Google Gemini**, **Anthropic Claude**, **DeepSeek**, or **OpenRouter (1 Key for All Models)** and click **Save**.
+2. Paste your key next to **Google Gemini**, **Anthropic Claude**, **DeepSeek**, or **OpenRouter (1 Key for All Models)**, click **Save**, and click **Test** to verify your key works before starting a book.
 3. Pick your **Default AI Provider** at the top of the window.
 
 ### Where to get an API key
@@ -71,6 +71,7 @@ LoreLock runs locally on your PC and connects directly to the AI provider **you*
    - **Or paste text:** Click **Or paste chapter text** to paste raw chapters directly.
 2. Confirm the **Book Title** and **Original Language** (`Auto-detect`, `Chinese`, `Japanese`, `Korean`, or `English` for editorial polish).
 3. Click **Add Book →**. Your book appears in the **My Books** grid below.
+4. **Following an ongoing novel?** Open the book and click **+ Add Chapters** to append newly released chapters without overwriting or re-translating finished ones.
 
 ---
 
@@ -90,6 +91,7 @@ Click a book card and open the **Translate & Export** tab.
 ### How pausing & resuming works (No double-paying)
 - LoreLock writes fast incremental crash-safe checkpoints as chapters finish so even 1,000+ chapter runs stay responsive without losing progress on power loss or interruption.
 - If your internet drops, your PC sleeps, or you stop a translation partway through, clicking **Translate** again **skips already-passing chapters** and resumes from where it stopped.
+- **Spending Safety Cap ($):** You can also enter an optional dollar cap before starting (for example `$2.00`) — LoreLock pauses cleanly once that run reaches your limit and saves your progress so you can resume anytime.
 
 ### Choosing a model
 - **Fast / Value models** (e.g., Gemini Flash, Claude Haiku, DeepSeek): Great for fast drafts and long web novels at very low cost.
@@ -203,7 +205,7 @@ Download the new Windows ZIP, extract it, and run **`Install-LoreLock.bat`**. It
 ### Troubleshooting FAQ
 
 - **"Port 8765 is already in use" or the app won't open:**
-  Another copy of LoreLock Studio may still be running in the background. Open Task Manager (`Ctrl + Shift + Esc`), end any `LoreLockStudio.exe` process, and relaunch.
+  Another copy of LoreLock Studio may still be running in the background. Click the **Quit** button in LoreLock Studio (or right-click the **LoreLock Studio** icon in the Windows system tray → **Quit LoreLock Studio**), or end `LoreLockStudio.exe` in Task Manager (`Ctrl + Shift + Esc`) and relaunch.
 - **"Invalid API key" or `401 Unauthorized`:**
   Click **API Keys** in the top bar, re-paste your key carefully with no extra spaces, click **Save**, and verify your provider account has API billing/quota enabled.
 - **Antivirus flagged `LoreLockStudio.exe`:**

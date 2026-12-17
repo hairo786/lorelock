@@ -231,6 +231,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=10.0,
         help="Percentage of the next chapter to include as read-only Pass 2 lookahead (0-25, default: 10; 0 disables).",
     )
+    parser.add_argument(
+        "--max-cost",
+        type=float,
+        default=None,
+        help="Optional per-run Pass 2 USD spend cap forwarded to 03_translate.py.",
+    )
     return parser
 
 
@@ -1276,6 +1282,7 @@ class FactoryCoordinator:
         auto_cover: bool = False,
         source_lang: str = "auto",
         lookahead_pct: float = 10.0,
+        max_cost: float | None = None,
     ) -> None:
         self.catalog = catalog
         self.inbox_dir = inbox_dir
@@ -1306,6 +1313,12 @@ class FactoryCoordinator:
         if not (0.0 <= raw_pct <= 25.0):
             raise ValueError(f"lookahead_pct must be between 0 and 25 (got {raw_pct}).")
         self.lookahead_pct = raw_pct
+        if max_cost is not None:
+            if float(max_cost) <= 0:
+                raise ValueError(f"max_cost must be > 0 (got {max_cost}).")
+            self.max_cost: float | None = float(max_cost)
+        else:
+            self.max_cost = None
         self._lock = threading.Lock()
         self.state = load_factory_state(state_file, self.budget_cap)
 
@@ -1729,6 +1742,8 @@ class FactoryCoordinator:
                 pass2_cmd.append("--tl-notes")
             if self.lookahead_pct != 10.0:
                 pass2_cmd.extend(["--lookahead-pct", f"{self.lookahead_pct:g}"])
+            if self.max_cost is not None:
+                pass2_cmd.extend(["--max-cost", f"{self.max_cost:g}"])
             effective_p2_lang = self._resolve_book_source_lang(meta, chapters_path)
             if effective_p2_lang:
                 pass2_cmd.extend(["--source-lang", effective_p2_lang])
@@ -1761,6 +1776,30 @@ class FactoryCoordinator:
                     r["costs"]["pass2_usd"] = pass2_info["pass2_usd"]
                     r["costs"]["pass2_tokens"] = pass2_info["tokens"]
                 self.update_book(slug, _fail_pass2)
+                return
+
+            budget_paused = False
+            try:
+                tr_doc = json.loads(translated_json_path.read_text(encoding="utf-8"))
+                if isinstance(tr_doc, dict):
+                    tr_meta = tr_doc.get("metadata") or {}
+                    if isinstance(tr_meta, dict) and tr_meta.get("budget_paused") is True:
+                        budget_paused = True
+            except Exception:
+                budget_paused = False
+
+            if budget_paused:
+                _append_log(
+                    log_path,
+                    f"[{_utc_now_iso()}] [PASS2] Paused at --max-cost spending cap; resume anytime to finish remaining chapters.\n",
+                )
+                def _pause_pass2(r: dict[str, Any]) -> None:
+                    r["english_words"] = pass2_info["english_words"]
+                    r["pass2_qa"] = pass2_info
+                    r["costs"]["pass2_usd"] = pass2_info["pass2_usd"]
+                    r["costs"]["pass2_tokens"] = pass2_info["tokens"]
+                    r["status"] = "BUDGET_PAUSED"
+                self.update_book(slug, _pause_pass2)
                 return
 
             self.library_dir.mkdir(parents=True, exist_ok=True)
@@ -2173,6 +2212,7 @@ def run_factory(
         auto_cover=getattr(args, "auto_cover", False),
         source_lang=getattr(args, "source_lang", "auto"),
         lookahead_pct=getattr(args, "lookahead_pct", 10.0),
+        max_cost=getattr(args, "max_cost", None),
     )
 
     cycles = 0
@@ -2304,6 +2344,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.budget_cap < 0:
         print("FAIL: --budget-cap must be >= 0.", file=sys.stderr)
+        return 1
+    if getattr(args, "max_cost", None) is not None and float(args.max_cost) <= 0:
+        print("FAIL: --max-cost must be > 0.", file=sys.stderr)
         return 1
     return run_factory(args)
 

@@ -366,7 +366,46 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     print("Press Ctrl+C to stop.")
 
     timer: threading.Timer | None = None
+    tray_icon: Any = None
     app_mode = bool(getattr(args, "app", False))
+    if app_mode and os.name == "nt":
+        try:
+            tray_mod = None
+            for mod_name in ("windows_tray", "src.windows_tray"):
+                try:
+                    tray_mod = importlib.import_module(mod_name)
+                    break
+                except ModuleNotFoundError:
+                    pass
+            if tray_mod is not None and tray_mod.is_supported():
+                icon_candidate = BUNDLE_ROOT / "web" / "icon.ico"
+                if not icon_candidate.is_file():
+                    icon_candidate = REPO_ROOT / "web" / "icon.ico"
+
+                def _tray_open_folder() -> None:
+                    lib_dir = REPO_ROOT / "library"
+                    lib_dir.mkdir(parents=True, exist_ok=True)
+                    startfile = getattr(os, "startfile", None)
+                    if callable(startfile):
+                        startfile(str(lib_dir))
+
+                def _tray_quit() -> None:
+                    threading.Thread(
+                        target=lambda: server.shutdown() if hasattr(server, "shutdown") else None,
+                        daemon=True,
+                    ).start()
+
+                tray_icon = tray_mod.WindowsTrayIcon(
+                    url=url,
+                    icon_path=icon_candidate if icon_candidate.is_file() else None,
+                    on_open=lambda: _launch_browser_url(url, app_mode=True),
+                    on_open_folder=_tray_open_folder,
+                    on_quit=_tray_quit,
+                )
+                tray_icon.start()
+        except Exception:
+            tray_icon = None
+
     if args.open or app_mode:
         timer = threading.Timer(
             0.4, lambda: _launch_browser_url(url, app_mode=app_mode)
@@ -392,6 +431,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     finally:
         if timer is not None:
             timer.cancel()
+        if tray_icon is not None and hasattr(tray_icon, "stop"):
+            try:
+                tray_icon.stop()
+            except Exception:
+                pass
         for close_name in ("shutdown", "server_close", "close", "stop"):
             close_fn = getattr(server, close_name, None)
             if callable(close_fn):

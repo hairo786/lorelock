@@ -1,4 +1,4 @@
-# LoreLock Studio v1.2
+# LoreLock Studio v1.3
 
 **A local-first Windows desktop app for consistent novel translation, Story Bible continuity, bilingual reading, and EPUB / audiobook publishing.**
 
@@ -17,16 +17,16 @@ Instead of translating one chapter at a time (where character names, titles, and
 
 ## Download & Install (Windows — 1 Minute)
 
-1. Download **`LoreLockStudio-v1.2.0-Windows.zip`** from the [Releases](https://github.com/hairo786/lorelock/releases) page.
+1. Download **`LoreLockStudio-v1.3.0-Windows.zip`** from the [Releases](https://github.com/hairo786/lorelock/releases) page.
 2. Right-click the ZIP file → **Extract All…**
 3. Open the extracted folder and double-click **`Install-LoreLock.bat`**.
    - This installs the app cleanly into `%LOCALAPPDATA%\LoreLock\App` and adds **LoreLock Studio** shortcuts to your **Desktop** and **Start Menu**.
    - Your books, translations, covers, and encrypted keys stay safely in `%LOCALAPPDATA%\LoreLock`.
 4. Launch **LoreLock Studio** from your Desktop or Start Menu!
 
-> **Windows SmartScreen note:** Because LoreLock is a free, unsigned open-source desktop app, Windows Defender SmartScreen may show *"Windows protected your PC"* on first run. Click **More info → Run anyway**. You can also verify the download integrity against the `.sha256` file included in the release:
+> **Windows SmartScreen note:** Because LoreLock is a free-for-personal-use, unsigned desktop app, Windows Defender SmartScreen may show *"Windows protected your PC"* on first run. Click **More info → Run anyway**. You can also verify the download integrity against the `.sha256` file included in the release:
 > ```powershell
-> Get-FileHash .\LoreLockStudio-v1.2.0-Windows.zip -Algorithm SHA256
+> Get-FileHash .\LoreLockStudio-v1.3.0-Windows.zip -Algorithm SHA256
 > ```
 
 ---
@@ -71,7 +71,7 @@ Read in distraction-free **Dark Ink** or **Warm Parchment** mode, toggle **Side-
 - **Multi-Language Support:** Supports **Chinese**, **Japanese**, **Korean**, and **English**, with multi-language output including right-to-left (**Arabic**).
 - **Self-Healing QA & Audit Guards:** Automatically detects truncated endings, leaked source characters, literal idiom calques, **Filler Density**, **adjacent-chapter duplicates**, and **stray third-language scripts**, repairing flagged paragraphs surgically.
 - **Multi-Voice Audiobooks (8 TTS Backends):** Export chaptered **M4B / MP3** audiobooks using **free Microsoft Edge Neural TTS**, **offline local TTS** (**Piper**, **Kokoro**, **Windows SAPI**), or cloud/self-hosted voices (**OpenAI**, **Gemini**, **ElevenLabs**, and OpenAI-compatible servers like Fish Speech, XTTS, or Chatterbox) — with automatic **Story Bible character casting** and dialogue speaker attribution.
-- **Built for Long Novels & Large Libraries (v1.2):** Cached large-book Reader with neighbor chapter prefetch, windowed chapter picker, HTTP gzip & ETag caching, single-pass multi-book Library scanning, and crash-safe incremental translation checkpointing with smart API rate-limit pacing.
+- **Built for Long Novels, Ongoing Series & Large Libraries (v1.3):** Desktop Windows system tray icon with one-click **Quit**, **+ Add Chapters** workflow for appending new chapters to ongoing books without re-translating finished ones, **Test API Key** check in Simple Mode, optional per-run **\$ Spending Cap**, cached large-book Reader with neighbor chapter prefetch, windowed chapter picker, HTTP gzip & ETag caching, single-pass multi-book Library scanning, and crash-safe incremental translation checkpointing.
 - **100% Local Library:** Your manuscripts, Story Bibles, covers, and exports stay on your own PC with zero telemetry or external uploads.
 
 ---
@@ -129,9 +129,9 @@ New to LoreLock or API keys? Read the step-by-step plain-English guide:
    Get-ChildItem web\js -Recurse -Filter *.js | ForEach-Object { node --check $_.FullName }
    ```
 
-5. **Build the Windows portable ZIP (`dist\LoreLockStudio-v1.2.0-Windows.zip`):**
+5. **Build the Windows portable ZIP (`dist\LoreLockStudio-v1.3.0-Windows.zip`):**
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "1.2.0"
+   powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "1.3.0"
    ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for contribution and security guidelines.
@@ -140,6 +140,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for contri
 
 ---
 
-## License
+## License (Free for Personal Use / Commercial Licensing)
 
-MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+LoreLock Studio (v1.3.0+) is **Source-Available (Free for Personal Use)** under the **PolyForm Noncommercial License 1.0.0** — see [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+
+- **Personal / Non-Commercial Use:** Free — translate and read books you own for personal reading, listening, or study.
+- **Commercial Use:** Requires prior notification and an agreed commercial license fee — see [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md) for examples and how to get in touch.

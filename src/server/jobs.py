@@ -517,6 +517,14 @@ class JobManager:
             self._append_opt(cmd, "--max-retries", options.get("max_retries"), flags)
             self._append_opt(cmd, "--service-tier", options.get("service_tier"), flags)
             self._append_opt(cmd, "--batch-chunk-size", options.get("batch_chunk_size"), flags)
+            raw_max_cost = options.get("max_cost")
+            if raw_max_cost not in (None, ""):
+                try:
+                    max_cost_val = float(raw_max_cost)
+                except (TypeError, ValueError):
+                    max_cost_val = 0.0
+                if max_cost_val > 0:
+                    self._append_opt(cmd, "--max-cost", f"{max_cost_val:g}", flags)
 
             if options.get("batch") and "--batch" in flags:
                 cmd.append("--batch")
@@ -601,6 +609,14 @@ class JobManager:
             self._append_opt(cmd, "--calques", options.get("calques"), flags)
             if "lookahead_pct" in options and options.get("lookahead_pct") is not None:
                 self._append_opt(cmd, "--lookahead-pct", options.get("lookahead_pct"), flags)
+            raw_max_cost = options.get("max_cost")
+            if raw_max_cost not in (None, ""):
+                try:
+                    max_cost_val = float(raw_max_cost)
+                except (TypeError, ValueError):
+                    max_cost_val = 0.0
+                if max_cost_val > 0:
+                    self._append_opt(cmd, "--max-cost", f"{max_cost_val:g}", flags)
             return cmd
 
         if job_type == "audit":
@@ -717,6 +733,14 @@ class JobManager:
             self._append_opt(cmd, "--target-lang", options.get("target_lang"), flags)
             if "lookahead_pct" in options and options.get("lookahead_pct") is not None:
                 self._append_opt(cmd, "--lookahead-pct", options.get("lookahead_pct"), flags)
+            raw_max_cost = options.get("max_cost")
+            if raw_max_cost not in (None, ""):
+                try:
+                    max_cost_val = float(raw_max_cost)
+                except (TypeError, ValueError):
+                    max_cost_val = 0.0
+                if max_cost_val > 0:
+                    self._append_opt(cmd, "--max-cost", f"{max_cost_val:g}", flags)
             return cmd
 
         if job_type == "audiobook":
@@ -1310,6 +1334,30 @@ class JobManager:
             self._persist_jobs()
 
         return self.get_job(job_id, include_logs=False)
+
+    def active_job_count(self) -> int:
+        """Return the number of queued or running jobs."""
+        with self._lock:
+            return sum(
+                1 for job in self._jobs.values() if job.status not in TERMINAL_STATUSES
+            )
+
+    def cancel_all_active(self) -> int:
+        """Cancel all queued or running jobs cleanly; return count cancelled."""
+        with self._lock:
+            active_ids = [
+                job.job_id
+                for job in self._jobs.values()
+                if job.status not in TERMINAL_STATUSES
+            ]
+        cancelled = 0
+        for job_id in active_ids:
+            try:
+                self.cancel_job(job_id)
+                cancelled += 1
+            except Exception:
+                pass
+        return cancelled
 
     def list_jobs(
         self,

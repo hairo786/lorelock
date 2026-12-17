@@ -439,6 +439,33 @@ class BrowserSmokeTests(unittest.TestCase):
         self.page.locator("#simple-topbar").wait_for()
         self.page.get_by_role("heading", name="Translate & Read Your Books").wait_for()
 
+    def test_09_v13_key_test_append_chapters_budget_cap_and_quit_modal(self) -> None:
+        # 1. API Key modal Test button checks missing key cleanly
+        self.page.goto(self._base_url, wait_until="networkidle")
+        self.page.locator("#simple-keys-btn").click()
+        self.page.locator('[data-key-test="gemini"]').click()
+        self.page.locator('[data-key-status="gemini"]').get_by_text("Paste or save an API key first").wait_for()
+        self.page.get_by_role("button", name="Done").click()
+
+        # 2. + Add Chapters modal appends a new chapter & updates count
+        self.page.goto(f"{self._base_url}/#/simple/book/demo_book/translate", wait_until="networkidle")
+        self.page.locator("#sm-append-chapters-btn").wait_for()
+        self.page.locator("#sm-max-cost-input").fill("2.50")
+        self.assertEqual(self.page.locator("#sm-max-cost-input").input_value(), "2.50")
+
+        self.page.locator("#sm-append-chapters-btn").click()
+        self.page.locator("#sm-append-tab-paste").click()
+        self.page.locator("#sm-append-paste-text").fill(
+            "第3章 初探灵脉\n林默沿着石阶而下，发现山腹中竟有一座古阵。"
+        )
+        self.page.locator("#sm-append-submit-btn").click()
+        self.page.locator(".sm-book-header-sub", has_text="3 chapters").wait_for(timeout=10000)
+
+        # 3. Quit button opens confirmation modal and cancels cleanly
+        self.page.locator("#simple-quit-btn").click()
+        self.page.get_by_role("heading", name="Quit LoreLock Studio?").wait_for()
+        self.page.locator("#ll-quit-cancel").click()
+
 
 if __name__ == "__main__":
     unittest.main()

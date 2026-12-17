@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Any
 
@@ -524,6 +524,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Print the exact system instruction and rendered user prompt for the given chapter index and exit 0 with zero API calls.",
+    )
+    parser.add_argument(
+        "--max-cost",
+        type=float,
+        default=None,
+        help="Optional per-run USD spend cap; pauses cleanly with checkpoint once reached.",
     )
     return parser
 
@@ -1973,6 +1979,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.batch_chunk_size < 1:
         print("FAIL: --batch-chunk-size must be >= 1.", file=sys.stderr)
         return 1
+    max_cost = getattr(args, "max_cost", None)
+    if max_cost is not None:
+        if float(max_cost) <= 0:
+            print("FAIL: --max-cost must be > 0.", file=sys.stderr)
+            return 1
+        max_cost = float(max_cost)
     if args.batch and args.provider not in ("gemini", "anthropic"):
         print(
             f"FAIL: --batch is only supported with --provider gemini or anthropic (got --provider {args.provider}).",
@@ -2176,6 +2188,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     surgery_indices: set[int] = set()
     completed_this_run: set[int] = set()
+    budget_paused = False
     is_partial_run = (args.repair_critical or args.resume) and pre_existing_count > 0
 
     def _effective_book_cost(processed_indices: Iterable[int]) -> float | None:
@@ -2259,6 +2272,8 @@ def main(argv: list[str] | None = None) -> int:
                     **lang_call_kw,
                     **lookahead_kw,
                 )
+            if getattr(args, "_budget_paused", False):
+                budget_paused = True
         else:
             extra_tier_kw = (
                 {"service_tier": effective_service_tier}
@@ -2362,45 +2377,87 @@ def main(argv: list[str] | None = None) -> int:
                     source_lang=resolved_source_lang,
                     **({"target_lang": resolved_target_lang} if resolved_target_lang != "en" else {}),
                     estimated_cost_usd=_effective_book_cost(completed_this_run),
+                    budget_paused=budget_paused,
+                    max_cost_usd=max_cost,
                 )
 
             with ThreadPoolExecutor(max_workers=args.workers) as executor:
-                futures = [
-                    executor.submit(_run_one_chapter, chapter)
-                    for chapter in pending_chapters
-                ]
+                pending_iter = iter(pending_chapters)
+                in_flight: set[Any] = set()
+                max_in_flight = max(1, int(args.workers))
+                for _ in range(max_in_flight):
+                    ch = next(pending_iter, None)
+                    if ch is None:
+                        break
+                    in_flight.add(executor.submit(_run_one_chapter, ch))
+
                 completed_count = 0
                 total_pending = len(pending_chapters)
                 last_flush_ts = time.monotonic()
                 dirty_since_flush = False
                 try:
-                    for future in as_completed(futures):
-                        res = future.result()
-                        res_idx = int(res["index"])
-                        results_by_index[res_idx] = res
-                        completed_this_run.add(res_idx)
-                        append_checkpoint_journal_entry(args.out_json, res)
-                        dirty_since_flush = True
-                        completed_count += 1
-                        now_ts = time.monotonic()
-                        if (
-                            completed_count % CHECKPOINT_FLUSH_CHAPTERS == 0
-                            or (now_ts - last_flush_ts) >= CHECKPOINT_FLUSH_SECONDS
-                        ):
-                            _flush_sync_checkpoint()
-                            last_flush_ts = now_ts
-                            dirty_since_flush = False
-                        print(
-                            f"[Progress {completed_count}/{total_pending}] Chapter {res['index']}: "
-                            f"{res['qa_status']} (retries={res['retries']}, "
-                            f"words={res['english_word_count']}, issues={len(res['qa_issues'])})",
-                            flush=True,
-                        )
+                    while in_flight:
+                        done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            res = future.result()
+                            res_idx = int(res["index"])
+                            results_by_index[res_idx] = res
+                            completed_this_run.add(res_idx)
+                            append_checkpoint_journal_entry(args.out_json, res)
+                            dirty_since_flush = True
+                            completed_count += 1
+                            now_ts = time.monotonic()
+                            if (
+                                completed_count % CHECKPOINT_FLUSH_CHAPTERS == 0
+                                or (now_ts - last_flush_ts) >= CHECKPOINT_FLUSH_SECONDS
+                            ):
+                                _flush_sync_checkpoint()
+                                last_flush_ts = now_ts
+                                dirty_since_flush = False
+                            print(
+                                f"[Progress {completed_count}/{total_pending}] Chapter {res['index']}: "
+                                f"{res['qa_status']} (retries={res['retries']}, "
+                                f"words={res['english_word_count']}, issues={len(res['qa_issues'])})",
+                                flush=True,
+                            )
+                            if max_cost is not None and not budget_paused:
+                                current_run_summary = _compute_partial_run_summary(
+                                    completed_this_run,
+                                    results_by_index,
+                                    surgery_indices,
+                                    pre_tokens_by_index,
+                                    provider=args.provider,
+                                    model=args.model,
+                                    service_tier=effective_service_tier,
+                                )
+                                run_spent = float(current_run_summary["cost_usd"])
+                                if run_spent >= max_cost:
+                                    budget_paused = True
+                            if not budget_paused:
+                                nxt = next(pending_iter, None)
+                                if nxt is not None:
+                                    in_flight.add(executor.submit(_run_one_chapter, nxt))
                 finally:
                     if dirty_since_flush:
                         _flush_sync_checkpoint()
+                if budget_paused:
+                    remaining_ch = sum(1 for _ in pending_iter)
+                    paused_summary = _compute_partial_run_summary(
+                        completed_this_run,
+                        results_by_index,
+                        surgery_indices,
+                        pre_tokens_by_index,
+                        provider=args.provider,
+                        model=args.model,
+                        service_tier=effective_service_tier,
+                    )
+                    print(
+                        f"[Budget Cap] Reached --max-cost (${float(paused_summary['cost_usd']):.4f} >= ${max_cost:.2f}); "
+                        f"paused cleanly with {remaining_ch} chapter(s) remaining. Resume anytime to continue.",
+                        flush=True,
+                    )
 
-    if getattr(args, "literary_escalation", False) and pending_chapters:
+    if getattr(args, "literary_escalation", False) and pending_chapters and not budget_paused:
         pending_by_idx = {int(ch["index"]): ch for ch in pending_chapters}
         escalation_candidates: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
         for idx, ch in pending_by_idx.items():
@@ -2489,8 +2546,8 @@ def main(argv: list[str] | None = None) -> int:
             rec["translation"] = cleaned_tr
             rec["tl_notes"] = tl_notes
 
-    final_processed_indices: Iterable[int] = (
-        completed_this_run
+    final_processed_list: list[int] = (
+        list(completed_this_run)
         if completed_this_run
         else [int(ch["index"]) for ch in pending_chapters if int(ch["index"]) in results_by_index]
     )
@@ -2508,7 +2565,9 @@ def main(argv: list[str] | None = None) -> int:
         service_tier=effective_service_tier,
         source_lang=resolved_source_lang,
         **({"target_lang": resolved_target_lang} if resolved_target_lang != "en" else {}),
-        estimated_cost_usd=_effective_book_cost(final_processed_indices),
+        estimated_cost_usd=_effective_book_cost(final_processed_list),
+        budget_paused=budget_paused,
+        max_cost_usd=max_cost,
     )
     results = payload["chapters"]
     meta = payload["metadata"]
@@ -2536,7 +2595,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if is_partial_run:
         run_summary = _compute_partial_run_summary(
-            final_processed_indices,
+            final_processed_list,
             results_by_index,
             surgery_indices,
             pre_tokens_by_index,
@@ -2554,7 +2613,7 @@ def main(argv: list[str] | None = None) -> int:
         run_cw_str = f", cache_write_input={run_cache_write}" if run_cache_write else ""
         print("")
         print(
-            f"This run: {len(pending_chapters)} chapter(s) processed "
+            f"This run: {len(final_processed_list) if budget_paused else len(pending_chapters)} chapter(s) processed "
             f"(input={run_in}, output={run_out}, thought={run_thought}{run_cached_str}{run_cw_str})"
         )
         print(

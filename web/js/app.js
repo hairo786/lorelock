@@ -366,6 +366,64 @@ function initUiModeControls() {
       showToast(`Could not open API Keys: ${err?.message || err}`, "error");
     }
   });
+
+  const openQuitModal = () => {
+    const activeCount = (store.getState().jobs || []).filter(isJobActive).length;
+    showModal({
+      title: "Quit LoreLock Studio?",
+      bodyHtml: `
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <p style="margin:0; font-size:14px;">
+            ${
+              activeCount > 0
+                ? `<strong style="color:var(--status-warn, #f59e0b);">${activeCount} background job(s) are still running.</strong> Quitting now will stop those jobs (finished chapters stay saved in your checkpoint) and shut down the local server.`
+                : "This will cleanly stop the LoreLock Studio background server so no process keeps running."
+            }
+          </p>
+          <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+            <button type="button" class="btn btn-secondary btn-sm" id="ll-quit-cancel" data-modal-close="1">Cancel</button>
+            <button type="button" class="btn btn-primary btn-sm" id="ll-quit-confirm">Quit LoreLock</button>
+          </div>
+        </div>
+      `,
+      onMount: (modalEl) => {
+        const confirmBtn = modalEl.querySelector("#ll-quit-confirm");
+        confirmBtn?.addEventListener("click", async () => {
+          confirmBtn.disabled = true;
+          confirmBtn.textContent = "Stopping…";
+          try {
+            await apiPost("/api/system/shutdown", { force: activeCount > 0 });
+            if (pollTimer) {
+              window.clearTimeout(pollTimer);
+              pollTimer = null;
+            }
+            closeModal();
+            const viewRoot = document.getElementById("view-root");
+            if (viewRoot) {
+              viewRoot.innerHTML = `
+                <div class="card" style="max-width:520px; margin:48px auto; padding:28px; text-align:center;">
+                  <h2 style="margin-top:0;">LoreLock Studio Stopped</h2>
+                  <p class="text-secondary">LoreLock Studio has stopped cleanly. You can safely close this window.</p>
+                </div>
+              `;
+            }
+            try {
+              window.close();
+            } catch {
+              // ignore browser window.close restriction
+            }
+          } catch (err) {
+            confirmBtn.disabled = false;
+            confirmBtn.textContent = "Quit LoreLock";
+            showToast(err?.message || "Failed to stop LoreLock Studio.", "error");
+          }
+        });
+      },
+    });
+  };
+
+  document.getElementById("simple-quit-btn")?.addEventListener("click", openQuitModal);
+  document.getElementById("advanced-quit-btn")?.addEventListener("click", openQuitModal);
 }
 
 function initSidebarControls() {

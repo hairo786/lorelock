@@ -22,7 +22,7 @@
           <span class="brand-emblem" aria-hidden="true">锁</span>
           <span class="brand-text">
             <span class="brand-name">LoreLock Studio</span>
-            <span class="brand-version">v1.2</span>
+            <span class="brand-version">v1.3</span>
           </span>
         </a>
         <button
@@ -61,11 +61,20 @@
         </a>
       </nav>
 
-      <div class="sidebar-footer">
+      <div class="sidebar-footer" style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
         <div class="sidebar-footnote">
           <span class="status-dot" id="sidebar-status-dot"></span>
           <span class="sidebar-status-text" id="sidebar-status-text">Local Studio</span>
         </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm sidebar-quit-btn"
+          id="advanced-quit-btn"
+          title="Stop the LoreLock Studio background server and quit"
+          style="padding:4px 8px; font-size:11px;"
+        >
+          Quit
+        </button>
       </div>
     </aside>
 
@@ -98,6 +107,14 @@
               title="Open full LoreLock Studio with all power tools"
             >
               Advanced Studio ↗
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              id="simple-quit-btn"
+              title="Stop the LoreLock Studio background server and quit"
+            >
+              Quit
             </button>
           </div>
         </div>

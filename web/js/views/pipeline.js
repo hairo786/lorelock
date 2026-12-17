@@ -11,6 +11,7 @@ import {
   showToast,
 } from "../api.js";
 import { store } from "../state.js";
+import { openAppendChaptersModal } from "./simple.js";
 
 const PROVIDER_DEFAULT_MODELS = {
   anthropic: "claude-haiku-5-5",
@@ -463,6 +464,7 @@ export async function render(container, params = {}) {
     lookahead_pct: 10,
     glossary_pack: "",
     slice: "",
+    max_cost: "",
   };
 
   function getJobOptionsPayload() {
@@ -491,6 +493,10 @@ export async function render(container, params = {}) {
     if (config.anchor_model.trim()) payload.anchor_model = config.anchor_model.trim();
     if (config.glossary_pack.trim()) payload.glossary_pack = config.glossary_pack.trim();
     if (config.slice.trim()) payload.slice = config.slice.trim();
+    const parsedMaxCost = Number(config.max_cost);
+    if (String(config.max_cost || "").trim() && Number.isFinite(parsedMaxCost) && parsedMaxCost > 0) {
+      payload.max_cost = parsedMaxCost;
+    }
     return payload;
   }
 
@@ -560,13 +566,14 @@ export async function render(container, params = {}) {
           </div>
           ${
             bookDetail
-              ? `<div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+              ? `<div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
                   ${dispGenre ? `<span class="badge">${escapeHtml(dispGenre)}</span>` : ""}
                   ${
                     chCount
                       ? `<span class="badge">${escapeHtml(String(chCount))} chapters</span>`
                       : ""
                   }
+                  <button type="button" class="btn btn-secondary btn-sm" id="pl-append-chapters-btn" title="Append new chapters to this book">+ Add Chapters</button>
                 </div>`
               : ""
           }
@@ -1053,6 +1060,19 @@ export async function render(container, params = {}) {
                       placeholder="all or 1-15,500-510"
                     />
                   </div>
+
+                  <div>
+                    <label for="cfg-max-cost">Spending Safety Cap (USD, optional)</label>
+                    <input
+                      id="cfg-max-cost"
+                      class="input"
+                      type="number"
+                      min="0.01"
+                      step="0.25"
+                      value="${escapeHtml(String(config.max_cost))}"
+                      placeholder="No limit (e.g. 2.00)"
+                    />
+                  </div>
                 </div>
 
                 <div style="display:flex; flex-direction:column; gap:0.6rem; padding-top:0.5rem; border-top:1px solid var(--border-color, rgba(148,163,184,0.16));">
@@ -1203,6 +1223,19 @@ export async function render(container, params = {}) {
       }
     }, true);
 
+    container.querySelector("#pl-append-chapters-btn")?.addEventListener("click", () => {
+      if (!selectedSlug) return;
+      const title = bookDetail?.en_title || bookDetail?.meta?.en_title || selectedSlug;
+      openAppendChaptersModal(selectedSlug, title, async (res) => {
+        if (aborted) return;
+        if (Number(res?.added_chapters || 0) > 0) {
+          await loadBookDetail(selectedSlug);
+          renderView();
+          runEstimate();
+        }
+      });
+    });
+
     container.querySelectorAll("[data-quality-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const modeId = btn.getAttribute("data-quality-mode");
@@ -1266,6 +1299,9 @@ export async function render(container, params = {}) {
     });
     container.querySelector("#cfg-slice")?.addEventListener("input", (e) => {
       config.slice = e.target.value;
+    });
+    container.querySelector("#cfg-max-cost")?.addEventListener("input", (e) => {
+      config.max_cost = String(e.target.value || "").trim();
     });
     container.querySelector("#cfg-glossary-pack")?.addEventListener("change", (e) => {
       config.glossary_pack = e.target.value || "";

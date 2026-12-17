@@ -258,6 +258,7 @@ def required_role_for_request(method: str, raw_path: str) -> str | None:
         or path.startswith("/api/settings/providers/")
         or (upper_method == "POST" and path == "/api/security/tls/generate")
         or (upper_method == "POST" and path == "/api/db/sync")
+        or (upper_method == "POST" and path == "/api/system/shutdown")
         or (
             upper_method == "POST"
             and path

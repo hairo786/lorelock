@@ -21,11 +21,45 @@ from .checkpoints import (
     CHECKPOINT_FLUSH_CHAPTERS,
     CHECKPOINT_FLUSH_SECONDS,
     _atomic_write_json,
+    _compute_cost_usd,
     append_checkpoint_journal_entry,
     chunk_chapters,
     save_markdown_output,
     save_translation_checkpoint,
 )
+
+
+def _hit_batch_budget_cap(
+    results_by_index: dict[int, dict[str, Any]],
+    pre_existing_indices: set[int],
+    args: argparse.Namespace,
+    default_provider: str,
+) -> bool:
+    """Return True and mark `args._budget_paused` once this-run spend reaches `args.max_cost`."""
+    raw_max_cost = getattr(args, "max_cost", None)
+    if raw_max_cost is None:
+        return False
+    max_cost = float(raw_max_cost)
+    new_recs = [
+        rec for idx, rec in results_by_index.items() if idx not in pre_existing_indices
+    ]
+    if not new_recs:
+        return False
+    spent = _compute_cost_usd(
+        new_recs,
+        provider=getattr(args, "provider", default_provider),
+        model=getattr(args, "model", MODEL),
+        service_tier=getattr(args, "service_tier", "standard"),
+    )
+    if spent >= max_cost:
+        args._budget_paused = True
+        print(
+            f"[Budget Cap] Reached --max-cost (${spent:.4f} >= ${max_cost:.2f}); "
+            "pausing batch cleanly. Resume anytime to continue.",
+            flush=True,
+        )
+        return True
+    return False
 from .common import (
     ACTIVE_BATCH_STATES,
     DEFAULT_LOOKAHEAD_PCT,
@@ -795,6 +829,7 @@ def run_batch_translation(
     out_dir.mkdir(parents=True, exist_ok=True)
     job_meta_path = out_dir / "batch_job.json"
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    pre_existing_indices = set(results_by_index.keys())
     effective_pct = _normalize_lookahead_pct(lookahead_pct)
     lang_kw: dict[str, Any] = {}
     if source_lang != "auto":
@@ -866,6 +901,8 @@ def run_batch_translation(
                     **lang_kw,
                 )
                 for offset, next_chunk in enumerate(remaining_chunks, start=2):
+                    if _hit_batch_budget_cap(results_by_index, pre_existing_indices, args, "gemini"):
+                        return
                     _chunk_fn(
                         client=client,
                         chunk=next_chunk,
@@ -879,6 +916,8 @@ def run_batch_translation(
                         **scout_kw,
                         **lang_kw,
                     )
+                if _hit_batch_budget_cap(results_by_index, pre_existing_indices, args, "gemini"):
+                    return
                 call_with_optional_facade(_mega_sync_fn, _facade, 
                     mega_chapters=mega_chapters,
                     bible=bible,
@@ -903,6 +942,8 @@ def run_batch_translation(
     chunks = _chunk_chapters_fn(batch_chapters, args.batch_chunk_size) if batch_chapters else []
     total_batches = len(chunks)
     for batch_num, chunk in enumerate(chunks, start=1):
+        if batch_num > 1 and _hit_batch_budget_cap(results_by_index, pre_existing_indices, args, "gemini"):
+            return
         _chunk_fn(
             client=client,
             chunk=chunk,
@@ -916,6 +957,8 @@ def run_batch_translation(
             **scout_kw,
             **lang_kw,
         )
+    if _hit_batch_budget_cap(results_by_index, pre_existing_indices, args, "gemini"):
+        return
     call_with_optional_facade(_mega_sync_fn, _facade, 
         mega_chapters=mega_chapters,
         bible=bible,
@@ -1392,6 +1435,7 @@ def run_anthropic_batch_translation(
     out_dir.mkdir(parents=True, exist_ok=True)
     job_meta_path = out_dir / "batch_job.json"
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
+    pre_existing_indices = set(results_by_index.keys())
     effective_pct = _normalize_lookahead_pct(lookahead_pct)
     lang_kw: dict[str, Any] = {}
     if source_lang != "auto":
@@ -1469,6 +1513,8 @@ def run_anthropic_batch_translation(
                     **lang_kw,
                 )
                 for offset, next_chunk in enumerate(remaining_chunks, start=2):
+                    if _hit_batch_budget_cap(results_by_index, pre_existing_indices, args, "anthropic"):
+                        return
                     _chunk_fn(
                         client=client,
                         chunk=next_chunk,
@@ -1482,6 +1528,8 @@ def run_anthropic_batch_translation(
                         **scout_kw,
                         **lang_kw,
                     )
+                if _hit_batch_budget_cap(results_by_index, pre_existing_indices, args, "anthropic"):
+                    return
                 call_with_optional_facade(_mega_sync_fn, _facade, 
                     mega_chapters=mega_chapters,
                     bible=bible,
@@ -1503,6 +1551,8 @@ def run_anthropic_batch_translation(
     chunks = _chunk_chapters_fn(batch_chapters, args.batch_chunk_size) if batch_chapters else []
     total_batches = len(chunks)
     for batch_num, chunk in enumerate(chunks, start=1):
+        if batch_num > 1 and _hit_batch_budget_cap(results_by_index, pre_existing_indices, args, "anthropic"):
+            return
         _chunk_fn(
             client=client,
             chunk=chunk,
@@ -1516,6 +1566,8 @@ def run_anthropic_batch_translation(
             **scout_kw,
             **lang_kw,
         )
+    if _hit_batch_budget_cap(results_by_index, pre_existing_indices, args, "anthropic"):
+        return
     call_with_optional_facade(_mega_sync_fn, _facade, 
         mega_chapters=mega_chapters,
         bible=bible,
