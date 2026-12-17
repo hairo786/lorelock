@@ -558,7 +558,14 @@ class TestReaderActionsHttpApi(unittest.TestCase):
         self.assertEqual(res_e["after_paragraph"], "Edited line.")
 
     def test_reader_js_hooks_present(self) -> None:
-        reader_js = (REPO_ROOT / "web" / "js" / "views" / "reader.js").read_text(encoding="utf-8")
+        reader_dir = REPO_ROOT / "web" / "js" / "views"
+        reader_js = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in [
+                reader_dir / "reader.js",
+                *sorted((reader_dir / "reader").glob("*.js")),
+            ]
+        )
         for token in (
             "reader-sel-popover",
             "reader-pop-bible",

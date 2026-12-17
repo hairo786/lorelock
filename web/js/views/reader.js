@@ -1,1360 +1,41 @@
-import { apiDelete, apiGet, apiPost, apiPut, closeModal, escapeHtml, formatNumber, formatUsd, showModal, showToast } from "../api.js";
+import { apiDelete, apiGet, apiPost, apiPut, closeModal, escapeHtml, formatNumber, showModal, showToast } from "../api.js";
 import { openAudiobookModal } from "../audiobook_modal.js";
-import { RGADocument } from "../crdt.js";
 import { store } from "../state.js";
-
-const STORAGE_THEME_KEY = "lorelock.reader.theme";
-const STORAGE_FONT_SIZE_KEY = "lorelock.reader.fontSize";
-const STORAGE_MODE_KEY = "lorelock.reader.viewMode";
-const STORAGE_TTS_VOICE_KEY = "lorelock.reader.ttsVoice";
-const STORAGE_TTS_RATE_KEY = "lorelock.reader.ttsRate";
-const STORAGE_TTS_AUTO_KEY = "lorelock.reader.ttsAutoChapter";
-const STORAGE_FOCUS_KEY = "lorelock.reader.focusMode";
-
-const VALID_THEMES = new Set(["dark", "sepia", "light"]);
-const VALID_MODES = new Set(["reading", "bilingual", "edit"]);
-const RTL_LANGS = new Set(["ar", "he", "fa", "ur"]);
-const WORD_RE = /[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g;
-const CHAPTER_HEADING_RE = /^##\s+(.+)$/;
-const SYSTEM_LINE_RE = /^\[[^\[\]]+\]$/;
-const SCENE_BREAK_RE = /^(?:\.{3,}|…+|\*{3,}|-{3,}|—{2,})$/;
-const INLINE_TL_RE = /\[TL:\s*([^\[\]]+?)\s*\]/gi;
-const BOLD_RE = /\*\*(?!\s)([^\*\n]+?)(?<!\s)\*\*/g;
-const ITALIC_RE = /(?<!\*)\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)/g;
-const TL_TOKEN_PREFIX = "\u0000TLREF:";
-const TL_TOKEN_SUFFIX = "\u0000";
-const TL_TOKEN_RE = /\u0000TLREF:(\d+)\u0000/g;
-
-function ensureStyles() {
-  if (document.getElementById("lorelock-reader-styles")) return;
-  const style = document.createElement("style");
-  style.id = "lorelock-reader-styles";
-  style.textContent = `
-    .reader-shell {
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      min-height: 0;
-    }
-    .reader-toolbar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-      padding: 12px 14px;
-      background: var(--bg-surface, #171c26);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 10px;
-      position: sticky;
-      top: 0;
-      z-index: 20;
-    }
-    .reader-toolbar-group {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-    .reader-toolbar-spacer {
-      flex: 1 1 auto;
-    }
-    .reader-control {
-      background: var(--bg-input, #11151d);
-      color: var(--text-primary, #e8ecf4);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 6px;
-      padding: 6px 10px;
-      font-size: 0.875rem;
-      line-height: 1.3;
-    }
-    .reader-control:focus {
-      outline: 2px solid var(--accent-blue, #5c9ce6);
-      outline-offset: 1px;
-    }
-    .reader-book-select {
-      max-width: 240px;
-    }
-    .reader-chapter-select {
-      max-width: 300px;
-    }
-    .reader-search-input {
-      width: 140px;
-    }
-    .reader-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      background: var(--bg-elevated, #222938);
-      color: var(--text-primary, #e8ecf4);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 6px;
-      padding: 6px 11px;
-      font-size: 0.85rem;
-      font-weight: 500;
-      cursor: pointer;
-      text-decoration: none;
-      white-space: nowrap;
-      transition: background 0.15s ease, border-color 0.15s ease;
-    }
-    .reader-btn:hover:not(:disabled) {
-      background: var(--bg-hover, #2a3346);
-      border-color: var(--accent-blue, #5c9ce6);
-    }
-    .reader-btn:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
-    .reader-btn-primary {
-      background: var(--accent-blue, #5c9ce6);
-      border-color: var(--accent-blue, #5c9ce6);
-      color: #ffffff;
-    }
-    .reader-btn-primary:hover:not(:disabled) {
-      filter: brightness(1.1);
-    }
-    .reader-segmented {
-      display: inline-flex;
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 7px;
-      overflow: hidden;
-      background: var(--bg-input, #11151d);
-    }
-    .reader-segmented button {
-      border: 0;
-      background: transparent;
-      color: var(--text-secondary, #a4aec0);
-      padding: 6px 10px;
-      font-size: 0.82rem;
-      font-weight: 500;
-      cursor: pointer;
-    }
-    .reader-segmented button.active {
-      background: var(--accent-blue, #5c9ce6);
-      color: #ffffff;
-    }
-    .reader-font-wrap {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 0.82rem;
-      color: var(--text-secondary, #a4aec0);
-    }
-    .reader-font-wrap input[type="range"] {
-      width: 78px;
-      accent-color: var(--accent-blue, #5c9ce6);
-    }
-    .reader-workspace {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 330px;
-      gap: 16px;
-      align-items: start;
-    }
-    @media (max-width: 1120px) {
-      .reader-workspace {
-        grid-template-columns: 1fr;
-      }
-    }
-    .reader-stage {
-      border-radius: 12px;
-      border: 1px solid var(--border-color, #30363d);
-      padding: 28px 34px;
-      min-height: 520px;
-      transition: background-color 0.2s ease, color 0.2s ease;
-    }
-    @media (max-width: 700px) {
-      .reader-stage {
-        padding: 18px 16px;
-      }
-    }
-    .reader-theme-dark {
-      --reader-bg: #12161d;
-      --reader-fg: #e4e9f0;
-      --reader-muted: #9aa4b2;
-      --reader-border: #2a323d;
-      --reader-box-bg: #1a2230;
-      --reader-box-accent: #58a6ff;
-      --reader-note-bg: #18202c;
-      --reader-split-alt: rgba(255, 255, 255, 0.02);
-    }
-    .reader-theme-sepia {
-      --reader-bg: #f4ecd8;
-      --reader-fg: #3b2f21;
-      --reader-muted: #6e5b47;
-      --reader-border: #d8c8aa;
-      --reader-box-bg: #ebe0c7;
-      --reader-box-accent: #8c5a2b;
-      --reader-note-bg: #efe4cb;
-      --reader-split-alt: rgba(92, 65, 34, 0.04);
-    }
-    .reader-theme-light {
-      --reader-bg: #ffffff;
-      --reader-fg: #1f2328;
-      --reader-muted: #59636e;
-      --reader-border: #d0d7de;
-      --reader-box-bg: #f4f6f8;
-      --reader-box-accent: #2563eb;
-      --reader-note-bg: #f6f8fa;
-      --reader-split-alt: rgba(31, 35, 40, 0.025);
-    }
-    .reader-stage {
-      background: var(--reader-bg);
-      color: var(--reader-fg);
-      border-color: var(--reader-border);
-    }
-    .reader-prose {
-      max-width: 70ch;
-      margin: 0 auto;
-      font-family: Georgia, "Times New Roman", serif;
-      font-size: var(--reader-font-size, 18px);
-      line-height: 1.72;
-    }
-    .reader-chapter-title {
-      font-size: 1.48em;
-      line-height: 1.3;
-      margin: 0 0 1em;
-      padding-bottom: 0.45em;
-      border-bottom: 1px solid var(--reader-border);
-    }
-    .reader-source-subtitle {
-      font-size: 0.85rem;
-      color: var(--reader-muted);
-      margin-bottom: 0.4rem;
-      font-family: system-ui, -apple-system, sans-serif;
-    }
-    .reader-prose p {
-      margin: 0 0 1em;
-      overflow-wrap: anywhere;
-    }
-    .reader-system-box {
-      background: var(--reader-box-bg);
-      border-left: 3px solid var(--reader-box-accent);
-      padding: 0.75em 1em;
-      margin: 1.15em 0;
-      border-radius: 4px;
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 0.88em;
-      line-height: 1.5;
-    }
-    .reader-system-box p {
-      margin: 0.25em 0;
-    }
-    .reader-scene-break {
-      border: 0;
-      border-top: 1px solid var(--reader-border);
-      width: 38%;
-      margin: 1.8em auto;
-    }
-    .reader-tl-ref {
-      background: none;
-      border: 0;
-      padding: 0 2px;
-      margin: 0 1px;
-      color: var(--reader-box-accent);
-      cursor: pointer;
-      font: inherit;
-      font-weight: 600;
-      vertical-align: baseline;
-    }
-    .reader-tl-ref:hover {
-      text-decoration: underline;
-    }
-    .reader-footnotes-card {
-      max-width: 70ch;
-      margin: 2rem auto 0;
-      padding: 16px 18px;
-      background: var(--reader-note-bg);
-      border: 1px solid var(--reader-border);
-      border-radius: 8px;
-      font-family: system-ui, -apple-system, sans-serif;
-      font-size: 0.92rem;
-    }
-    .reader-footnotes-card h3 {
-      margin: 0 0 10px;
-      font-size: 0.95rem;
-      color: var(--reader-muted);
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-    .reader-footnote-item {
-      padding: 8px 10px;
-      border-radius: 6px;
-      margin-bottom: 6px;
-      transition: background-color 0.25s ease, box-shadow 0.25s ease;
-    }
-    .reader-footnote-item:last-child {
-      margin-bottom: 0;
-    }
-    .reader-footnote-item.active {
-      background: rgba(88, 166, 255, 0.16);
-      box-shadow: 0 0 0 1px var(--reader-box-accent);
-    }
-    .reader-split-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 8px;
-      padding-bottom: 12px;
-      margin-bottom: 14px;
-      border-bottom: 1px solid var(--reader-border);
-      font-size: 0.88rem;
-      color: var(--reader-muted);
-    }
-    .reader-split-grid {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      font-size: var(--reader-font-size, 17px);
-      line-height: 1.65;
-    }
-    .reader-split-row {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-      gap: 18px;
-      padding: 10px 12px;
-      border-radius: 8px;
-      border: 1px solid transparent;
-    }
-    .reader-split-row:nth-child(even) {
-      background: var(--reader-split-alt);
-    }
-    @media (max-width: 860px) {
-      .reader-split-row {
-        grid-template-columns: 1fr;
-        gap: 8px;
-        border-color: var(--reader-border);
-      }
-    }
-    .reader-split-zh {
-      font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
-      color: var(--reader-fg);
-      border-right: 1px solid var(--reader-border);
-      padding-right: 14px;
-      overflow-wrap: anywhere;
-    }
-    @media (max-width: 860px) {
-      .reader-split-zh {
-        border-right: 0;
-        border-bottom: 1px dashed var(--reader-border);
-        padding-right: 0;
-        padding-bottom: 8px;
-      }
-    }
-    .reader-split-en {
-      font-family: Georgia, "Times New Roman", serif;
-      overflow-wrap: anywhere;
-    }
-    .reader-split-idx {
-      display: inline-block;
-      font-size: 0.72rem;
-      font-family: ui-monospace, monospace;
-      color: var(--reader-muted);
-      margin-right: 6px;
-      user-select: none;
-    }
-    .reader-edit-grid {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-      gap: 16px;
-      align-items: stretch;
-    }
-    @media (max-width: 920px) {
-      .reader-edit-grid {
-        grid-template-columns: 1fr;
-      }
-    }
-    .reader-edit-pane {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      min-height: 520px;
-    }
-    .reader-edit-raw {
-      flex: 1 1 auto;
-      max-height: 68vh;
-      overflow-y: auto;
-      padding: 14px;
-      border: 1px solid var(--reader-border);
-      border-radius: 8px;
-      background: var(--reader-note-bg);
-      font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
-      font-size: var(--reader-font-size, 16px);
-      line-height: 1.7;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
-    .reader-edit-textarea {
-      flex: 1 1 auto;
-      min-height: 480px;
-      max-height: 68vh;
-      width: 100%;
-      box-sizing: border-box;
-      resize: vertical;
-      padding: 14px;
-      border: 1px solid var(--reader-border);
-      border-radius: 8px;
-      background: var(--reader-bg);
-      color: var(--reader-fg);
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: max(14px, calc(var(--reader-font-size, 16px) - 2px));
-      line-height: 1.6;
-    }
-    .reader-edit-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-    .reader-crdt-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 6px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--reader-border);
-      background: var(--reader-note-bg);
-      font-size: 0.78rem;
-    }
-    .reader-crdt-status {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-weight: 600;
-    }
-    .reader-crdt-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #9ca3af;
-      display: inline-block;
-    }
-    .reader-crdt-dot.live { background: #3fb950; }
-    .reader-crdt-dot.connecting { background: #e5a93c; }
-    .reader-crdt-dot.readonly { background: #60a5fa; }
-    .reader-crdt-peers {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-    }
-    .reader-peer-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      border: 1px solid var(--reader-border);
-      background: var(--reader-bg);
-      font-size: 0.75rem;
-    }
-    .reader-peer-swatch {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      display: inline-block;
-    }
-      padding: 8px 10px;
-      border: 1px solid var(--reader-border);
-      border-radius: 8px;
-      background: var(--reader-note-bg);
-      font-size: 0.85rem;
-    }
-    .reader-inspector {
-      background: var(--bg-surface, #171c26);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 12px;
-      padding: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-    .reader-panel-section {
-      border-top: 1px solid var(--border-subtle, rgba(232, 236, 244, 0.08));
-      padding-top: 12px;
-    }
-    .reader-panel-section:first-child {
-      border-top: 0;
-      padding-top: 0;
-    }
-    .reader-panel-title {
-      font-size: 0.78rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--text-secondary, #a4aec0);
-      margin: 0 0 8px;
-    }
-    .reader-metrics-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 8px;
-    }
-    .reader-metric {
-      background: var(--bg-input, #11151d);
-      border: 1px solid var(--border-subtle, rgba(232, 236, 244, 0.08));
-      border-radius: 7px;
-      padding: 8px 10px;
-    }
-    .reader-metric-label {
-      font-size: 0.74rem;
-      color: var(--text-secondary, #a4aec0);
-    }
-    .reader-metric-val {
-      font-size: 1rem;
-      font-weight: 600;
-      margin-top: 2px;
-    }
-    .reader-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 0.76rem;
-      font-weight: 600;
-      border: 1px solid transparent;
-    }
-    .reader-badge-pass {
-      background: var(--status-pass-dim, rgba(63, 185, 122, 0.15));
-      color: var(--status-pass, #3fb97a);
-      border-color: rgba(63, 185, 122, 0.4);
-    }
-    .reader-badge-heal {
-      background: var(--status-warn-dim, rgba(229, 169, 60, 0.15));
-      color: var(--status-warn, #e5a93c);
-      border-color: rgba(229, 169, 60, 0.4);
-    }
-    .reader-badge-flag {
-      background: var(--status-fail-dim, rgba(224, 93, 111, 0.15));
-      color: var(--status-fail, #e05d6f);
-      border-color: rgba(224, 93, 111, 0.4);
-    }
-    .reader-badge-info {
-      background: var(--accent-blue-dim, rgba(92, 156, 230, 0.15));
-      color: var(--accent-blue, #5c9ce6);
-      border-color: rgba(92, 156, 230, 0.35);
-    }
-    .reader-issue-list {
-      margin: 0;
-      padding-left: 18px;
-      font-size: 0.84rem;
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
-    }
-    .reader-chip-list {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
-    .reader-chip {
-      background: var(--bg-input, #11151d);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 6px;
-      padding: 3px 8px;
-      font-size: 0.78rem;
-    }
-    .reader-empty {
-      background: var(--bg-surface, #171c26);
-      border: 1px dashed var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 12px;
-      padding: 48px 24px;
-      text-align: center;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 12px;
-    }
-    .reader-tts-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-      padding: 10px 14px;
-      background: var(--bg-surface, #171c26);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 10px;
-      font-size: 0.84rem;
-    }
-    .reader-tts-active {
-      background: rgba(92, 156, 230, 0.14);
-      box-shadow: -3px 0 0 var(--reader-box-accent, #5c9ce6);
-      border-radius: 4px;
-      padding: 4px 8px;
-      margin-left: -8px;
-      margin-right: -8px;
-      transition: background-color 0.2s ease;
-    }
-    .reader-lib-list {
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-      max-height: 220px;
-      overflow-y: auto;
-    }
-    .reader-lib-item {
-      background: var(--bg-input, #11151d);
-      border: 1px solid var(--border-subtle, rgba(232, 236, 244, 0.08));
-      border-radius: 7px;
-      padding: 7px 9px;
-      font-size: 0.8rem;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-    .reader-lib-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-    }
-    .reader-lib-link {
-      background: none;
-      border: 0;
-      padding: 0;
-      color: var(--accent-blue, #5c9ce6);
-      font-weight: 600;
-      font-size: 0.8rem;
-      cursor: pointer;
-      text-align: left;
-    }
-    .reader-lib-link:hover {
-      text-decoration: underline;
-    }
-    .reader-lib-del {
-      background: none;
-      border: 0;
-      color: var(--text-secondary, #a4aec0);
-      cursor: pointer;
-      font-size: 0.85rem;
-      padding: 0 4px;
-      line-height: 1;
-    }
-    .reader-lib-del:hover {
-      color: #f87171;
-    }
-    .reader-diff-box {
-      max-height: 360px;
-      overflow-y: auto;
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 8px;
-      background: var(--bg-input, #11151d);
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 0.8rem;
-      line-height: 1.5;
-    }
-    .reader-diff-line {
-      padding: 2px 10px;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
-    .reader-diff-add {
-      background: rgba(63, 185, 122, 0.14);
-      color: #7ee787;
-    }
-    .reader-diff-del {
-      background: rgba(224, 93, 111, 0.15);
-      color: #ffa198;
-    }
-    .reader-diff-hunk {
-      background: rgba(92, 156, 230, 0.12);
-      color: #79c0ff;
-      font-weight: 600;
-    }
-    .reader-diff-split {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-    }
-    .reader-diff-pane {
-      max-height: 360px;
-      overflow-y: auto;
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 8px;
-      background: var(--bg-input, #11151d);
-      padding: 10px;
-      font-size: 0.82rem;
-      line-height: 1.55;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
-    .reader-replace-list {
-      max-height: 280px;
-      overflow-y: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .reader-replace-item {
-      padding: 8px 10px;
-      border-radius: 6px;
-      background: var(--bg-input, #11151d);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      font-size: 0.82rem;
-    }
-    .reader-replace-snippet {
-      margin-top: 4px;
-      padding: 4px 8px;
-      border-left: 2px solid var(--accent-blue, #5c9ce6);
-      color: var(--text-secondary, #a4aec0);
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
-    .reader-collab-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: var(--bg-input, #11151d);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      font-size: 0.78rem;
-      color: var(--text-secondary, #a4aec0);
-      white-space: nowrap;
-    }
-    .reader-collab-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 999px;
-      background: #3fb97a;
-      display: inline-block;
-      flex-shrink: 0;
-    }
-    .reader-collab-dot.editing {
-      background: #e5a93c;
-    }
-    .reader-update-banner {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 10px;
-      padding: 9px 14px;
-      border-radius: 8px;
-      background: rgba(92, 156, 230, 0.15);
-      border: 1px solid rgba(92, 156, 230, 0.45);
-      color: var(--text-primary, #e8ecf4);
-      font-size: 0.85rem;
-    }
-    .reader-stage[dir="rtl"] .reader-prose {
-      direction: rtl;
-      text-align: right;
-    }
-    .reader-stage[dir="rtl"] .reader-system-box {
-      border-left: 0;
-      border-right: 3px solid var(--reader-box-accent);
-    }
-    .reader-stage[dir="rtl"] .reader-footnotes-card {
-      direction: rtl;
-      text-align: right;
-    }
-    .reader-split-en[dir="rtl"],
-    .reader-edit-textarea[dir="rtl"] {
-      direction: rtl;
-      text-align: right;
-    }
-    .reader-illustration {
-      margin: 1.4em auto;
-      text-align: center;
-    }
-    .reader-illustration img {
-      max-width: 100%;
-      max-height: 540px;
-      border-radius: 8px;
-      border: 1px solid var(--reader-border);
-      background: var(--reader-note-bg);
-    }
-    .reader-illustration figcaption {
-      margin-top: 6px;
-      font-size: 0.84rem;
-      color: var(--reader-muted);
-      font-family: system-ui, -apple-system, sans-serif;
-    }
-    .reader-illustrations-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-      gap: 12px;
-      max-height: 60vh;
-      overflow-y: auto;
-    }
-    .reader-ill-card {
-      background: var(--bg-input, #11151d);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 8px;
-      padding: 8px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      font-size: 0.8rem;
-    }
-    .reader-ill-card img {
-      width: 100%;
-      height: 160px;
-      object-fit: cover;
-      border-radius: 6px;
-    }
-    .reader-rev-list,
-    .reader-comment-list {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      max-height: 48vh;
-      overflow-y: auto;
-    }
-    .reader-rev-item,
-    .reader-comment-item {
-      padding: 10px 12px;
-      border-radius: 8px;
-      background: var(--bg-input, #11151d);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      font-size: 0.84rem;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .reader-workspace.is-focus {
-      grid-template-columns: 1fr;
-    }
-    .reader-progress-track {
-      height: 3px;
-      width: 100%;
-      background: rgba(148, 163, 184, 0.16);
-      border-radius: 999px;
-      overflow: hidden;
-      margin-bottom: 18px;
-    }
-    .reader-progress-fill {
-      height: 100%;
-      width: 0%;
-      background: var(--reader-box-accent, #5c9ce6);
-      transition: width 0.1s linear;
-    }
-    .reader-bottom-nav {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      flex-wrap: wrap;
-      margin: 28px auto 0;
-      padding-top: 18px;
-      border-top: 1px solid var(--reader-border);
-      max-width: 70ch;
-      font-family: system-ui, -apple-system, sans-serif;
-    }
-    .reader-comment-item.resolved {
-      opacity: 0.68;
-      border-style: dashed;
-    }
-    .reader-sel-popover {
-      position: fixed;
-      z-index: 60;
-      display: none;
-      align-items: center;
-      gap: 4px;
-      padding: 5px;
-      background: var(--bg-surface, #171c26);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.24));
-      border-radius: 9px;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
-    }
-    .reader-sel-popover.visible {
-      display: inline-flex;
-    }
-    .reader-sel-btn {
-      background: var(--bg-elevated, #222938);
-      color: var(--text-primary, #e8ecf4);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      border-radius: 6px;
-      padding: 5px 9px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: background 0.15s ease, border-color 0.15s ease;
-    }
-    .reader-sel-btn:hover:not(:disabled) {
-      background: var(--bg-hover, #2a3346);
-      border-color: var(--accent-blue, #5c9ce6);
-    }
-    .reader-sel-btn:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
-    .reader-sel-btn-primary {
-      background: var(--accent-blue, #5c9ce6);
-      border-color: var(--accent-blue, #5c9ce6);
-      color: #ffffff;
-    }
-    .reader-sel-btn-primary:hover:not(:disabled) {
-      filter: brightness(1.08);
-    }
-    .reader-prompt-stats {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-    .reader-prompt-pre {
-      max-height: 240px;
-      overflow: auto;
-      padding: 10px 12px;
-      border-radius: 8px;
-      background: var(--bg-input, #11151d);
-      border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 0.78rem;
-      line-height: 1.5;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      margin: 0;
-    }
-  `;
-  document.head.appendChild(style);
-}
-
-function getStoredSetting(key, fallback, validator) {
-  try {
-    const val = localStorage.getItem(key);
-    if (val !== null && (!validator || validator(val))) return val;
-  } catch {
-    // Ignore storage access restrictions
-  }
-  return fallback;
-}
-
-function setStoredSetting(key, value) {
-  try {
-    localStorage.setItem(key, String(value));
-  } catch {
-    // Ignore storage access restrictions
-  }
-}
-
-function normalizeBooksList(payload) {
-  if (Array.isArray(payload)) return payload;
-  if (Array.isArray(payload?.books)) return payload.books;
-  if (Array.isArray(payload?.items)) return payload.items;
-  return [];
-}
-
-function normalizeChaptersList(payload) {
-  if (Array.isArray(payload)) return payload;
-  if (Array.isArray(payload?.chapters)) return payload.chapters;
-  return [];
-}
-
-function splitParagraphs(text) {
-  const normalized = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
-  if (!normalized) return [];
-  return normalized.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
-}
-
-function computeBodyWordsAndRatio(translation, hanziCount) {
-  const lines = String(translation || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  const body = lines.length > 0 && lines[0].trimStart().startsWith("## ")
-    ? lines.slice(1).join("\n").trim()
-    : lines.join("\n").trim();
-  const matches = body.match(WORD_RE);
-  const words = matches ? matches.length : 0;
-  const hc = Number(hanziCount) || 0;
-  const ratio = hc > 0 ? words / hc : 1.0;
-  return { words, ratio };
-}
-
-function extractHeadingAndBody(chapter) {
-  const index = chapter?.index ?? "";
-  const sourceTitle = String(chapter?.source_title || "").trim();
-  const raw = String(chapter?.translation || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
-  const lines = raw ? raw.split("\n") : [];
-  if (lines.length > 0) {
-    const m = lines[0].trim().match(CHAPTER_HEADING_RE);
-    if (m) {
-      return {
-        heading: m[1].trim(),
-        body: lines.slice(1).join("\n").trim(),
-      };
-    }
-  }
-  const fallbackTitle = sourceTitle ? `Chapter ${index}: ${sourceTitle}` : `Chapter ${index}`;
-  return { heading: fallbackTitle, body: raw };
-}
-
-function getChapterShortTitle(chapter) {
-  if (chapter?.en_title) return String(chapter.en_title).trim();
-  const { heading } = extractHeadingAndBody(chapter);
-  const cleaned = heading.replace(/^Chapter\s+\d+\s*[:：—–\-]?\s*/i, "").trim();
-  if (cleaned) return cleaned;
-  return String(chapter?.source_title || `Chapter ${chapter?.index ?? ""}`).trim();
-}
-
-function statusShortLabel(status) {
-  if (status === "passed_first_try") return "passed";
-  if (status === "auto_healed") return "auto-healed";
-  if (status === "flagged") return "flagged";
-  return status || "unknown";
-}
-
-function statusBadgeHtml(status) {
-  if (status === "passed_first_try") {
-    return `<span class="reader-badge reader-badge-pass">Passed 1st Try</span>`;
-  }
-  if (status === "auto_healed") {
-    return `<span class="reader-badge reader-badge-heal">Auto-Healed</span>`;
-  }
-  if (status === "flagged") {
-    return `<span class="reader-badge reader-badge-flag">Flagged</span>`;
-  }
-  return `<span class="reader-badge reader-badge-info">${escapeHtml(String(status || "Unknown"))}</span>`;
-}
-
-function ratioClassColor(ratio, hanziCount) {
-  const hc = Number(hanziCount) || 0;
-  const minRatio = hc >= 400 ? 0.58 : 0.38;
-  if (ratio < 0.38 && hc >= 100) return "#f85149";
-  if (ratio < minRatio && hc >= 100) return "#d29922";
-  return "#3fb950";
-}
-
-function prepareChapterFootnotes(body, structuredNotes) {
-  const footnotes = [];
-  const usedIds = new Set();
-
-  const allocId = (preferred = "") => {
-    const num = String(footnotes.length + 1);
-    const cand = String(preferred || "").trim();
-    let fnId = cand && /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(cand) && !usedIds.has(cand) ? cand : "";
-    if (!fnId) {
-      let suffix = footnotes.length + 1;
-      fnId = `fn-${suffix}`;
-      while (usedIds.has(fnId)) {
-        suffix += 1;
-        fnId = `fn-${suffix}`;
-      }
-    }
-    usedIds.add(fnId);
-    return { id: fnId, num };
-  };
-
-  let workingBody = String(body || "").replace(INLINE_TL_RE, (_m, rawNote) => {
-    const noteText = String(rawNote || "").trim();
-    if (!noteText) return "";
-    const { id, num } = allocId();
-    const tokenIdx = footnotes.length;
-    footnotes.push({ id, num, note: noteText, anchor_text: "" });
-    return `${TL_TOKEN_PREFIX}${tokenIdx}${TL_TOKEN_SUFFIX}`;
-  });
-
-  if (Array.isArray(structuredNotes)) {
-    for (const item of structuredNotes) {
-      if (!item || typeof item !== "object") continue;
-      const noteText = String(item.note || "").trim();
-      if (!noteText) continue;
-      const { id, num } = allocId(item.id);
-      const tokenIdx = footnotes.length;
-      const anchor = String(item.anchor_text || "").trim();
-      footnotes.push({ id, num, note: noteText, anchor_text: anchor });
-      const placeholder = `${TL_TOKEN_PREFIX}${tokenIdx}${TL_TOKEN_SUFFIX}`;
-
-      let inserted = false;
-      if (anchor) {
-        const escapedAnchor = anchor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const anchorRe = new RegExp(escapedAnchor, "i");
-        const match = anchorRe.exec(workingBody);
-        if (match) {
-          const pos = match.index + match[0].length;
-          workingBody = workingBody.slice(0, pos) + placeholder + workingBody.slice(pos);
-          inserted = true;
-        }
-      }
-      if (!inserted) {
-        workingBody = workingBody.trim() ? `${workingBody.trimEnd()}${placeholder}` : placeholder;
-      }
-    }
-  }
-
-  return { workingBody, footnotes };
-}
-
-function formatInlineMarkup(text, footnotes) {
-  let htmlText = escapeHtml(String(text || ""));
-  htmlText = htmlText.replace(BOLD_RE, "<strong>$1</strong>");
-  htmlText = htmlText.replace(ITALIC_RE, "<em>$1</em>");
-  htmlText = htmlText.replace(TL_TOKEN_RE, (_m, rawIdx) => {
-    const idx = Number(rawIdx);
-    const fn = footnotes[idx];
-    if (!fn) return "";
-    return `<button type="button" class="reader-tl-ref" data-fn-id="${escapeHtml(fn.id)}" title="${escapeHtml(fn.note)}"><sup>[${escapeHtml(fn.num)}]</sup></button>`;
-  });
-  return htmlText;
-}
-
-function isSystemLine(line) {
-  const trimmed = line.trim();
-  if (!trimmed) return false;
-  if (INLINE_TL_RE.test(trimmed)) {
-    INLINE_TL_RE.lastIndex = 0;
-    return false;
-  }
-  INLINE_TL_RE.lastIndex = 0;
-  return SYSTEM_LINE_RE.test(trimmed) || /^\[System(?:\s+[^\]]*)?\]\s*:/i.test(trimmed);
-}
-
-function renderReadingBodyHtml(body, footnotes, activeTtsIndex = -1) {
-  const blocks = splitParagraphs(body);
-  if (blocks.length === 0) {
-    return `<p class="reader-muted"><em>No translated content available for this chapter yet.</em></p>`;
-  }
-
-  const out = [];
-  let pendingSystemLines = [];
-  let pendingSysBodyPara = 1;
-  let paraIdx = 1; // 0 is reserved for chapter heading
-
-  const flushSystemBox = () => {
-    if (pendingSystemLines.length === 0) return;
-    const ttsCls = activeTtsIndex === paraIdx ? " reader-tts-active" : "";
-    out.push(`<div class="reader-system-box${ttsCls}" data-tts-para="${paraIdx}" data-body-para="${pendingSysBodyPara}" data-pane="target">`);
-    for (const sysLine of pendingSystemLines) {
-      out.push(`<p>${formatInlineMarkup(sysLine, footnotes)}</p>`);
-    }
-    out.push(`</div>`);
-    pendingSystemLines = [];
-    paraIdx += 1;
-  };
-
-  for (let blockIdx = 0; blockIdx < blocks.length; blockIdx += 1) {
-    const block = blocks[blockIdx];
-    const bodyParaNum = blockIdx + 1;
-    const subLines = block.split("\n").map((ln) => ln.trim()).filter(Boolean);
-    if (subLines.length > 0 && subLines.every((ln) => isSystemLine(ln))) {
-      if (pendingSystemLines.length === 0) {
-        pendingSysBodyPara = bodyParaNum;
-      }
-      pendingSystemLines.push(...subLines);
-      continue;
-    }
-    flushSystemBox();
-
-    if (SCENE_BREAK_RE.test(block)) {
-      out.push(`<hr class="reader-scene-break">`);
-      continue;
-    }
-
-    const renderedLines = subLines.map((ln) => formatInlineMarkup(ln, footnotes)).join("<br>");
-    const ttsCls = activeTtsIndex === paraIdx ? ` class="reader-tts-active"` : "";
-    out.push(`<p${ttsCls} data-tts-para="${paraIdx}" data-body-para="${bodyParaNum}" data-pane="target">${renderedLines}</p>`);
-    paraIdx += 1;
-  }
-  flushSystemBox();
-
-  return out.join("\n");
-}
-
-function cleanSpeechText(text) {
-  return String(text || "")
-    .replace(TL_TOKEN_RE, "")
-    .replace(INLINE_TL_RE, "")
-    .replace(BOLD_RE, "$1")
-    .replace(ITALIC_RE, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function extractSpeakableParagraphs(chapter) {
-  if (!chapter) return [];
-  const { heading, body } = extractHeadingAndBody(chapter);
-  const prep = prepareChapterFootnotes(body, chapter.tl_notes);
-  const blocks = splitParagraphs(prep.workingBody);
-  const result = [];
-  const cleanHead = cleanSpeechText(heading);
-  if (cleanHead) {
-    result.push(cleanHead);
-  } else {
-    result.push(`Chapter ${chapter.index ?? ""}`);
-  }
-
-  let pendingSystemLines = [];
-  const flushSys = () => {
-    if (pendingSystemLines.length === 0) return;
-    const joined = pendingSystemLines.map(cleanSpeechText).filter(Boolean).join(". ");
-    result.push(joined || "System notice.");
-    pendingSystemLines = [];
-  };
-
-  for (const block of blocks) {
-    const subLines = block.split("\n").map((ln) => ln.trim()).filter(Boolean);
-    if (subLines.length > 0 && subLines.every((ln) => isSystemLine(ln))) {
-      pendingSystemLines.push(...subLines);
-      continue;
-    }
-    flushSys();
-    if (SCENE_BREAK_RE.test(block)) continue;
-    const cleaned = cleanSpeechText(subLines.join(" "));
-    result.push(cleaned);
-  }
-  flushSys();
-  return result;
-}
-
-function normalizeLibraryRecord(payload, slug) {
-  const empty = { current_chapter: null, bookmarks: [], highlights: [] };
-  if (!payload || !slug) return empty;
-  let rec = null;
-
-  if (Array.isArray(payload)) {
-    rec = payload.find((item) => item?.slug === slug) || null;
-  } else if (typeof payload === "object") {
-    const list =
-      (Array.isArray(payload.books) && payload.books) ||
-      (Array.isArray(payload.items) && payload.items) ||
-      (Array.isArray(payload.entries) && payload.entries) ||
-      (Array.isArray(payload.library) && payload.library) ||
-      null;
-    if (list) {
-      rec = list.find((item) => item?.slug === slug) || null;
-    } else if (payload.books && typeof payload.books === "object") {
-      rec = payload.books[slug] || null;
-    } else if (payload.library && typeof payload.library === "object") {
-      rec = payload.library[slug] || null;
-    } else if (payload[slug] && typeof payload[slug] === "object") {
-      rec = payload[slug];
-    } else if (payload.slug === slug) {
-      rec = payload;
-    }
-  }
-
-  if (!rec || typeof rec !== "object") return empty;
-  const bookmarksRaw = Array.isArray(rec.bookmarks) ? rec.bookmarks : [];
-  const highlightsRaw = Array.isArray(rec.highlights) ? rec.highlights : [];
-
-  const bookmarks = bookmarksRaw.map((b, i) => {
-    if (typeof b === "number" || typeof b === "string") {
-      const chIdx = Number(b);
-      return { id: String(chIdx), chapter_index: chIdx, label: `Chapter ${chIdx}`, note: "" };
-    }
-    const chIdx = Number(b?.chapter_index ?? b?.chapter ?? b?.index ?? 0);
-    return {
-      id: String(b?.id ?? b?.bookmark_id ?? chIdx ?? i),
-      chapter_index: chIdx,
-      label: String(b?.label || b?.title || `Chapter ${chIdx}`),
-      note: String(b?.note || ""),
-      created_at: String(b?.created_at || ""),
-    };
-  });
-
-  const highlights = highlightsRaw.map((h, i) => ({
-    id: String(h?.id ?? h?.highlight_id ?? i),
-    chapter_index: Number(h?.chapter_index ?? h?.chapter ?? h?.index ?? 0),
-    text: String(h?.text ?? h?.quote ?? ""),
-    note: String(h?.note || ""),
-    created_at: String(h?.created_at || ""),
-  }));
-
-  return {
-    current_chapter: rec.current_chapter != null ? Number(rec.current_chapter) : null,
-    bookmarks,
-    highlights,
-  };
-}
-
-function buildFallbackDiffLines(oldText, newText) {
-  const a = String(oldText || "").replace(/\r\n/g, "\n").split("\n");
-  const b = String(newText || "").replace(/\r\n/g, "\n").split("\n");
-  const lines = [];
-  const maxLen = Math.max(a.length, b.length);
-  for (let i = 0; i < maxLen; i += 1) {
-    const al = a[i];
-    const bl = b[i];
-    if (al === bl) {
-      if (al !== undefined) lines.push(` ${al}`);
-    } else {
-      if (al !== undefined) lines.push(`-${al}`);
-      if (bl !== undefined) lines.push(`+${bl}`);
-    }
-  }
-  return lines;
-}
-
-function renderFootnotesSection(footnotes, activeFnId) {
-  if (!footnotes || footnotes.length === 0) return "";
-  return `
-    <section class="reader-footnotes-card" id="reader-footnotes-section">
-      <h3>Translator's Notes (${footnotes.length})</h3>
-      ${footnotes
-        .map((fn) => {
-          const isActive = activeFnId && activeFnId === fn.id;
-          return `
-            <div class="reader-footnote-item${isActive ? " active" : ""}" data-footnote-id="${escapeHtml(fn.id)}">
-              <strong>[${escapeHtml(fn.num)}]</strong>
-              ${fn.anchor_text ? `<em>${escapeHtml(fn.anchor_text)}</em> — ` : ""}
-              <span>${escapeHtml(fn.note)}</span>
-            </div>
-          `;
-        })
-        .join("")}
-    </section>
-  `;
-}
-
-function renderBilingualHtml(chapter, footnotes, isRtl = false) {
-  const { heading, body } = extractHeadingAndBody(chapter);
-  const cleanBody = body.replace(TL_TOKEN_RE, "");
-  const zhTitle = String(chapter?.source_title || "").trim();
-  const zhParagraphs = splitParagraphs(chapter?.raw_text || "");
-  const enParagraphs = splitParagraphs(cleanBody);
-  const rowCount = Math.max(zhParagraphs.length, enParagraphs.length);
-  const rtlAttr = isRtl ? ' dir="rtl"' : "";
-
-  const rows = [];
-  for (let i = 0; i < rowCount; i += 1) {
-    const zhPara = zhParagraphs[i] || "";
-    const enPara = enParagraphs[i] || "";
-    rows.push(`
-      <div class="reader-split-row">
-        <div class="reader-split-zh"${zhPara ? ` data-body-para="${i + 1}" data-pane="source"` : ""}>
-          <span class="reader-split-idx">${i + 1}</span>${zhPara ? escapeHtml(zhPara).replace(/\n/g, "<br>") : '<span style="opacity:0.4">—</span>'}
-        </div>
-        <div class="reader-split-en"${rtlAttr}${enPara ? ` data-body-para="${i + 1}" data-pane="target"` : ""}>
-          <span class="reader-split-idx">${i + 1}</span>${enPara ? formatInlineMarkup(enPara, footnotes).replace(/\n/g, "<br>") : '<span style="opacity:0.4">—</span>'}
-        </div>
-      </div>
-    `);
-  }
-
-  return `
-    <div class="reader-split-header">
-      <div>
-        <strong>${escapeHtml(zhTitle || `Chapter ${chapter?.index ?? ""}`)}</strong>
-        <span style="margin:0 8px;">|</span>
-        <strong>${escapeHtml(heading)}</strong>
-      </div>
-      <div>ZH: ${zhParagraphs.length} paras &nbsp;|&nbsp; EN: ${enParagraphs.length} paras</div>
-    </div>
-    ${
-      rowCount === 0
-        ? `<p><em>No raw or translated paragraphs available for side-by-side comparison.</em></p>`
-        : `<div class="reader-split-grid">${rows.join("")}</div>`
-    }
-  `;
-}
-
-function renderContextChips(label, items) {
-  if (!Array.isArray(items) || items.length === 0) return "";
-  return `
-    <div style="margin-bottom: 8px;">
-      <div style="font-size: 0.76rem; color: var(--text-secondary, #8b949e); margin-bottom: 4px;">${escapeHtml(label)}</div>
-      <div class="reader-chip-list">
-        ${items.map((item) => `<span class="reader-chip">${escapeHtml(typeof item === "string" ? item : JSON.stringify(item))}</span>`).join("")}
-      </div>
-    </div>
-  `;
-}
+import {
+  STORAGE_THEME_KEY,
+  STORAGE_FONT_SIZE_KEY,
+  STORAGE_MODE_KEY,
+  STORAGE_TTS_VOICE_KEY,
+  STORAGE_TTS_RATE_KEY,
+  STORAGE_TTS_AUTO_KEY,
+  STORAGE_FOCUS_KEY,
+  VALID_THEMES,
+  VALID_MODES,
+  RTL_LANGS,
+  TL_TOKEN_RE,
+  getStoredSetting,
+  setStoredSetting,
+  normalizeBooksList,
+  normalizeChaptersList,
+  computeBodyWordsAndRatio,
+  extractHeadingAndBody,
+  getChapterShortTitle,
+  statusShortLabel,
+  statusBadgeHtml,
+  ratioClassColor,
+  prepareChapterFootnotes,
+  renderReadingBodyHtml,
+  normalizeLibraryRecord,
+  buildFallbackDiffLines,
+  renderFootnotesSection,
+  renderBilingualHtml,
+  renderContextChips,
+} from "./reader/format.js";
+import { createTtsController } from "./reader/tts_player.js";
+import { createCollabController } from "./reader/collab_panel.js";
+import { createSelectionController } from "./reader/selection_actions.js";
 
 export async function render(container, params = {}) {
-  ensureStyles();
-
   const ttsSupported =
     typeof window !== "undefined" &&
     "speechSynthesis" in window &&
@@ -1412,17 +93,30 @@ export async function render(container, params = {}) {
     crdtPeers: [],
   };
 
-  let collabSource = null;
-  let presenceTimer = null;
-  let crdtWs = null;
-  let crdtDoc = null;
-  let crdtWsTarget = "";
-  let crdtCursorTimer = null;
-  let crdtPingTimer = null;
-  let pendingWsSaveResolve = null;
-  let pendingWsSaveReject = null;
-  let activeSelection = null;
-  let selChangeTimer = null;
+  const collab = createCollabController({
+    container,
+    state,
+    loadChapterDetail: (...args) => loadChapterDetail(...args),
+    renderUI: () => renderUI(),
+    refreshEditMetaDom: () => refreshEditMetaDom(),
+    showToast,
+  });
+  const tts = createTtsController({
+    container,
+    state,
+    getNeighbors: () => getNeighbors(),
+    loadChapterDetail: (...args) => loadChapterDetail(...args),
+    showToast,
+  });
+  const selection = createSelectionController({
+    container,
+    state,
+    getSourceLangForCalques: () => getSourceLangForCalques(),
+    getTargetLang: () => getTargetLang(),
+    renderUI: () => renderUI(),
+    openConflictModal: (payload) => collab.openConflictModal(payload),
+    showToast,
+  });
 
   function getSourceLangForCalques() {
     const raw = String(
@@ -1452,111 +146,6 @@ export async function render(container, params = {}) {
     return RTL_LANGS.has(code);
   }
 
-  function renderCollabPillHtml() {
-    const active = (state.presence || []).filter((p) => {
-      if (!p || typeof p !== "object") return false;
-      if (!state.slug) return true;
-      return !p.slug || p.slug === state.slug;
-    });
-    if (active.length === 0) {
-      return `<span id="reader-collab-pill" class="reader-collab-pill" title="Live collaboration connected"><span class="reader-collab-dot"></span><span>Solo</span></span>`;
-    }
-    const anyEditing = active.some(
-      (p) => p.editing && (p.chapter_index == null || Number(p.chapter_index) === Number(state.currentIndex))
-    );
-    const tooltip = active
-      .map((p) => {
-        const name = p.display_name || p.user_id || "User";
-        const ch = p.chapter_index != null ? `Ch ${p.chapter_index}` : "Book";
-        const mode = p.editing ? "editing" : "reading";
-        return `${name} — ${ch} (${mode})`;
-      })
-      .join("\n");
-    const summary =
-      active.length <= 2
-        ? active.map((p) => p.display_name || p.user_id || "User").join(", ")
-        : `${active.length} active`;
-    return `<span id="reader-collab-pill" class="reader-collab-pill" title="${escapeHtml(tooltip)}"><span class="reader-collab-dot${anyEditing ? " editing" : ""}"></span><span>👥 ${escapeHtml(summary)}</span></span>`;
-  }
-
-  function updateCollabPillDom() {
-    const existing = container.querySelector("#reader-collab-pill");
-    if (!existing) return;
-    const tmp = document.createElement("div");
-    tmp.innerHTML = renderCollabPillHtml();
-    const nextEl = tmp.firstElementChild;
-    if (nextEl) existing.replaceWith(nextEl);
-  }
-
-  function renderUpdateBannerHtml() {
-    const upd = state.remoteChapterUpdate;
-    if (!upd) return "";
-    return `
-      <div id="reader-update-banner" class="reader-update-banner" role="status">
-        <span>
-          <strong>Chapter ${escapeHtml(String(state.currentIndex))}</strong> was updated to
-          <strong>v${escapeHtml(String(upd.version))}</strong> by <strong>${escapeHtml(upd.editor || "another editor")}</strong>.
-        </span>
-        <div class="reader-toolbar-group">
-          <button type="button" class="reader-btn reader-btn-primary" id="reader-reload-latest-btn">Reload Latest</button>
-          <button type="button" class="reader-btn" id="reader-dismiss-update-btn">Dismiss</button>
-        </div>
-      </div>
-    `;
-  }
-
-  function updateRemoteBannerDom() {
-    const slot = container.querySelector("#reader-update-banner-slot");
-    if (!slot) return;
-    slot.innerHTML = renderUpdateBannerHtml();
-    slot.querySelector("#reader-reload-latest-btn")?.addEventListener("click", () => {
-      state.remoteChapterUpdate = null;
-      loadChapterDetail(state.currentIndex, false);
-    });
-    slot.querySelector("#reader-dismiss-update-btn")?.addEventListener("click", () => {
-      state.remoteChapterUpdate = null;
-      updateRemoteBannerDom();
-    });
-  }
-
-  function renderCrdtBarHtml() {
-    const statusMap = {
-      live: { label: "Live CRDT Sync", cls: "live" },
-      connecting: { label: "Connecting CRDT...", cls: "connecting" },
-      readonly: { label: "Live CRDT (Read-Only)", cls: "readonly" },
-      disconnected: { label: "Local Draft (CRDT Offline)", cls: "" },
-    };
-    const info = statusMap[state.crdtStatus] || statusMap.disconnected;
-    const peers = Array.isArray(state.crdtPeers) ? state.crdtPeers : [];
-    const peerHtml = peers.map((p) => {
-      const isSelf = p.site_id && p.site_id === state.crdtSiteId;
-      const name = String(p.display_name || p.user_id || "Editor") + (isSelf ? " (you)" : "");
-      const color = String(p.color || "#60a5fa");
-      const pos = Number.isFinite(Number(p.cursor_start)) && Number(p.cursor_start) >= 0
-        ? ` @${Number(p.cursor_start)}`
-        : "";
-      return `<span class="reader-peer-chip" title="${escapeHtml(name + (p.readonly ? " [read-only]" : ""))}"><span class="reader-peer-swatch" style="background:${escapeHtml(color)};"></span><span>${escapeHtml(name + pos)}</span></span>`;
-    }).join("");
-    return `
-      <div id="reader-crdt-bar" class="reader-crdt-bar">
-        <span class="reader-crdt-status">
-          <span class="reader-crdt-dot ${info.cls}"></span>
-          <span>${escapeHtml(info.label)}</span>
-        </span>
-        <div class="reader-crdt-peers">${peerHtml || `<span style="color:var(--reader-muted);">No peers in room</span>`}</div>
-      </div>
-    `;
-  }
-
-  function updateCrdtBarDom() {
-    const existing = container.querySelector("#reader-crdt-bar");
-    if (!existing) return;
-    const tmp = document.createElement("div");
-    tmp.innerHTML = renderCrdtBarHtml();
-    const nextEl = tmp.firstElementChild;
-    if (nextEl) existing.replaceWith(nextEl);
-  }
-
   function refreshEditMetaDom() {
     const { words, ratio } = computeBodyWordsAndRatio(state.draftText, state.currentChapter?.hanzi_count);
     const wordsEl = container.querySelector("#reader-edit-words");
@@ -1574,496 +163,6 @@ export async function render(container, params = {}) {
     if (resetBtn) resetBtn.disabled = !state.dirty || state.saving || state.crdtReadonly;
     const saveBtn = container.querySelector("#reader-edit-save");
     if (saveBtn) saveBtn.disabled = state.saving || state.crdtReadonly;
-  }
-
-  function disconnectCrdtWs() {
-    if (crdtCursorTimer) {
-      clearTimeout(crdtCursorTimer);
-      crdtCursorTimer = null;
-    }
-    if (crdtPingTimer) {
-      clearInterval(crdtPingTimer);
-      crdtPingTimer = null;
-    }
-    if (pendingWsSaveReject) {
-      pendingWsSaveReject(new Error("WebSocket disconnected"));
-      pendingWsSaveResolve = null;
-      pendingWsSaveReject = null;
-    }
-    if (crdtWs) {
-      try {
-        crdtWs.close(1000, "Leaving editor");
-      } catch {
-        // Ignore close error
-      }
-      crdtWs = null;
-    }
-    crdtDoc = null;
-    crdtWsTarget = "";
-    state.crdtStatus = "disconnected";
-    state.crdtSiteId = "";
-    state.crdtReadonly = false;
-    state.crdtPeers = [];
-    updateCrdtBarDom();
-  }
-
-  function sendCrdtCursorNow() {
-    if (!crdtWs || crdtWs.readyState !== WebSocket.OPEN) return;
-    const ta = container.querySelector("#reader-edit-textarea");
-    if (!ta) return;
-    try {
-      crdtWs.send(JSON.stringify({
-        type: "cursor",
-        start: Number(ta.selectionStart || 0),
-        end: Number(ta.selectionEnd || 0),
-      }));
-    } catch {
-      // Ignore send failure
-    }
-  }
-
-  function scheduleCrdtCursor() {
-    if (!crdtWs || crdtWs.readyState !== WebSocket.OPEN) return;
-    if (crdtCursorTimer) return;
-    crdtCursorTimer = setTimeout(() => {
-      crdtCursorTimer = null;
-      sendCrdtCursorNow();
-    }, 90);
-  }
-
-  function connectCrdtWs() {
-    if (state.disposed || state.viewMode !== "edit" || !state.slug || state.currentIndex == null) {
-      disconnectCrdtWs();
-      return;
-    }
-    if (typeof WebSocket === "undefined") return;
-    const target = `${state.slug}::${state.currentIndex}`;
-    if (crdtWs && crdtWsTarget === target && (crdtWs.readyState === WebSocket.OPEN || crdtWs.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-    disconnectCrdtWs();
-    crdtWsTarget = target;
-    state.crdtStatus = "connecting";
-    updateCrdtBarDom();
-
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${proto}//${window.location.host}/api/ws/collab/${encodeURIComponent(state.slug)}/${encodeURIComponent(String(state.currentIndex))}`;
-    let ws;
-    try {
-      ws = new WebSocket(wsUrl);
-    } catch {
-      state.crdtStatus = "disconnected";
-      updateCrdtBarDom();
-      return;
-    }
-    crdtWs = ws;
-
-    ws.onopen = () => {
-      if (state.disposed || crdtWs !== ws) return;
-      crdtPingTimer = setInterval(() => {
-        if (crdtWs === ws && ws.readyState === WebSocket.OPEN) {
-          try {
-            ws.send(JSON.stringify({ type: "ping" }));
-          } catch {
-            // Ignore ping error
-          }
-        }
-      }, 25000);
-    };
-
-    ws.onmessage = (ev) => {
-      if (state.disposed || crdtWs !== ws) return;
-      let msg = null;
-      try {
-        msg = JSON.parse(String(ev.data || "{}"));
-      } catch {
-        return;
-      }
-      if (!msg || typeof msg !== "object") return;
-
-      if (msg.type === "init") {
-        state.crdtSiteId = String(msg.site_id || "");
-        state.crdtEpoch = Number(msg.epoch || 1);
-        state.crdtReadonly = Boolean(msg.readonly);
-        state.crdtStatus = state.crdtReadonly ? "readonly" : "live";
-        state.crdtPeers = Array.isArray(msg.peers) ? msg.peers : [];
-        if (Number.isFinite(Number(msg.version))) {
-          state.chapterVersion = Number(msg.version);
-        }
-        crdtDoc = RGADocument.fromSnapshot(msg.snapshot || { clock: 0, nodes: [] }, state.crdtSiteId || "local");
-        const crdtText = crdtDoc.text();
-        state.draftText = crdtText;
-        state.dirty = Boolean(msg.dirty) || crdtText !== String(state.currentChapter?.translation || "");
-        const ta = container.querySelector("#reader-edit-textarea");
-        if (ta) {
-          if (ta.value !== crdtText) ta.value = crdtText;
-          ta.readOnly = state.crdtReadonly;
-        }
-        updateCrdtBarDom();
-        refreshEditMetaDom();
-      } else if (msg.type === "ops") {
-        if (!crdtDoc || Number(msg.epoch || 0) !== Number(state.crdtEpoch || 1)) return;
-        if (msg.from && msg.from === state.crdtSiteId) return;
-        const ta = container.querySelector("#reader-edit-textarea");
-        const hadFocus = Boolean(ta && document.activeElement === ta);
-        const startAnchor = ta ? crdtDoc.anchorForOffset(Number(ta.selectionStart || 0)) : null;
-        const endAnchor = ta ? crdtDoc.anchorForOffset(Number(ta.selectionEnd || 0)) : null;
-
-        crdtDoc.applyOps(Array.isArray(msg.ops) ? msg.ops : []);
-        const nextText = crdtDoc.text();
-        state.draftText = nextText;
-        state.dirty = nextText !== String(state.currentChapter?.translation || "");
-        if (ta) {
-          if (ta.value !== nextText) {
-            ta.value = nextText;
-          }
-          if (hadFocus && startAnchor && endAnchor) {
-            const nextStart = crdtDoc.offsetForAnchor(startAnchor);
-            const nextEnd = crdtDoc.offsetForAnchor(endAnchor);
-            try {
-              ta.setSelectionRange(nextStart, nextEnd);
-            } catch {
-              // Ignore selection range error
-            }
-          }
-        }
-        refreshEditMetaDom();
-      } else if (msg.type === "peer_joined" || msg.type === "peer_left") {
-        state.crdtPeers = Array.isArray(msg.peers) ? msg.peers : [];
-        updateCrdtBarDom();
-      } else if (msg.type === "peer_cursor") {
-        const sid = String(msg.site_id || "");
-        state.crdtPeers = (state.crdtPeers || []).map((p) => (
-          p.site_id === sid
-            ? { ...p, cursor_start: Number(msg.cursor_start ?? -1), cursor_end: Number(msg.cursor_end ?? -1) }
-            : p
-        ));
-        updateCrdtBarDom();
-      } else if (msg.type === "saved") {
-        const newVer = Number(msg.version || state.chapterVersion);
-        state.chapterVersion = newVer;
-        state.localSavedVersions.add(newVer);
-        state.remoteChapterUpdate = null;
-        if (state.currentChapter) {
-          state.currentChapter.translation = state.draftText;
-          state.currentChapter.version = newVer;
-        }
-        state.dirty = false;
-        refreshEditMetaDom();
-        updateRemoteBannerDom();
-        if (pendingWsSaveResolve) {
-          const resolveFn = pendingWsSaveResolve;
-          pendingWsSaveResolve = null;
-          pendingWsSaveReject = null;
-          resolveFn(msg);
-        } else {
-          showToast?.(`Saved Chapter ${state.currentIndex} v${newVer} by ${msg.editor || "collaborator"}.`, "info");
-        }
-      } else if (msg.type === "doc_reset") {
-        state.crdtEpoch = Number(msg.epoch || (state.crdtEpoch + 1));
-        if (Number.isFinite(Number(msg.version))) {
-          state.chapterVersion = Number(msg.version);
-        }
-        crdtDoc = RGADocument.fromSnapshot(msg.snapshot || { clock: 0, nodes: [] }, state.crdtSiteId || "local");
-        const nextText = crdtDoc.text();
-        state.draftText = nextText;
-        if (state.currentChapter) {
-          state.currentChapter.translation = nextText;
-          state.currentChapter.version = state.chapterVersion;
-        }
-        state.dirty = false;
-        state.remoteChapterUpdate = null;
-        const ta = container.querySelector("#reader-edit-textarea");
-        if (ta) ta.value = nextText;
-        refreshEditMetaDom();
-        updateRemoteBannerDom();
-        showToast?.(`Chapter ${state.currentIndex} reloaded to v${state.chapterVersion} by ${msg.editor || "collaborator"}.`, "info");
-      } else if (msg.type === "error") {
-        const errMsg = String(msg.error || "CRDT room error");
-        if (pendingWsSaveReject) {
-          const rejectFn = pendingWsSaveReject;
-          pendingWsSaveResolve = null;
-          pendingWsSaveReject = null;
-          rejectFn(new Error(errMsg));
-        } else {
-          showToast?.(errMsg, "warning");
-        }
-      }
-    };
-
-    ws.onclose = () => {
-      if (crdtWs !== ws) return;
-      if (crdtPingTimer) {
-        clearInterval(crdtPingTimer);
-        crdtPingTimer = null;
-      }
-      crdtWs = null;
-      crdtDoc = null;
-      crdtWsTarget = "";
-      state.crdtStatus = "disconnected";
-      state.crdtPeers = [];
-      updateCrdtBarDom();
-    };
-  }
-
-  function sendPresenceHeartbeat(leave = false) {
-    if (leave) {
-      apiPost("/api/collab/presence", { leave: true }).catch(() => {});
-      return;
-    }
-    if (state.disposed) return;
-    apiPost("/api/collab/presence", {
-      slug: state.slug || "",
-      chapter_index: state.currentIndex,
-      view: "reader",
-      editing: state.viewMode === "edit",
-    })
-      .then((res) => {
-        if (!state.disposed && Array.isArray(res?.presence)) {
-          state.presence = res.presence;
-          updateCollabPillDom();
-        }
-      })
-      .catch(() => {});
-  }
-
-  function connectCollabSse() {
-    if (typeof EventSource === "undefined") return;
-    try {
-      collabSource = new EventSource("/api/collab/events");
-      collabSource.addEventListener("presence_update", (ev) => {
-        if (state.disposed) return;
-        try {
-          const data = JSON.parse(ev.data || "{}");
-          if (Array.isArray(data?.presence)) {
-            state.presence = data.presence;
-            updateCollabPillDom();
-          }
-        } catch {
-          // Ignore malformed SSE payload
-        }
-      });
-      collabSource.addEventListener("chapter_updated", (ev) => {
-        if (state.disposed) return;
-        try {
-          const data = JSON.parse(ev.data || "{}");
-          const ver = Number(data?.version || 0);
-          if (
-            data?.slug === state.slug &&
-            Number(data?.index) === Number(state.currentIndex) &&
-            ver > Number(state.chapterVersion || 0) &&
-            !state.localSavedVersions.has(ver)
-          ) {
-            state.remoteChapterUpdate = {
-              version: ver,
-              editor: String(data?.editor || "collaborator"),
-            };
-            updateRemoteBannerDom();
-            showToast?.(
-              `Chapter ${state.currentIndex} updated to v${ver} by ${state.remoteChapterUpdate.editor}.`,
-              "info"
-            );
-          }
-        } catch {
-          // Ignore malformed SSE payload
-        }
-      });
-    } catch {
-      collabSource = null;
-    }
-  }
-
-  function loadTtsVoices() {
-    if (!state.ttsSupported) return;
-    try {
-      const voices = window.speechSynthesis.getVoices() || [];
-      const sorted = [...voices].sort((a, b) => {
-        const aEn = String(a.lang || "").toLowerCase().startsWith("en") ? 0 : 1;
-        const bEn = String(b.lang || "").toLowerCase().startsWith("en") ? 0 : 1;
-        if (aEn !== bEn) return aEn - bEn;
-        return String(a.name || "").localeCompare(String(b.name || ""));
-      });
-      state.ttsVoices = sorted;
-      if (!state.ttsVoiceUri && sorted.length > 0) {
-        const defaultEn = sorted.find((v) => String(v.lang || "").toLowerCase().startsWith("en")) || sorted[0];
-        state.ttsVoiceUri = defaultEn.voiceURI || defaultEn.name || "";
-      }
-    } catch {
-      state.ttsVoices = [];
-    }
-  }
-
-  function onVoicesChanged() {
-    loadTtsVoices();
-    if (!state.disposed && state.ttsOpen) {
-      const sel = container.querySelector("#reader-tts-voice");
-      if (sel) {
-        sel.innerHTML = renderVoiceOptionsHtml();
-      }
-    }
-  }
-
-  if (state.ttsSupported) {
-    loadTtsVoices();
-    window.speechSynthesis.addEventListener?.("voiceschanged", onVoicesChanged);
-  }
-
-  function renderVoiceOptionsHtml() {
-    if (!state.ttsVoices.length) {
-      return `<option value="">Default System Voice</option>`;
-    }
-    return state.ttsVoices
-      .map((v) => {
-        const uri = v.voiceURI || v.name;
-        const selected = uri === state.ttsVoiceUri ? "selected" : "";
-        return `<option value="${escapeHtml(uri)}" ${selected}>${escapeHtml(`${v.name} (${v.lang})`)}</option>`;
-      })
-      .join("");
-  }
-
-  function syncTtsDomHighlight() {
-    container.querySelectorAll("[data-tts-para]").forEach((el) => {
-      const idx = Number(el.getAttribute("data-tts-para"));
-      const active = state.ttsStatus !== "idle" && idx === state.ttsParaIndex;
-      el.classList.toggle("reader-tts-active", active);
-      if (active) {
-        el.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      }
-    });
-    const playBtn = container.querySelector("#reader-tts-play");
-    if (playBtn) {
-      playBtn.textContent =
-        state.ttsStatus === "playing" ? "⏸ Pause" : state.ttsStatus === "paused" ? "▶ Resume" : "▶ Play";
-    }
-    const stopBtn = container.querySelector("#reader-tts-stop");
-    if (stopBtn) {
-      stopBtn.disabled = state.ttsStatus === "idle";
-    }
-    const statusEl = container.querySelector("#reader-tts-status");
-    if (statusEl) {
-      const total = extractSpeakableParagraphs(state.currentChapter).length;
-      statusEl.textContent =
-        state.ttsStatus === "idle"
-          ? `Ready (${total} blocks)`
-          : `${state.ttsStatus === "paused" ? "Paused" : "Speaking"} ${Math.min(state.ttsParaIndex + 1, total)} / ${total}`;
-    }
-  }
-
-  function stopTts(resetIndex = true) {
-    state.ttsGen += 1;
-    if (state.ttsSupported) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore browser cancel errors
-      }
-    }
-    state.ttsStatus = "idle";
-    if (resetIndex) state.ttsParaIndex = 0;
-    syncTtsDomHighlight();
-  }
-
-  function speakParagraph(idx) {
-    if (!state.ttsSupported || state.disposed || !state.currentChapter) return;
-    const paras = extractSpeakableParagraphs(state.currentChapter);
-    if (paras.length === 0) {
-      stopTts(true);
-      return;
-    }
-
-    if (idx >= paras.length) {
-      if (state.ttsAutoChapter) {
-        const { next } = getNeighbors();
-        if (next) {
-          state.ttsGen += 1;
-          try {
-            window.speechSynthesis.cancel();
-          } catch {
-            /* ignore */
-          }
-          state.ttsParaIndex = 0;
-          state.ttsStatus = "playing";
-          loadChapterDetail(next.index, true, { keepTts: true }).then(() => {
-            if (!state.disposed && state.ttsStatus === "playing") {
-              speakParagraph(0);
-            }
-          });
-          return;
-        }
-      }
-      stopTts(true);
-      return;
-    }
-
-    const text = paras[idx];
-    if (!text) {
-      speakParagraph(idx + 1);
-      return;
-    }
-
-    state.ttsGen += 1;
-    const myGen = state.ttsGen;
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      /* ignore */
-    }
-
-    state.ttsParaIndex = idx;
-    state.ttsStatus = "playing";
-    syncTtsDomHighlight();
-
-    const utt = new window.SpeechSynthesisUtterance(text);
-    utt.rate = Math.max(0.8, Math.min(2.0, Number(state.ttsRate) || 1.0));
-    if (state.ttsVoiceUri && state.ttsVoices.length > 0) {
-      const voice = state.ttsVoices.find((v) => (v.voiceURI || v.name) === state.ttsVoiceUri);
-      if (voice) utt.voice = voice;
-    }
-
-    utt.onend = () => {
-      if (state.disposed || myGen !== state.ttsGen || state.ttsStatus !== "playing") return;
-      speakParagraph(idx + 1);
-    };
-    utt.onerror = (ev) => {
-      if (state.disposed || myGen !== state.ttsGen) return;
-      if (ev?.error === "canceled" || ev?.error === "interrupted") return;
-      state.ttsStatus = "idle";
-      syncTtsDomHighlight();
-      showToast?.(`TTS error: ${ev?.error || "playback failed"}`, "warning");
-    };
-
-    try {
-      window.speechSynthesis.speak(utt);
-    } catch (err) {
-      state.ttsStatus = "idle";
-      syncTtsDomHighlight();
-      showToast?.(`TTS failed: ${err?.message || err}`, "warning");
-    }
-  }
-
-  function toggleTtsPlayPause() {
-    if (!state.ttsSupported) return;
-    if (state.ttsStatus === "playing") {
-      try {
-        window.speechSynthesis.pause();
-        state.ttsStatus = "paused";
-      } catch {
-        stopTts(false);
-      }
-      syncTtsDomHighlight();
-      return;
-    }
-    if (state.ttsStatus === "paused") {
-      try {
-        window.speechSynthesis.resume();
-        state.ttsStatus = "playing";
-      } catch {
-        speakParagraph(state.ttsParaIndex || 0);
-      }
-      syncTtsDomHighlight();
-      return;
-    }
-    speakParagraph(state.ttsParaIndex || 0);
   }
 
   async function loadLibraryState() {
@@ -2137,7 +236,7 @@ export async function render(container, params = {}) {
   }
 
   async function loadBookChapters() {
-    disconnectCrdtWs();
+    collab.disconnectCrdtWs();
     state.chapters = [];
     state.currentChapter = null;
     state.noTranslation = false;
@@ -2196,9 +295,9 @@ export async function render(container, params = {}) {
   async function loadChapterDetail(chapterIndex, syncUrl = true, opts = {}) {
     if (!state.slug || chapterIndex === null || chapterIndex === undefined) return;
     if (!opts?.keepTts) {
-      stopTts(true);
+      tts.stopTts(true);
     }
-    disconnectCrdtWs();
+    collab.disconnectCrdtWs();
     state.loadingChapter = true;
     state.currentIndex = Number(chapterIndex);
     state.activeFnId = "";
@@ -2206,7 +305,7 @@ export async function render(container, params = {}) {
     renderUI();
 
     trackCurrentChapter(state.currentIndex);
-    sendPresenceHeartbeat(false);
+    collab.sendPresenceHeartbeat(false);
 
     if (syncUrl) {
       const targetHash = `#/reader/${encodeURIComponent(state.slug)}/${state.currentIndex}`;
@@ -2238,68 +337,10 @@ export async function render(container, params = {}) {
         state.dirty = false;
         renderUI();
         if (state.viewMode === "edit") {
-          connectCrdtWs();
+          collab.connectCrdtWs();
         }
       }
     }
-  }
-
-  function openConflictModal(conflictPayload = {}) {
-    const serverVer = Number(conflictPayload.current_version ?? 0) || "?";
-    const updatedBy = String(conflictPayload.updated_by || "another editor");
-    const updatedAt = String(conflictPayload.updated_at || "");
-    const serverText = typeof conflictPayload.current_translation === "string"
-      ? conflictPayload.current_translation
-      : "";
-
-    showModal({
-      title: `Version Conflict — Chapter ${state.currentIndex}`,
-      size: "lg",
-      bodyHtml: `
-        <div style="display:flex; flex-direction:column; gap:12px;">
-          <div style="padding:10px 12px; border-radius:8px; background:rgba(229,169,60,0.14); border:1px solid rgba(229,169,60,0.45); font-size:0.86rem;">
-            Your edit was based on <strong>v${escapeHtml(String(state.chapterVersion))}</strong>, but
-            <strong>${escapeHtml(updatedBy)}</strong> saved <strong>v${escapeHtml(String(serverVer))}</strong>${updatedAt ? ` (${escapeHtml(updatedAt)})` : ""}.
-          </div>
-          ${
-            serverText
-              ? `
-                <div>
-                  <div style="font-size:0.8rem; font-weight:600; margin-bottom:4px;">Latest Server Version Preview</div>
-                  <div class="reader-diff-pane" style="max-height:240px;">${escapeHtml(serverText)}</div>
-                </div>
-              `
-              : ""
-          }
-          <div style="display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px;">
-            <button type="button" class="reader-btn" data-modal-close="1">Cancel</button>
-            ${
-              Number.isFinite(Number(conflictPayload.current_version))
-                ? `<button type="button" class="reader-btn" id="reader-conflict-rebase-btn">Keep My Draft (Rebase to v${escapeHtml(String(conflictPayload.current_version))})</button>`
-                : ""
-            }
-            <button type="button" class="reader-btn reader-btn-primary" id="reader-conflict-reload-btn">Reload Latest Text</button>
-          </div>
-        </div>
-      `,
-      onMount: (modalEl) => {
-        modalEl.querySelector("#reader-conflict-reload-btn")?.addEventListener("click", async () => {
-          closeModal();
-          await loadChapterDetail(state.currentIndex, false);
-          showToast?.(`Reloaded latest Chapter ${state.currentIndex}.`, "info");
-        });
-        modalEl.querySelector("#reader-conflict-rebase-btn")?.addEventListener("click", () => {
-          const nextVer = Number(conflictPayload.current_version);
-          if (Number.isFinite(nextVer)) {
-            state.chapterVersion = nextVer;
-          }
-          state.remoteChapterUpdate = null;
-          closeModal();
-          renderUI();
-          showToast?.(`Rebased draft onto v${state.chapterVersion}. Click Save Translation again to overwrite.`, "warning");
-        });
-      },
-    });
   }
 
   async function handleSaveEdit() {
@@ -2310,27 +351,8 @@ export async function render(container, params = {}) {
       let merged = null;
       let newVer = state.chapterVersion;
 
-      if (crdtWs && crdtWs.readyState === WebSocket.OPEN && !state.crdtReadonly) {
-        const wsResult = await new Promise((resolve, reject) => {
-          pendingWsSaveResolve = resolve;
-          pendingWsSaveReject = reject;
-          try {
-            crdtWs.send(JSON.stringify({ type: "save", comment: "Reader live edit" }));
-          } catch (sendErr) {
-            pendingWsSaveResolve = null;
-            pendingWsSaveReject = null;
-            reject(sendErr);
-            return;
-          }
-          setTimeout(() => {
-            if (pendingWsSaveReject) {
-              const rej = pendingWsSaveReject;
-              pendingWsSaveResolve = null;
-              pendingWsSaveReject = null;
-              rej(new Error("WebSocket save timed out"));
-            }
-          }, 6000);
-        });
+      if (collab.isCrdtWritable()) {
+        const wsResult = await collab.saveViaCrdtWs();
         newVer = Number(wsResult?.version ?? state.chapterVersion);
         const detail = await apiGet(
           `/api/books/${encodeURIComponent(state.slug)}/chapters/${state.currentIndex}`
@@ -2386,7 +408,7 @@ export async function render(container, params = {}) {
           `Save conflict: Chapter ${state.currentIndex} is at v${conflictPayload.current_version ?? "?"} (updated by ${conflictPayload.updated_by || "another editor"}).`,
           "warning"
         );
-        openConflictModal(conflictPayload);
+        collab.openConflictModal(conflictPayload);
       } else {
         showToast?.(`Save failed: ${err.message || err}`, "error");
       }
@@ -2394,245 +416,6 @@ export async function render(container, params = {}) {
       state.saving = false;
       renderUI();
     }
-  }
-
-  async function openRevisionHistoryModal() {
-    if (!state.slug || state.currentIndex == null) return;
-    const slugEnc = encodeURIComponent(state.slug);
-    const chIdx = Number(state.currentIndex);
-
-    showModal({
-      title: `Revision History — Chapter ${chIdx} (Current v${state.chapterVersion})`,
-      size: "lg",
-      bodyHtml: `<div id="reader-rev-body"><span style="color:var(--text-secondary, #a4aec0);">Loading revisions...</span></div>`,
-      onMount: async (modalEl) => {
-        const bodyEl = modalEl.querySelector("#reader-rev-body");
-        if (!bodyEl) return;
-        try {
-          const res = await apiGet(`/api/books/${slugEnc}/chapters/${chIdx}/revisions?limit=50`);
-          const revisions = Array.isArray(res?.revisions) ? res.revisions : [];
-          if (revisions.length === 0) {
-            bodyEl.innerHTML = `<p style="margin:0; color:var(--text-secondary, #a4aec0);">No archived revisions yet for Chapter ${chIdx}. Save an edit to create the first snapshot.</p>`;
-            return;
-          }
-          bodyEl.innerHTML = `
-            <div class="reader-rev-list">
-              ${revisions
-                .map((rev) => {
-                  const preview = String(rev?.translation || "").slice(0, 260);
-                  return `
-                    <div class="reader-rev-item">
-                      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                          <span class="reader-badge reader-badge-info">v${escapeHtml(String(rev.version ?? "?"))}</span>
-                          <strong>${escapeHtml(rev.editor || "studio")}</strong>
-                          <span style="font-size:0.78rem; color:var(--text-secondary, #a4aec0);">${escapeHtml(rev.created_at || "")}</span>
-                          ${rev.comment ? `<span style="font-size:0.78rem; color:var(--text-secondary, #a4aec0);">— ${escapeHtml(rev.comment)}</span>` : ""}
-                        </div>
-                        <div style="display:flex; gap:6px;">
-                          <button type="button" class="reader-btn" data-rev-toggle="${escapeHtml(String(rev.id))}">View</button>
-                          <button type="button" class="reader-btn reader-btn-primary" data-rev-restore="${escapeHtml(String(rev.id))}" data-rev-ver="${escapeHtml(String(rev.version ?? ""))}">Restore</button>
-                        </div>
-                      </div>
-                      <div style="font-size:0.78rem; color:var(--text-secondary, #a4aec0); white-space:pre-wrap; overflow-wrap:anywhere;">${escapeHtml(preview)}${String(rev?.translation || "").length > 260 ? "…" : ""}</div>
-                      <div id="reader-rev-full-${escapeHtml(String(rev.id))}" style="display:none; max-height:220px; overflow-y:auto; padding:8px; border-radius:6px; background:var(--bg-surface, #171c26); border:1px solid var(--border-strong, rgba(232,236,244,0.16)); white-space:pre-wrap; overflow-wrap:anywhere; font-size:0.8rem;">${escapeHtml(rev.translation || "")}</div>
-                    </div>
-                  `;
-                })
-                .join("")}
-            </div>
-          `;
-
-          bodyEl.querySelectorAll("[data-rev-toggle]").forEach((btn) => {
-            btn.addEventListener("click", () => {
-              const revId = btn.getAttribute("data-rev-toggle");
-              const fullEl = bodyEl.querySelector(`#reader-rev-full-${CSS.escape(revId || "")}`);
-              if (!fullEl) return;
-              const open = fullEl.style.display !== "none";
-              fullEl.style.display = open ? "none" : "block";
-              btn.textContent = open ? "View" : "Hide";
-            });
-          });
-
-          bodyEl.querySelectorAll("[data-rev-restore]").forEach((btn) => {
-            btn.addEventListener("click", async () => {
-              const revId = btn.getAttribute("data-rev-restore");
-              const revVer = btn.getAttribute("data-rev-ver") || revId;
-              if (!revId) return;
-              btn.disabled = true;
-              try {
-                const restoreRes = await apiPost(
-                  `/api/books/${slugEnc}/chapters/${chIdx}/revisions/${encodeURIComponent(revId)}/restore`,
-                  {}
-                );
-                const restored = restoreRes?.chapter && typeof restoreRes.chapter === "object"
-                  ? restoreRes.chapter
-                  : restoreRes;
-                const newVer = Number(restored?.version ?? (state.chapterVersion + 1));
-                state.chapterVersion = newVer;
-                state.localSavedVersions.add(newVer);
-                state.remoteChapterUpdate = null;
-
-                state.currentChapter = {
-                  ...state.currentChapter,
-                  ...(restored || {}),
-                  version: newVer,
-                };
-                state.draftText = String(state.currentChapter?.translation || "");
-                state.dirty = false;
-                const listIdx = state.chapters.findIndex((c) => Number(c.index) === chIdx);
-                if (listIdx >= 0) {
-                  state.chapters[listIdx] = {
-                    ...state.chapters[listIdx],
-                    translation: state.currentChapter.translation,
-                  };
-                }
-                closeModal();
-                if (!state.disposed) renderUI();
-                showToast?.(`Restored revision v${revVer} as v${newVer}.`, "success");
-              } catch (err) {
-                showToast?.(`Restore failed: ${err?.message || err}`, "error");
-                btn.disabled = false;
-              }
-            });
-          });
-        } catch (err) {
-          bodyEl.innerHTML = `<span style="color:#f85149;">Failed to load revisions: ${escapeHtml(err?.message || err)}</span>`;
-        }
-      },
-    });
-  }
-
-  async function openCommentsModal() {
-    if (!state.slug || state.currentIndex == null) return;
-    const slugEnc = encodeURIComponent(state.slug);
-    const chIdx = Number(state.currentIndex);
-
-    showModal({
-      title: `Chapter Comments — Chapter ${chIdx}`,
-      size: "lg",
-      bodyHtml: `
-        <div style="display:flex; flex-direction:column; gap:12px;">
-          <form id="reader-comment-form" style="display:flex; flex-direction:column; gap:8px; padding:10px; border-radius:8px; background:var(--bg-input, #11151d); border:1px solid var(--border-strong, rgba(232,236,244,0.16));">
-            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-              <label for="reader-comment-para" style="font-size:0.82rem; font-weight:600;">Paragraph # (0 = general):</label>
-              <input id="reader-comment-para" class="reader-control" type="number" min="0" value="0" style="width:84px;" />
-            </div>
-            <textarea id="reader-comment-body" class="reader-control" rows="2" required placeholder="Add an editorial note or discussion comment..." style="width:100%; box-sizing:border-box; resize:vertical;"></textarea>
-            <div style="display:flex; justify-content:flex-end;">
-              <button type="submit" class="reader-btn reader-btn-primary" id="reader-comment-submit">Post Comment</button>
-            </div>
-          </form>
-          <div id="reader-comments-list" class="reader-comment-list">
-            <span style="color:var(--text-secondary, #a4aec0);">Loading comments...</span>
-          </div>
-        </div>
-      `,
-      onMount: (modalEl) => {
-        const listEl = modalEl.querySelector("#reader-comments-list");
-        const formEl = modalEl.querySelector("#reader-comment-form");
-        const paraInput = modalEl.querySelector("#reader-comment-para");
-        const bodyInput = modalEl.querySelector("#reader-comment-body");
-        const submitBtn = modalEl.querySelector("#reader-comment-submit");
-
-        const refreshComments = async () => {
-          if (!listEl) return;
-          try {
-            const res = await apiGet(`/api/books/${slugEnc}/chapters/${chIdx}/comments`);
-            const comments = Array.isArray(res?.comments) ? res.comments : [];
-            if (comments.length === 0) {
-              listEl.innerHTML = `<div style="color:var(--text-secondary, #a4aec0); font-size:0.84rem;">No comments on Chapter ${chIdx} yet.</div>`;
-              return;
-            }
-            listEl.innerHTML = comments
-              .map((c) => {
-                const pIdx = Number(c?.paragraph_index || 0);
-                const resolved = Boolean(c?.resolved);
-                return `
-                  <div class="reader-comment-item${resolved ? " resolved" : ""}">
-                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                        <span class="reader-badge reader-badge-info">${pIdx > 0 ? `Para ${pIdx}` : "General"}</span>
-                        <strong>${escapeHtml(c.author || "studio")}</strong>
-                        <span style="font-size:0.76rem; color:var(--text-secondary, #a4aec0);">${escapeHtml(c.created_at || "")}</span>
-                        ${resolved ? `<span class="reader-badge reader-badge-pass">Resolved</span>` : ""}
-                      </div>
-                      <div style="display:flex; gap:6px;">
-                        <button type="button" class="reader-btn" data-comment-resolve="${escapeHtml(String(c.id))}" data-comment-next="${resolved ? "0" : "1"}">${resolved ? "Reopen" : "Resolve"}</button>
-                        <button type="button" class="reader-btn" data-comment-del="${escapeHtml(String(c.id))}" style="color:#f87171;">Delete</button>
-                      </div>
-                    </div>
-                    <div style="white-space:pre-wrap; overflow-wrap:anywhere;">${escapeHtml(c.body || "")}</div>
-                  </div>
-                `;
-              })
-              .join("");
-
-            listEl.querySelectorAll("[data-comment-resolve]").forEach((btn) => {
-              btn.addEventListener("click", async () => {
-                const cid = btn.getAttribute("data-comment-resolve");
-                const nextResolved = btn.getAttribute("data-comment-next") === "1";
-                if (!cid) return;
-                btn.disabled = true;
-                try {
-                  await apiPut(`/api/books/${slugEnc}/chapters/${chIdx}/comments/${encodeURIComponent(cid)}`, {
-                    resolved: nextResolved,
-                  });
-                  await refreshComments();
-                } catch (err) {
-                  showToast?.(`Failed to update comment: ${err?.message || err}`, "error");
-                  btn.disabled = false;
-                }
-              });
-            });
-
-            listEl.querySelectorAll("[data-comment-del]").forEach((btn) => {
-              btn.addEventListener("click", async () => {
-                const cid = btn.getAttribute("data-comment-del");
-                if (!cid) return;
-                btn.disabled = true;
-                try {
-                  await apiDelete(`/api/books/${slugEnc}/chapters/${chIdx}/comments/${encodeURIComponent(cid)}`);
-                  await refreshComments();
-                  showToast?.("Comment deleted.", "success");
-                } catch (err) {
-                  showToast?.(`Failed to delete comment: ${err?.message || err}`, "error");
-                  btn.disabled = false;
-                }
-              });
-            });
-          } catch (err) {
-            listEl.innerHTML = `<span style="color:#f85149;">Failed to load comments: ${escapeHtml(err?.message || err)}</span>`;
-          }
-        };
-
-        formEl?.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const bodyText = String(bodyInput?.value || "").trim();
-          if (!bodyText) {
-            showToast?.("Comment text is required.", "warning");
-            return;
-          }
-          const paraIdx = Math.max(0, Number(paraInput?.value) || 0);
-          if (submitBtn) submitBtn.disabled = true;
-          try {
-            await apiPost(`/api/books/${slugEnc}/chapters/${chIdx}/comments`, {
-              paragraph_index: paraIdx,
-              body: bodyText,
-            });
-            if (bodyInput) bodyInput.value = "";
-            await refreshComments();
-            showToast?.("Comment posted.", "success");
-          } catch (err) {
-            showToast?.(`Failed to post comment: ${err?.message || err}`, "error");
-          } finally {
-            if (submitBtn) submitBtn.disabled = false;
-          }
-        });
-
-        refreshComments();
-      },
-    });
   }
 
   function openIllustrationsModal() {
@@ -3031,7 +814,7 @@ export async function render(container, params = {}) {
             } catch (err) {
               if (err?.status === 409) {
                 showToast?.(`Version conflict: Chapter ${chIdx} was modified by another editor.`, "warning");
-                openConflictModal(err.payload || {});
+                collab.openConflictModal(err.payload || {});
               } else {
                 showToast?.(`Save failed: ${err?.message || err}`, "error");
                 acceptBtn.disabled = false;
@@ -3068,493 +851,6 @@ export async function render(container, params = {}) {
             runBtn.disabled = false;
           }
         });
-      },
-    });
-  }
-
-  function hideSelectionPopover() {
-    activeSelection = null;
-    const pop = container.querySelector("#reader-sel-popover");
-    if (pop) {
-      pop.classList.remove("visible");
-      pop.style.left = "-9999px";
-      pop.style.top = "-9999px";
-    }
-  }
-
-  function detectReaderSelection() {
-    if (state.disposed || state.viewMode === "edit" || !state.currentChapter) return null;
-    const modalRoot = document.getElementById("modal-root");
-    if (modalRoot && !modalRoot.classList.contains("hidden")) return null;
-    const stageEl = container.querySelector(".reader-stage");
-    if (!stageEl) return null;
-    const sel = window.getSelection?.();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
-    const text = sel.toString().trim();
-    if (!text) return null;
-
-    const anchorNode = sel.anchorNode;
-    const anchorEl = anchorNode?.nodeType === 1 ? anchorNode : anchorNode?.parentElement;
-    if (!anchorEl || !stageEl.contains(anchorEl)) return null;
-    const inReaderBody = anchorEl.closest(".reader-prose") || anchorEl.closest(".reader-split-grid");
-    if (!inReaderBody) return null;
-
-    const paraEl = anchorEl.closest("[data-body-para]");
-    const paragraphIndex = paraEl ? Number(paraEl.getAttribute("data-body-para")) || 0 : 0;
-    const pane = paraEl?.getAttribute("data-pane") || "target";
-
-    let rect = null;
-    try {
-      rect = sel.getRangeAt(0).getBoundingClientRect();
-    } catch {
-      return null;
-    }
-    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
-
-    return { text, paragraphIndex, pane, rect };
-  }
-
-  function syncSelectionPopover() {
-    const info = detectReaderSelection();
-    const pop = container.querySelector("#reader-sel-popover");
-    if (!info || !pop) {
-      hideSelectionPopover();
-      return;
-    }
-    activeSelection = info;
-    state.lastSelectedText = info.text;
-
-    const retrBtn = pop.querySelector("#reader-pop-retranslate");
-    if (retrBtn) {
-      retrBtn.disabled = !(info.paragraphIndex >= 1 && String(state.currentChapter?.translation || "").trim());
-    }
-
-    pop.classList.add("visible");
-    const popRect = pop.getBoundingClientRect();
-    const vw = window.innerWidth || 1024;
-    const vh = window.innerHeight || 768;
-    const centerLeft = info.rect.left + info.rect.width / 2 - popRect.width / 2;
-    const left = Math.max(8, Math.min(vw - popRect.width - 8, centerLeft));
-    let top = info.rect.top - popRect.height - 8;
-    if (top < 8) {
-      top = Math.min(vh - popRect.height - 8, info.rect.bottom + 8);
-    }
-    pop.style.left = `${Math.round(left)}px`;
-    pop.style.top = `${Math.round(top)}px`;
-  }
-
-  function openLockBibleModal(selectedText, pane = "target") {
-    if (!state.slug) return;
-    const slugEnc = encodeURIComponent(state.slug);
-    const trimmed = String(selectedText || "").trim();
-    const looksNonLatin = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(trimmed);
-    const isSource = pane === "source" || (pane !== "target" && looksNonLatin) || looksNonLatin;
-
-    showModal({
-      title: "Lock Term in Story Bible",
-      bodyHtml: `
-        <form id="reader-bible-lock-form" style="display:flex; flex-direction:column; gap:11px;">
-          <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
-            <div>
-              <label for="rbl-kind" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Entry Type</label>
-              <select id="rbl-kind" class="reader-control" style="width:100%;">
-                <option value="lore">Lore Term</option>
-                <option value="character">Character</option>
-              </select>
-            </div>
-            <div id="rbl-topic-wrap">
-              <label for="rbl-topic" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Topic</label>
-              <input id="rbl-topic" class="reader-control" type="text" value="lore" style="width:100%; box-sizing:border-box;" placeholder="cultivation, location, artifact..." />
-            </div>
-            <div id="rbl-gender-wrap" style="display:none;">
-              <label for="rbl-gender" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Gender</label>
-              <select id="rbl-gender" class="reader-control" style="width:100%;">
-                <option value="unknown">unknown</option>
-                <option value="male">male</option>
-                <option value="female">female</option>
-                <option value="neutral">neutral</option>
-              </select>
-            </div>
-          </div>
-          <div>
-            <label for="rbl-zh" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Source Term *</label>
-            <input id="rbl-zh" class="reader-control" type="text" required value="${escapeHtml(isSource ? trimmed : "")}" style="width:100%; box-sizing:border-box;" placeholder="Original source term..." />
-          </div>
-          <div>
-            <label for="rbl-en" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Canonical English *</label>
-            <input id="rbl-en" class="reader-control" type="text" required value="${escapeHtml(isSource ? "" : trimmed)}" style="width:100%; box-sizing:border-box;" placeholder="Locked English rendering..." />
-          </div>
-          <div id="rbl-note-wrap">
-            <label for="rbl-note" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Usage Note (optional)</label>
-            <input id="rbl-note" class="reader-control" type="text" style="width:100%; box-sizing:border-box;" placeholder="Context or usage rule..." />
-          </div>
-          <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.84rem; cursor:pointer;">
-            <input type="checkbox" id="rbl-strict" checked />
-            <span>Strict QA lock (require exact match in QA checks)</span>
-          </label>
-          <div style="display:flex; justify-content:flex-end; gap:8px;">
-            <button type="button" class="reader-btn" data-modal-close="1">Cancel</button>
-            <button type="submit" class="reader-btn reader-btn-primary" id="rbl-submit">Save to Bible</button>
-          </div>
-        </form>
-      `,
-      onMount: (modalEl) => {
-        const kindSel = modalEl.querySelector("#rbl-kind");
-        const topicWrap = modalEl.querySelector("#rbl-topic-wrap");
-        const genderWrap = modalEl.querySelector("#rbl-gender-wrap");
-        const noteWrap = modalEl.querySelector("#rbl-note-wrap");
-        const zhEl = modalEl.querySelector("#rbl-zh");
-        const enEl = modalEl.querySelector("#rbl-en");
-        const topicEl = modalEl.querySelector("#rbl-topic");
-        const genderEl = modalEl.querySelector("#rbl-gender");
-        const noteEl = modalEl.querySelector("#rbl-note");
-        const strictEl = modalEl.querySelector("#rbl-strict");
-        const submitBtn = modalEl.querySelector("#rbl-submit");
-
-        if (isSource) enEl?.focus();
-        else zhEl?.focus();
-
-        kindSel?.addEventListener("change", () => {
-          const isChar = kindSel.value === "character";
-          if (topicWrap) topicWrap.style.display = isChar ? "none" : "block";
-          if (genderWrap) genderWrap.style.display = isChar ? "block" : "none";
-          if (noteWrap) noteWrap.style.display = isChar ? "none" : "block";
-        });
-
-        modalEl.querySelector("#reader-bible-lock-form")?.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const zh = String(zhEl?.value || "").trim();
-          const en = String(enEl?.value || "").trim();
-          const strict = Boolean(strictEl?.checked);
-          if (!zh || !en) {
-            showToast?.("Both source term and English term are required.", "warning");
-            return;
-          }
-          if (submitBtn) submitBtn.disabled = true;
-          try {
-            if (kindSel?.value === "character") {
-              await apiPost(`/api/books/${slugEnc}/bible/characters`, {
-                zh,
-                en,
-                gender: genderEl?.value || "unknown",
-                strict,
-              });
-            } else {
-              const topic = String(topicEl?.value || "lore").trim() || "lore";
-              const usageNote = String(noteEl?.value || "").trim();
-              await apiPost(`/api/books/${slugEnc}/bible/lore`, {
-                topic,
-                zh,
-                en,
-                usage_note: usageNote,
-                strict,
-              });
-            }
-            closeModal();
-            showToast?.(`Locked "${zh} → ${en}" in Story Bible.`, "success");
-          } catch (err) {
-            showToast?.(`Failed to save to Bible: ${err?.message || err}`, "error");
-            if (submitBtn) submitBtn.disabled = false;
-          }
-        });
-      },
-    });
-  }
-
-  function openAddCalqueModal(selectedText, pane = "target") {
-    const trimmed = String(selectedText || "").trim();
-    const looksNonLatin = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(trimmed);
-    const isSource = pane === "source" || looksNonLatin;
-    const defaultLang = getSourceLangForCalques();
-
-    showModal({
-      title: "Add Idiom / Calque Guidance",
-      bodyHtml: `
-        <form id="reader-calque-form" style="display:flex; flex-direction:column; gap:11px;">
-          <div>
-            <label for="rcq-lang" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Source Language</label>
-            <select id="rcq-lang" class="reader-control" style="width:100%;">
-              <option value="zh" ${defaultLang === "zh" ? "selected" : ""}>Chinese (zh)</option>
-              <option value="ja" ${defaultLang === "ja" ? "selected" : ""}>Japanese (ja)</option>
-              <option value="ko" ${defaultLang === "ko" ? "selected" : ""}>Korean (ko)</option>
-            </select>
-          </div>
-          <div>
-            <label for="rcq-term" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Source Phrase *</label>
-            <input id="rcq-term" class="reader-control" type="text" required value="${escapeHtml(isSource ? trimmed : "")}" style="width:100%; box-sizing:border-box;" placeholder="Idiom or literal calque in source language..." />
-          </div>
-          <div>
-            <label for="rcq-guide" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Natural Localization Guidance *</label>
-            <input id="rcq-guide" class="reader-control" type="text" required value="${escapeHtml(isSource ? "" : trimmed)}" style="width:100%; box-sizing:border-box;" placeholder="How to render naturally in English..." />
-          </div>
-          <div style="display:flex; justify-content:flex-end; gap:8px;">
-            <button type="button" class="reader-btn" data-modal-close="1">Cancel</button>
-            <button type="submit" class="reader-btn reader-btn-primary" id="rcq-submit">Save Calque</button>
-          </div>
-        </form>
-      `,
-      onMount: (modalEl) => {
-        const langSel = modalEl.querySelector("#rcq-lang");
-        const termEl = modalEl.querySelector("#rcq-term");
-        const guideEl = modalEl.querySelector("#rcq-guide");
-        const submitBtn = modalEl.querySelector("#rcq-submit");
-
-        if (isSource) guideEl?.focus();
-        else termEl?.focus();
-
-        modalEl.querySelector("#reader-calque-form")?.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const lang = String(langSel?.value || "zh");
-          const term = String(termEl?.value || "").trim();
-          const guidance = String(guideEl?.value || "").trim();
-          if (!term || !guidance) {
-            showToast?.("Both source phrase and guidance are required.", "warning");
-            return;
-          }
-          if (submitBtn) submitBtn.disabled = true;
-          try {
-            const current = await apiGet(`/api/calques?lang=${encodeURIComponent(lang)}`);
-            const nextCalques = {
-              ...(current?.calques && typeof current.calques === "object" ? current.calques : {}),
-              [term]: guidance,
-            };
-            await apiPut(`/api/calques?lang=${encodeURIComponent(lang)}`, {
-              lang,
-              calques: nextCalques,
-            });
-            closeModal();
-            showToast?.(`Saved calque "${term}" (${lang}).`, "success");
-          } catch (err) {
-            showToast?.(`Failed to save calque: ${err?.message || err}`, "error");
-            if (submitBtn) submitBtn.disabled = false;
-          }
-        });
-      },
-    });
-  }
-
-  function openParagraphRetranslateModal(paragraphIndex) {
-    if (!state.slug || !state.currentChapter || !paragraphIndex) return;
-    const chIdx = Number(state.currentIndex);
-    const slugEnc = encodeURIComponent(state.slug);
-    let latestResult = null;
-
-    showModal({
-      title: `Re-translate Paragraph ${paragraphIndex} — Chapter ${chIdx}`,
-      size: "lg",
-      bodyHtml: `
-        <div style="display:flex; flex-direction:column; gap:12px;">
-          <div style="display:grid; grid-template-columns:180px 1fr auto; gap:8px; align-items:end;">
-            <div>
-              <label for="rp-provider" style="display:block; font-size:0.78rem; font-weight:600; margin-bottom:4px;">Provider</label>
-              <select id="rp-provider" class="reader-control" style="width:100%;">
-                <option value="anthropic">anthropic</option>
-                <option value="gemini">gemini</option>
-                <option value="deepseek">deepseek</option>
-                <option value="openrouter">openrouter</option>
-                <option value="local">local</option>
-              </select>
-            </div>
-            <div>
-              <label for="rp-instruction" style="display:block; font-size:0.78rem; font-weight:600; margin-bottom:4px;">Custom Instruction (optional)</label>
-              <input id="rp-instruction" class="reader-control" type="text" style="width:100%; box-sizing:border-box;" placeholder="e.g. Make dialogue punchier, keep exact tone..." />
-            </div>
-            <button type="button" class="reader-btn" id="rp-retry-btn">Retry</button>
-          </div>
-          <div id="rp-status" style="font-size:0.82rem; color:var(--text-secondary, #a4aec0);">Re-translating paragraph ${paragraphIndex}...</div>
-          <div id="rp-diff-slot"></div>
-        </div>
-      `,
-      onMount: (modalEl) => {
-        const provSel = modalEl.querySelector("#rp-provider");
-        const instrEl = modalEl.querySelector("#rp-instruction");
-        const retryBtn = modalEl.querySelector("#rp-retry-btn");
-        const statusEl = modalEl.querySelector("#rp-status");
-        const diffSlot = modalEl.querySelector("#rp-diff-slot");
-
-        const runParagraphPreview = async () => {
-          if (retryBtn) retryBtn.disabled = true;
-          if (statusEl) statusEl.textContent = `Re-translating paragraph ${paragraphIndex}...`;
-          if (diffSlot) diffSlot.innerHTML = "";
-          try {
-            const payload = {
-              paragraph_index: paragraphIndex,
-              provider: provSel?.value || "anthropic",
-              custom_instruction: String(instrEl?.value || "").trim(),
-            };
-            latestResult = await apiPost(
-              `/api/books/${slugEnc}/chapters/${chIdx}/retranslate-paragraph`,
-              payload
-            );
-            const costUsd = Number(latestResult?.estimated_cost_usd ?? 0);
-            const toks = latestResult?.tokens || {};
-            if (statusEl) {
-              statusEl.textContent = `Preview ready (${formatNumber(toks.input || 0)} in / ${formatNumber(toks.output || 0)} out · ${formatUsd(costUsd)}).`;
-            }
-            if (diffSlot) {
-              diffSlot.innerHTML = `
-                <div class="reader-diff-split">
-                  <div>
-                    <div style="font-size:0.76rem; color:var(--text-secondary, #a4aec0); margin-bottom:4px;">Before (Paragraph ${paragraphIndex})</div>
-                    <div class="reader-diff-pane">${escapeHtml(latestResult?.before_paragraph || "")}</div>
-                  </div>
-                  <div>
-                    <div style="font-size:0.76rem; color:var(--text-secondary, #a4aec0); margin-bottom:4px;">After (Proposed)</div>
-                    <div class="reader-diff-pane" style="border-color:rgba(63,185,122,0.45);">${escapeHtml(latestResult?.after_paragraph || "")}</div>
-                  </div>
-                </div>
-                <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
-                  <button type="button" class="reader-btn" data-modal-close="1">Cancel</button>
-                  <button type="button" class="reader-btn reader-btn-primary" id="rp-apply-btn">Apply</button>
-                </div>
-              `;
-              diffSlot.querySelector("[data-modal-close]")?.addEventListener("click", () => closeModal());
-              const applyBtn = diffSlot.querySelector("#rp-apply-btn");
-              applyBtn?.addEventListener("click", async () => {
-                const nextFull = String(latestResult?.after_full_text || "").trim();
-                if (!nextFull) {
-                  showToast?.("Updated chapter text is empty.", "warning");
-                  return;
-                }
-                applyBtn.disabled = true;
-                try {
-                  const saved = await apiPut(
-                    `/api/books/${slugEnc}/chapters/${chIdx}`,
-                    {
-                      translation: nextFull,
-                      expected_version: state.chapterVersion,
-                      comment: `Paragraph ${paragraphIndex} re-translate`,
-                    }
-                  );
-                  const updated = saved?.chapter && typeof saved.chapter === "object" ? saved.chapter : saved;
-                  const newVer = Number(saved?.version ?? updated?.version ?? (state.chapterVersion + 1));
-                  state.chapterVersion = newVer;
-                  state.localSavedVersions.add(newVer);
-                  state.remoteChapterUpdate = null;
-
-                  const merged = {
-                    ...state.currentChapter,
-                    ...(updated && typeof updated === "object" ? updated : {}),
-                    translation: updated?.translation ?? nextFull,
-                    version: newVer,
-                  };
-                  state.currentChapter = merged;
-                  state.draftText = String(merged.translation || "");
-                  state.dirty = false;
-                  const listIdx = state.chapters.findIndex((c) => Number(c.index) === chIdx);
-                  if (listIdx >= 0) {
-                    state.chapters[listIdx] = {
-                      ...state.chapters[listIdx],
-                      qa_status: merged.qa_status,
-                      qa_issues: merged.qa_issues,
-                      completeness_ratio: merged.completeness_ratio,
-                      english_word_count: merged.english_word_count,
-                      translation: merged.translation,
-                    };
-                  }
-                  closeModal();
-                  if (!state.disposed) renderUI();
-                  showToast?.(`Applied Paragraph ${paragraphIndex} update (v${newVer}).`, "success");
-                } catch (err) {
-                  if (err?.status === 409) {
-                    showToast?.(`Version conflict on Chapter ${chIdx}.`, "warning");
-                    openConflictModal(err.payload || {});
-                  } else {
-                    showToast?.(`Apply failed: ${err?.message || err}`, "error");
-                    applyBtn.disabled = false;
-                  }
-                }
-              });
-            }
-          } catch (err) {
-            if (statusEl) statusEl.textContent = `Error: ${err?.message || err}`;
-            showToast?.(`Paragraph re-translate failed: ${err?.message || err}`, "error");
-          } finally {
-            if (retryBtn) retryBtn.disabled = false;
-          }
-        };
-
-        retryBtn?.addEventListener("click", runParagraphPreview);
-        runParagraphPreview();
-      },
-    });
-  }
-
-  async function openInspectPromptModal() {
-    if (!state.slug || state.currentIndex == null) return;
-    const slugEnc = encodeURIComponent(state.slug);
-    const chIdx = Number(state.currentIndex);
-    const targetLang = getTargetLang() || "en";
-
-    showModal({
-      title: `Inspect Prompt — Chapter ${chIdx}`,
-      size: "lg",
-      bodyHtml: `<div id="reader-prompt-body" style="color:var(--text-secondary, #a4aec0); font-size:0.86rem;">Building rendered prompt preview (zero API cost)...</div>`,
-      onMount: async (modalEl) => {
-        const bodyEl = modalEl.querySelector("#reader-prompt-body");
-        if (!bodyEl) return;
-        try {
-          const data = await apiGet(
-            `/api/books/${slugEnc}/chapters/${chIdx}/prompt-preview?target_lang=${encodeURIComponent(targetLang)}`
-          );
-          const stats = data?.stats || {};
-          const sysInst = String(data?.system_instruction || "");
-          const userPrompt = String(data?.user_prompt || "");
-          const combinedText = `=== SYSTEM INSTRUCTION ===\n${sysInst}\n\n=== USER PROMPT ===\n${userPrompt}`;
-
-          bodyEl.innerHTML = `
-            <div style="display:flex; flex-direction:column; gap:12px; color:var(--text-primary, #e8ecf4);">
-              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                <div class="reader-prompt-stats">
-                  <span class="reader-chip">~${formatNumber(stats.approx_tokens || 0)} tokens</span>
-                  <span class="reader-chip">Characters: ${formatNumber(stats.characters || 0)}</span>
-                  <span class="reader-chip">Hierarchies: ${formatNumber(stats.hierarchies || 0)}</span>
-                  <span class="reader-chip">Lore: ${formatNumber(stats.lore_entries || 0)}</span>
-                  <span class="reader-chip">Calques: ${formatNumber(stats.calques || 0)}</span>
-                  <span class="reader-chip">Prev Recap: ${stats.has_prev_recap ? "Yes" : "No"}</span>
-                  <span class="reader-chip">Lookahead: ${
-                    stats.has_next_lookahead
-                      ? `${formatNumber(stats.lookahead_pct ?? 10)}% (${formatNumber(stats.lookahead_chars || 0)} chars)`
-                      : Number(stats.lookahead_pct) === 0
-                        ? "Off (0%)"
-                        : "None"
-                  }</span>
-                </div>
-                <button type="button" class="reader-btn reader-btn-primary" id="reader-prompt-copy-btn">Copy Full Prompt</button>
-              </div>
-              <div>
-                <div style="font-size:0.78rem; font-weight:700; text-transform:uppercase; color:var(--text-secondary, #a4aec0); margin-bottom:4px;">System Instruction</div>
-                <pre class="reader-prompt-pre">${escapeHtml(sysInst)}</pre>
-              </div>
-              <div>
-                <div style="font-size:0.78rem; font-weight:700; text-transform:uppercase; color:var(--text-secondary, #a4aec0); margin-bottom:4px;">Rendered Chapter Prompt</div>
-                <pre class="reader-prompt-pre" style="max-height:320px;">${escapeHtml(userPrompt)}</pre>
-              </div>
-            </div>
-          `;
-
-          bodyEl.querySelector("#reader-prompt-copy-btn")?.addEventListener("click", async () => {
-            try {
-              if (navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(combinedText);
-              } else {
-                const ta = document.createElement("textarea");
-                ta.value = combinedText;
-                ta.style.position = "fixed";
-                ta.style.opacity = "0";
-                document.body.appendChild(ta);
-                ta.select();
-                document.execCommand("copy");
-                ta.remove();
-              }
-              showToast?.("Prompt copied to clipboard.", "success");
-            } catch (err) {
-              showToast?.(`Copy failed: ${err?.message || err}`, "error");
-            }
-          });
-        } catch (err) {
-          bodyEl.innerHTML = `<span style="color:#f85149;">Failed to load prompt preview: ${escapeHtml(err?.message || err)}</span>`;
-        }
       },
     });
   }
@@ -4022,7 +1318,7 @@ export async function render(container, params = {}) {
                 <span>Ratio: <strong id="reader-edit-ratio" style="color:${ratioColor};">${ratio.toFixed(3)}</strong></span>
               </div>
             </div>
-            ${renderCrdtBarHtml()}
+            ${collab.renderCrdtBarHtml()}
             <textarea id="reader-edit-textarea" class="reader-edit-textarea"${rtlAttr}${state.crdtReadonly ? " readonly" : ""} spellcheck="true">${escapeHtml(state.draftText)}</textarea>
             <div style="display:flex; justify-content:flex-end; gap:8px;">
               <button type="button" class="reader-btn" id="reader-edit-history-btn">History</button>
@@ -4033,48 +1329,6 @@ export async function render(container, params = {}) {
             </div>
           </div>
         </div>
-      </div>
-    `;
-  }
-
-  function renderTtsBar() {
-    if (!state.ttsOpen) return "";
-    if (!state.ttsSupported) {
-      return `
-        <div class="reader-tts-bar" role="region" aria-label="Audiobook Read-Aloud">
-          <strong>Audiobook Read-Aloud:</strong>
-          <span style="color:var(--text-secondary, #a4aec0);">Web Speech API (<code>window.speechSynthesis</code>) is not supported in this browser.</span>
-        </div>
-      `;
-    }
-    const totalBlocks = state.currentChapter ? extractSpeakableParagraphs(state.currentChapter).length : 0;
-    const playLabel =
-      state.ttsStatus === "playing" ? "⏸ Pause" : state.ttsStatus === "paused" ? "▶ Resume" : "▶ Play";
-    const statusText =
-      state.ttsStatus === "idle"
-        ? `Ready (${totalBlocks} blocks)`
-        : `${state.ttsStatus === "paused" ? "Paused" : "Speaking"} ${Math.min(state.ttsParaIndex + 1, totalBlocks)} / ${totalBlocks}`;
-
-    return `
-      <div class="reader-tts-bar" role="region" aria-label="Audiobook Read-Aloud">
-        <button type="button" id="reader-tts-play" class="reader-btn reader-btn-primary" ${!state.currentChapter ? "disabled" : ""}>${playLabel}</button>
-        <button type="button" id="reader-tts-stop" class="reader-btn" ${state.ttsStatus === "idle" ? "disabled" : ""}>■ Stop</button>
-        <label style="display:inline-flex; align-items:center; gap:6px;">
-          <span>Voice</span>
-          <select id="reader-tts-voice" class="reader-control" style="max-width:220px;">
-            ${renderVoiceOptionsHtml()}
-          </select>
-        </label>
-        <label class="reader-font-wrap" title="Speech Speed">
-          <span>Speed</span>
-          <input id="reader-tts-rate" type="range" min="0.8" max="2.0" step="0.1" value="${state.ttsRate}" />
-          <span id="reader-tts-rate-val">${Number(state.ttsRate).toFixed(1)}x</span>
-        </label>
-        <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
-          <input id="reader-tts-auto" type="checkbox" ${state.ttsAutoChapter ? "checked" : ""} />
-          <span>Auto-next chapter</span>
-        </label>
-        <span id="reader-tts-status" style="margin-left:auto; color:var(--text-secondary, #a4aec0);">${escapeHtml(statusText)}</span>
       </div>
     `;
   }
@@ -4163,7 +1417,7 @@ export async function render(container, params = {}) {
           <div class="reader-toolbar-spacer"></div>
 
           <div class="reader-toolbar-group">
-            ${renderCollabPillHtml()}
+            ${collab.renderCollabPillHtml()}
             <button type="button" id="reader-focus-btn" class="reader-btn ${state.focusMode ? "reader-btn-primary" : ""}" title="Hide or show the side inspector panel">
               ${state.focusMode ? "Show Inspector" : "Focus Mode"}
             </button>
@@ -4206,8 +1460,8 @@ export async function render(container, params = {}) {
           </div>
         </div>
 
-        ${renderTtsBar()}
-        <div id="reader-update-banner-slot">${renderUpdateBannerHtml()}</div>
+        ${tts.renderTtsBar()}
+        <div id="reader-update-banner-slot">${collab.renderUpdateBannerHtml()}</div>
 
         ${
           !state.slug
@@ -4243,7 +1497,7 @@ export async function render(container, params = {}) {
       </div>
     `;
 
-    hideSelectionPopover();
+    selection.hideSelectionPopover();
     bindEvents();
   }
 
@@ -4312,11 +1566,11 @@ export async function render(container, params = {}) {
         state.viewMode = mode;
         setStoredSetting(STORAGE_MODE_KEY, mode);
         renderUI();
-        sendPresenceHeartbeat(false);
+        collab.sendPresenceHeartbeat(false);
         if (mode === "edit") {
-          connectCrdtWs();
+          collab.connectCrdtWs();
         } else {
-          disconnectCrdtWs();
+          collab.disconnectCrdtWs();
         }
       });
     });
@@ -4347,13 +1601,13 @@ export async function render(container, params = {}) {
       state.ttsOpen = !state.ttsOpen;
       renderUI();
     });
-    container.querySelector("#reader-tts-play")?.addEventListener("click", toggleTtsPlayPause);
-    container.querySelector("#reader-tts-stop")?.addEventListener("click", () => stopTts(true));
+    container.querySelector("#reader-tts-play")?.addEventListener("click", tts.toggleTtsPlayPause);
+    container.querySelector("#reader-tts-stop")?.addEventListener("click", () => tts.stopTts(true));
     container.querySelector("#reader-tts-voice")?.addEventListener("change", (e) => {
       state.ttsVoiceUri = e.target.value;
       setStoredSetting(STORAGE_TTS_VOICE_KEY, state.ttsVoiceUri);
       if (state.ttsStatus === "playing") {
-        speakParagraph(state.ttsParaIndex);
+        tts.speakParagraph(state.ttsParaIndex);
       }
     });
     container.querySelector("#reader-tts-rate")?.addEventListener("input", (e) => {
@@ -4363,7 +1617,7 @@ export async function render(container, params = {}) {
       const lbl = container.querySelector("#reader-tts-rate-val");
       if (lbl) lbl.textContent = `${rate.toFixed(1)}x`;
       if (state.ttsStatus === "playing") {
-        speakParagraph(state.ttsParaIndex);
+        tts.speakParagraph(state.ttsParaIndex);
       }
     });
     container.querySelector("#reader-tts-auto")?.addEventListener("change", (e) => {
@@ -4376,7 +1630,7 @@ export async function render(container, params = {}) {
     const captureSelection = () => {
       const sel = window.getSelection?.()?.toString().trim() || "";
       if (sel) state.lastSelectedText = sel;
-      setTimeout(syncSelectionPopover, 0);
+      setTimeout(selection.syncSelectionPopover, 0);
     };
     stageEl?.addEventListener("mouseup", captureSelection);
     stageEl?.addEventListener("keyup", captureSelection);
@@ -4386,20 +1640,20 @@ export async function render(container, params = {}) {
       e.preventDefault();
     });
     selPopover?.querySelector("#reader-pop-bible")?.addEventListener("click", () => {
-      const info = activeSelection || detectReaderSelection();
-      hideSelectionPopover();
-      if (info?.text) openLockBibleModal(info.text, info.pane);
+      const info = selection.getActiveSelection() || selection.detectReaderSelection();
+      selection.hideSelectionPopover();
+      if (info?.text) selection.openLockBibleModal(info.text, info.pane);
     });
     selPopover?.querySelector("#reader-pop-calque")?.addEventListener("click", () => {
-      const info = activeSelection || detectReaderSelection();
-      hideSelectionPopover();
-      if (info?.text) openAddCalqueModal(info.text, info.pane);
+      const info = selection.getActiveSelection() || selection.detectReaderSelection();
+      selection.hideSelectionPopover();
+      if (info?.text) selection.openAddCalqueModal(info.text, info.pane);
     });
     selPopover?.querySelector("#reader-pop-retranslate")?.addEventListener("click", () => {
-      const info = activeSelection || detectReaderSelection();
-      hideSelectionPopover();
+      const info = selection.getActiveSelection() || selection.detectReaderSelection();
+      selection.hideSelectionPopover();
       if (info?.paragraphIndex >= 1) {
-        openParagraphRetranslateModal(info.paragraphIndex);
+        selection.openParagraphRetranslateModal(info.paragraphIndex);
       } else {
         showToast?.("Select text inside a translated paragraph to re-translate.", "warning");
       }
@@ -4439,11 +1693,11 @@ export async function render(container, params = {}) {
     });
 
     container.querySelector("#reader-ai-btn")?.addEventListener("click", openAiWorkbenchModal);
-    container.querySelector("#reader-inspect-prompt-btn")?.addEventListener("click", openInspectPromptModal);
+    container.querySelector("#reader-inspect-prompt-btn")?.addEventListener("click", selection.openInspectPromptModal);
     container.querySelector("#reader-inspector-ai-btn")?.addEventListener("click", openAiWorkbenchModal);
-    container.querySelector("#reader-history-btn")?.addEventListener("click", openRevisionHistoryModal);
-    container.querySelector("#reader-edit-history-btn")?.addEventListener("click", openRevisionHistoryModal);
-    container.querySelector("#reader-comments-btn")?.addEventListener("click", openCommentsModal);
+    container.querySelector("#reader-history-btn")?.addEventListener("click", collab.openRevisionHistoryModal);
+    container.querySelector("#reader-edit-history-btn")?.addEventListener("click", collab.openRevisionHistoryModal);
+    container.querySelector("#reader-comments-btn")?.addEventListener("click", collab.openCommentsModal);
     container.querySelector("#reader-illustrations-btn")?.addEventListener("click", openIllustrationsModal);
     container.querySelector("#reader-reload-latest-btn")?.addEventListener("click", () => {
       state.remoteChapterUpdate = null;
@@ -4451,7 +1705,7 @@ export async function render(container, params = {}) {
     });
     container.querySelector("#reader-dismiss-update-btn")?.addEventListener("click", () => {
       state.remoteChapterUpdate = null;
-      updateRemoteBannerDom();
+      collab.updateRemoteBannerDom();
     });
     container.querySelector("#reader-replace-btn")?.addEventListener("click", openBookReplaceModal);
     container.querySelector("#reader-audiobook-btn")?.addEventListener("click", () => {
@@ -4484,21 +1738,13 @@ export async function render(container, params = {}) {
         const nextVal = e.target.value;
         state.draftText = nextVal;
         state.dirty = state.draftText !== String(state.currentChapter?.translation || "");
-        if (crdtDoc && crdtWs && crdtWs.readyState === WebSocket.OPEN && !state.crdtReadonly) {
-          const ops = crdtDoc.diffAndApply(nextVal);
-          if (ops.length > 0) {
-            try {
-              crdtWs.send(JSON.stringify({ type: "ops", epoch: state.crdtEpoch, ops }));
-            } catch {
-              // Ignore WS send failure
-            }
-          }
-          scheduleCrdtCursor();
+        if (collab.sendCrdtOpsForText(nextVal)) {
+          collab.scheduleCrdtCursor();
         }
         refreshEditMetaDom();
       });
       ["keyup", "click", "select"].forEach((evName) => {
-        editTextarea.addEventListener(evName, scheduleCrdtCursor);
+        editTextarea.addEventListener(evName, collab.scheduleCrdtCursor);
       });
     }
 
@@ -4506,16 +1752,7 @@ export async function render(container, params = {}) {
       const origText = String(state.currentChapter?.translation || "");
       state.draftText = origText;
       state.dirty = false;
-      if (crdtDoc && crdtWs && crdtWs.readyState === WebSocket.OPEN && !state.crdtReadonly) {
-        const ops = crdtDoc.diffAndApply(origText);
-        if (ops.length > 0) {
-          try {
-            crdtWs.send(JSON.stringify({ type: "ops", epoch: state.crdtEpoch, ops }));
-          } catch {
-            // Ignore WS send failure
-          }
-        }
-      }
+      collab.sendCrdtOpsForText(origText);
       renderUI();
     });
 
@@ -4523,8 +1760,8 @@ export async function render(container, params = {}) {
   }
 
   function onKeyDown(e) {
-    if (e.key === "Escape" && activeSelection) {
-      hideSelectionPopover();
+    if (e.key === "Escape" && selection.getActiveSelection()) {
+      selection.hideSelectionPopover();
     }
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     const modalRoot = document.getElementById("modal-root");
@@ -4560,31 +1797,15 @@ export async function render(container, params = {}) {
     fill.style.width = `${pct}%`;
   }
 
-  function onDocSelectionChange() {
-    if (selChangeTimer) clearTimeout(selChangeTimer);
-    selChangeTimer = setTimeout(() => {
-      selChangeTimer = null;
-      if (!state.disposed) syncSelectionPopover();
-    }, 25);
-  }
 
-  function onDocMouseDown(e) {
-    if (!activeSelection) return;
-    const pop = container.querySelector("#reader-sel-popover");
-    if (pop && pop.contains(e.target)) return;
-    const stageEl = container.querySelector(".reader-stage");
-    if (stageEl && stageEl.contains(e.target)) return;
-    hideSelectionPopover();
-  }
 
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("scroll", updateReadProgressBar, { passive: true });
-  document.addEventListener("selectionchange", onDocSelectionChange);
-  document.addEventListener("mousedown", onDocMouseDown);
+  document.addEventListener("selectionchange", selection.onDocSelectionChange);
+  document.addEventListener("mousedown", selection.onDocMouseDown);
 
   container.innerHTML = `<div class="reader-stage reader-theme-${state.theme}"><p>Loading LoreLock Reader...</p></div>`;
-  connectCollabSse();
-  presenceTimer = setInterval(() => sendPresenceHeartbeat(false), 20000);
+  collab.start();
 
   await loadBooks();
   if (!state.disposed) {
@@ -4592,42 +1813,18 @@ export async function render(container, params = {}) {
     await loadBookChapters();
     if (!state.disposed) {
       renderUI();
-      sendPresenceHeartbeat(false);
+      collab.sendPresenceHeartbeat(false);
     }
   }
 
   return () => {
     state.disposed = true;
-    state.ttsGen += 1;
-    disconnectCrdtWs();
-    if (presenceTimer) {
-      clearInterval(presenceTimer);
-      presenceTimer = null;
-    }
-    if (collabSource) {
-      try {
-        collabSource.close();
-      } catch {
-        // Ignore cleanup errors
-      }
-      collabSource = null;
-    }
-    sendPresenceHeartbeat(true);
-    if (state.ttsSupported) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore cleanup errors
-      }
-      window.speechSynthesis.removeEventListener?.("voiceschanged", onVoicesChanged);
-    }
+    collab.dispose();
+    tts.dispose();
+    selection.dispose();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("scroll", updateReadProgressBar);
-    document.removeEventListener("selectionchange", onDocSelectionChange);
-    document.removeEventListener("mousedown", onDocMouseDown);
-    if (selChangeTimer) {
-      clearTimeout(selChangeTimer);
-      selChangeTimer = null;
-    }
+    document.removeEventListener("selectionchange", selection.onDocSelectionChange);
+    document.removeEventListener("mousedown", selection.onDocMouseDown);
   };
 }
