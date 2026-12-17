@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email.parser
 import email.policy
+import gzip
 import json
 import mimetypes
 import re
@@ -41,6 +42,15 @@ PARAM_PATTERN = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 DEFAULT_MAX_JSON_BYTES = 32 * 1024 * 1024
 DEFAULT_MAX_UPLOAD_BYTES = 128 * 1024 * 1024
 STATIC_CHUNK_SIZE = 64 * 1024
+GZIP_MIN_BYTES = 2048
+_COMPRESSIBLE_MIME_PREFIXES = (
+    "application/json",
+    "text/",
+    "application/javascript",
+    "application/atom+xml",
+    "application/opensearchdescription+xml",
+    "image/svg+xml",
+)
 
 
 class HttpRequestError(ValueError):
@@ -305,6 +315,24 @@ def guess_mime_type(path: Path) -> str:
     return guessed or "application/octet-stream"
 
 
+def _should_gzip_response(
+    handler: BaseHTTPRequestHandler,
+    content_type: str,
+    data_len: int,
+    headers: dict[str, str] | None,
+) -> bool:
+    """Return True if response should be gzip-encoded for the current request."""
+    if data_len < GZIP_MIN_BYTES or handler.command == "HEAD":
+        return False
+    if headers and any(k.lower() == "content-encoding" for k in headers):
+        return False
+    mime_lower = (content_type or "").lower()
+    if not any(mime_lower.startswith(prefix) for prefix in _COMPRESSIBLE_MIME_PREFIXES):
+        return False
+    accept_enc = (handler.headers.get("Accept-Encoding") or "").lower()
+    return "gzip" in accept_enc
+
+
 def send_bytes(
     handler: BaseHTTPRequestHandler,
     status: int,
@@ -313,17 +341,33 @@ def send_bytes(
     *,
     headers: dict[str, str] | None = None,
 ) -> None:
-    """Write a complete HTTP response with explicit Content-Length."""
+    """Write a complete HTTP response with explicit Content-Length (and optional gzip)."""
+    payload = data
+    use_gzip = _should_gzip_response(handler, content_type, len(data), headers)
+    if use_gzip:
+        payload = gzip.compress(data, compresslevel=5)
+
     handler.send_response(status)
     handler.send_header("Content-Type", content_type)
-    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Content-Length", str(len(payload)))
+    if use_gzip:
+        handler.send_header("Content-Encoding", "gzip")
     if headers:
+        has_vary = False
         for key, value in headers.items():
+            if key.lower() == "vary":
+                has_vary = True
+                if use_gzip and "accept-encoding" not in value.lower():
+                    value = f"{value}, Accept-Encoding"
             handler.send_header(key, value)
+        if use_gzip and not has_vary:
+            handler.send_header("Vary", "Accept-Encoding")
+    elif use_gzip:
+        handler.send_header("Vary", "Accept-Encoding")
     handler.end_headers()
-    if data and handler.command != "HEAD":
+    if payload and handler.command != "HEAD":
         try:
-            handler.wfile.write(data)
+            handler.wfile.write(payload)
             handler.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
@@ -396,15 +440,25 @@ def serve_static_file(
         return False
 
     try:
-        size = candidate.stat().st_size
+        st = candidate.stat()
+        size = st.st_size
     except OSError:
         return False
+
+    etag = f'W/"{st.st_mtime_ns:x}-{size:x}"'
+    if not download_name and (handler.headers.get("If-None-Match") or "").strip() == etag:
+        handler.send_response(304)
+        handler.send_header("ETag", etag)
+        handler.send_header("Cache-Control", cache_control)
+        handler.end_headers()
+        return True
 
     mime_type = guess_mime_type(candidate)
     handler.send_response(200)
     handler.send_header("Content-Type", mime_type)
     handler.send_header("Content-Length", str(size))
     handler.send_header("Cache-Control", cache_control)
+    handler.send_header("ETag", etag)
     if download_name:
         handler.send_header(
             "Content-Disposition", _content_disposition_header(download_name)

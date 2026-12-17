@@ -25,6 +25,64 @@ from .common import (
     resolve_facade_attr,
 )
 
+CHECKPOINT_FLUSH_CHAPTERS = 10
+CHECKPOINT_FLUSH_SECONDS = 15.0
+
+
+def checkpoint_journal_path(out_json: Path) -> Path:
+    """Return sibling JSONL journal path for incremental crash-safe checkpoints."""
+    return out_json.with_name(f"{out_json.name}.journal.jsonl")
+
+
+def clear_checkpoint_journal(out_json: Path) -> None:
+    """Remove the incremental checkpoint journal file if present."""
+    jpath = checkpoint_journal_path(out_json)
+    if jpath.exists():
+        try:
+            jpath.unlink()
+        except OSError:
+            pass
+
+
+def append_checkpoint_journal_entry(
+    out_json: Path,
+    record: dict[str, Any],
+    *,
+    _facade: Any = None,
+) -> None:
+    """Append a single completed chapter record to the sibling JSONL journal."""
+    _lock = resolve_facade_attr(_facade, "_checkpoint_lock", _checkpoint_lock)
+    jpath = checkpoint_journal_path(out_json)
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with _lock:
+        jpath.parent.mkdir(parents=True, exist_ok=True)
+        with jpath.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+            fh.flush()
+
+
+def _iter_checkpoint_journal(out_json: Path) -> list[dict[str, Any]]:
+    """Read valid chapter dicts from the sibling JSONL journal, skipping truncated tail lines."""
+    jpath = checkpoint_journal_path(out_json)
+    if not jpath.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        raw_lines = jpath.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and "index" in obj:
+            entries.append(obj)
+    return entries
+
 def load_subtext_notes_checkpoint(path: Path) -> dict[int, list[dict[str, Any]]]:
     """Load persisted subtext scout notes keyed by chapter index."""
     if not path.is_file():
@@ -477,46 +535,54 @@ def save_translation_checkpoint(
             estimated_cost_usd=estimated_cost_usd,
         )
         _atomic_write_json(out_json, payload)
+        clear_checkpoint_journal(out_json)
         return payload
 
 def load_passing_checkpoint(out_json: Path) -> dict[int, dict[str, Any]]:
     """Load already-passing chapter translations from an existing --out-json checkpoint."""
-    if not out_json.is_file():
-        return {}
-    try:
-        data = json.loads(out_json.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    all_records: dict[int, dict[str, Any]] = {}
+    if out_json.is_file():
+        try:
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+        chapters = data.get("chapters", []) if isinstance(data, dict) else []
+        if isinstance(chapters, list):
+            for ch in chapters:
+                if isinstance(ch, dict) and "index" in ch:
+                    all_records[int(ch["index"])] = ch
 
-    chapters = data.get("chapters", []) if isinstance(data, dict) else []
-    if not isinstance(chapters, list):
+    for j_ch in _iter_checkpoint_journal(out_json):
+        all_records[int(j_ch["index"])] = j_ch
+
+    if not all_records:
         return {}
 
     passing: dict[int, dict[str, Any]] = {}
-    for ch in chapters:
-        if not isinstance(ch, dict) or "index" not in ch:
-            continue
+    for idx, ch in all_records.items():
         status = ch.get("qa_status")
         issues = ch.get("qa_issues", [])
         translation = str(ch.get("translation", "")).strip()
         if status in ("passed_first_try", "auto_healed") and not issues and translation:
             if "initial_qa_issues" not in ch:
                 ch["initial_qa_issues"] = list(issues)
-            passing[int(ch["index"])] = ch
+            passing[idx] = ch
     return passing
 
 def load_all_checkpoint(out_json: Path) -> dict[int, dict[str, Any]]:
     """Load all existing chapter records from --out-json regardless of QA status."""
-    if not out_json.is_file():
-        return {}
-    data = json.loads(out_json.read_text(encoding="utf-8"))
-    chapters = data.get("chapters", []) if isinstance(data, dict) else []
-    if not isinstance(chapters, list):
-        return {}
     loaded: dict[int, dict[str, Any]] = {}
-    for ch in chapters:
-        if isinstance(ch, dict) and "index" in ch:
-            loaded[int(ch["index"])] = dict(ch)
+    if out_json.is_file():
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+        chapters = data.get("chapters", []) if isinstance(data, dict) else []
+        if isinstance(chapters, list):
+            for ch in chapters:
+                if isinstance(ch, dict) and "index" in ch:
+                    loaded[int(ch["index"])] = dict(ch)
+
+    for j_ch in _iter_checkpoint_journal(out_json):
+        loaded[int(j_ch["index"])] = dict(j_ch)
+
     return loaded
 
 def _export_epub_from_json(

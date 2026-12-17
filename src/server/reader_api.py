@@ -10,6 +10,7 @@ import shutil
 import sys
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,10 @@ AUDIT_OVERRIDES_FILENAME = "_audit_overrides.json"
 AUDIT_CACHE_VERSION = 5
 _AUDIT_CACHE_LOCK = threading.RLock()
 _AUDIT_MEM_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+_BOOK_CACHE_LOCK = threading.RLock()
+_BOOK_CACHE_MAX_ENTRIES = 6
+_TRANSLATED_BOOK_CACHE: OrderedDict[str, tuple[tuple[int, int], dict[str, Any]]] = OrderedDict()
+_RAW_BOOK_CACHE: OrderedDict[str, tuple[tuple[int, int], dict[int, str]]] = OrderedDict()
 
 
 def _stat_sig(path: Path) -> list[int] | None:
@@ -151,6 +156,118 @@ def _compute_qa_counts(chapters: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
+def _build_chapter_summary(ch: dict[str, Any]) -> tuple[dict[str, Any], tuple[str, str, str]]:
+    """Build a list_chapters summary dict and pre-lowercased search metadata."""
+    idx_int = int(ch.get("index", 0))
+    source_title = str(ch.get("source_title", ""))
+    tr_text = str(ch.get("translation", ""))
+    en_title = _extract_en_title(tr_text)
+    qa_issues = ch.get("qa_issues") or []
+    tl_notes = ch.get("tl_notes") or []
+    summary = {
+        "index": idx_int,
+        "source_title": source_title,
+        "en_title": en_title,
+        "hanzi_count": int(ch.get("hanzi_count") or 0),
+        "english_word_count": int(ch.get("english_word_count") or 0),
+        "completeness_ratio": float(ch.get("completeness_ratio") or 0.0),
+        "qa_status": str(ch.get("qa_status") or "unknown"),
+        "qa_issues_count": len(qa_issues),
+        "retries": int(ch.get("retries") or 0),
+        "has_tl_notes": bool(tl_notes),
+        "has_escalation": bool(ch.get("escalation")),
+    }
+    search_meta = (str(idx_int).lower(), source_title.lower(), en_title.lower())
+    return summary, search_meta
+
+
+def _get_cached_translated_book(translated_path: Path) -> dict[str, Any]:
+    """Load and cache sorted translated chapters, index map, QA counts, and summaries."""
+    try:
+        st = translated_path.stat()
+    except OSError as exc:
+        raise FileNotFoundError(f"Translated JSON not found: {translated_path}") from exc
+
+    sig = (int(st.st_mtime_ns), int(st.st_size))
+    cache_key = str(translated_path)
+    with _BOOK_CACHE_LOCK:
+        cached = _TRANSLATED_BOOK_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            _TRANSLATED_BOOK_CACHE.move_to_end(cache_key)
+            return cached[1]
+
+    payload, chapters = _load_translated_payload(translated_path)
+    indices: list[int] = []
+    pos_by_index: dict[int, int] = {}
+    summaries: list[dict[str, Any]] = []
+    search_meta: list[tuple[str, str, str]] = []
+    for pos, ch in enumerate(chapters):
+        idx_int = int(ch.get("index", 0))
+        indices.append(idx_int)
+        pos_by_index[idx_int] = pos
+        summary, s_meta = _build_chapter_summary(ch)
+        summaries.append(summary)
+        search_meta.append(s_meta)
+
+    entry: dict[str, Any] = {
+        "metadata": payload.get("metadata") or {},
+        "chapters": chapters,
+        "indices": indices,
+        "pos_by_index": pos_by_index,
+        "qa_counts": _compute_qa_counts(chapters),
+        "summaries": summaries,
+        "search_meta": search_meta,
+    }
+    with _BOOK_CACHE_LOCK:
+        _TRANSLATED_BOOK_CACHE[cache_key] = (sig, entry)
+        _TRANSLATED_BOOK_CACHE.move_to_end(cache_key)
+        while len(_TRANSLATED_BOOK_CACHE) > _BOOK_CACHE_MAX_ENTRIES:
+            _TRANSLATED_BOOK_CACHE.popitem(last=False)
+    return entry
+
+
+def _get_cached_raw_book(chapters_json_path: Path) -> dict[int, str]:
+    """Load and cache raw chapter texts mapped by chapter index."""
+    if not chapters_json_path.is_file():
+        return {}
+    try:
+        st = chapters_json_path.stat()
+    except OSError:
+        return {}
+
+    sig = (int(st.st_mtime_ns), int(st.st_size))
+    cache_key = str(chapters_json_path)
+    with _BOOK_CACHE_LOCK:
+        cached = _RAW_BOOK_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            _RAW_BOOK_CACHE.move_to_end(cache_key)
+            return cached[1]
+
+    raw_chapters = _load_raw_chapters(chapters_json_path)
+    raw_by_index: dict[int, str] = {}
+    if raw_chapters:
+        for raw_ch in raw_chapters:
+            raw_by_index[int(raw_ch.get("index", -1))] = str(raw_ch.get("text", ""))
+
+    with _BOOK_CACHE_LOCK:
+        _RAW_BOOK_CACHE[cache_key] = (sig, raw_by_index)
+        _RAW_BOOK_CACHE.move_to_end(cache_key)
+        while len(_RAW_BOOK_CACHE) > _BOOK_CACHE_MAX_ENTRIES:
+            _RAW_BOOK_CACHE.popitem(last=False)
+    return raw_by_index
+
+
+def invalidate_book_cache(work_dir: Path, slug: str) -> None:
+    """Evict cached translated, raw, and audit entries for `slug`."""
+    book_dir = _validate_book_dir(work_dir, slug)
+    tr_key = str(book_dir / "translated.json")
+    raw_key = str(book_dir / "chapters.json")
+    with _BOOK_CACHE_LOCK:
+        _TRANSLATED_BOOK_CACHE.pop(tr_key, None)
+        _RAW_BOOK_CACHE.pop(raw_key, None)
+    invalidate_audit_cache(work_dir, slug)
+
+
 def list_chapters(
     work_dir: Path,
     slug: str,
@@ -181,55 +298,33 @@ def list_chapters(
             "chapters": [],
         }
 
-    _, chapters = _load_translated_payload(translated_path)
-    counts = _compute_qa_counts(chapters)
+    cached = _get_cached_translated_book(translated_path)
+    chapters = cached["chapters"]
+    summaries = cached["summaries"]
+    search_meta = cached["search_meta"]
+    counts = dict(cached["qa_counts"])
 
-    filtered = chapters
+    filtered_positions = list(range(len(chapters)))
     if status and status.strip().lower() not in ("", "all"):
         target_status = status.strip()
-        filtered = [ch for ch in filtered if ch.get("qa_status") == target_status]
+        filtered_positions = [
+            i for i in filtered_positions if summaries[i]["qa_status"] == target_status
+        ]
 
     if search and search.strip():
         q = search.strip().lower()
-        matched: list[dict[str, Any]] = []
-        for ch in filtered:
-            idx_str = str(ch.get("index", ""))
-            src_title = str(ch.get("source_title", ""))
-            tr_text = str(ch.get("translation", ""))
-            en_title = _extract_en_title(tr_text)
-            if (
-                q in idx_str.lower()
-                or q in src_title.lower()
-                or q in en_title.lower()
-                or q in tr_text.lower()
-            ):
-                matched.append(ch)
-        filtered = matched
+        matched: list[int] = []
+        for i in filtered_positions:
+            idx_lower, src_lower, en_lower = search_meta[i]
+            if q in idx_lower or q in src_lower or q in en_lower:
+                matched.append(i)
+            elif q in str(chapters[i].get("translation", "")).lower():
+                matched.append(i)
+        filtered_positions = matched
 
-    total = len(filtered)
+    total = len(filtered_positions)
     start = (safe_page - 1) * safe_size
-    page_items = filtered[start : start + safe_size]
-
-    summaries: list[dict[str, Any]] = []
-    for ch in page_items:
-        tr_text = str(ch.get("translation", ""))
-        qa_issues = ch.get("qa_issues") or []
-        tl_notes = ch.get("tl_notes") or []
-        summaries.append(
-            {
-                "index": int(ch.get("index", 0)),
-                "source_title": str(ch.get("source_title", "")),
-                "en_title": _extract_en_title(tr_text),
-                "hanzi_count": int(ch.get("hanzi_count") or 0),
-                "english_word_count": int(ch.get("english_word_count") or 0),
-                "completeness_ratio": float(ch.get("completeness_ratio") or 0.0),
-                "qa_status": str(ch.get("qa_status") or "unknown"),
-                "qa_issues_count": len(qa_issues),
-                "retries": int(ch.get("retries") or 0),
-                "has_tl_notes": bool(tl_notes),
-                "has_escalation": bool(ch.get("escalation")),
-            }
-        )
+    page_positions = filtered_positions[start : start + safe_size]
 
     return {
         "slug": slug,
@@ -237,7 +332,7 @@ def list_chapters(
         "page": safe_page,
         "page_size": safe_size,
         "counts": counts,
-        "chapters": summaries,
+        "chapters": [dict(summaries[i]) for i in page_positions],
     }
 
 
@@ -248,11 +343,13 @@ def get_chapter(work_dir: Path, slug: str, index: int) -> dict[str, Any]:
     if not translated_path.is_file():
         raise FileNotFoundError(f"Translated JSON not found: {translated_path}")
 
-    _, chapters = _load_translated_payload(translated_path)
+    cached = _get_cached_translated_book(translated_path)
+    chapters = cached["chapters"]
+    indices = cached["indices"]
+    pos_by_index = cached["pos_by_index"]
     idx_int = int(index)
 
-    indices = [int(ch.get("index", 0)) for ch in chapters]
-    pos = next((i for i, ch_idx in enumerate(indices) if ch_idx == idx_int), None)
+    pos = pos_by_index.get(idx_int)
     if pos is None:
         raise KeyError(f"Chapter {idx_int} not found in {translated_path}")
 
@@ -260,13 +357,8 @@ def get_chapter(work_dir: Path, slug: str, index: int) -> dict[str, Any]:
     prev_index = indices[pos - 1] if pos > 0 else None
     next_index = indices[pos + 1] if pos + 1 < len(indices) else None
 
-    raw_text = ""
-    raw_chapters = _load_raw_chapters(book_dir / "chapters.json")
-    if raw_chapters:
-        for raw_ch in raw_chapters:
-            if int(raw_ch.get("index", -1)) == idx_int:
-                raw_text = str(raw_ch.get("text", ""))
-                break
+    raw_by_index = _get_cached_raw_book(book_dir / "chapters.json")
+    raw_text = raw_by_index.get(idx_int, "")
 
     return {
         "slug": slug,
@@ -314,13 +406,8 @@ def update_chapter_translation(
     ch = dict(chapters[target_pos])
     source_title = str(ch.get("source_title", ""))
 
-    raw_text: str | None = None
-    raw_chapters = _load_raw_chapters(book_dir / "chapters.json")
-    if raw_chapters:
-        for raw_ch in raw_chapters:
-            if int(raw_ch.get("index", -1)) == idx_int:
-                raw_text = str(raw_ch.get("text", ""))
-                break
+    raw_by_index = _get_cached_raw_book(book_dir / "chapters.json")
+    raw_text: str | None = raw_by_index.get(idx_int)
 
     hanzi_count = int(ch.get("hanzi_count") or 0)
     if hanzi_count <= 0 and raw_text is not None:
@@ -371,6 +458,7 @@ def update_chapter_translation(
     payload["metadata"]["qa_summary"] = qa_summary
 
     _atomic_write_json_with_bak(translated_path, payload)
+    invalidate_book_cache(work_dir, slug)
 
     md_content = (
         "\n\n---\n\n".join(str(item.get("translation", "")) for item in chapters) + "\n"

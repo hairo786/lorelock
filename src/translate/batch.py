@@ -17,7 +17,15 @@ if _SRC_DIR not in sys.path:
 import lang_profiles
 import llm_client
 
-from .checkpoints import _atomic_write_json, chunk_chapters, save_markdown_output, save_translation_checkpoint
+from .checkpoints import (
+    CHECKPOINT_FLUSH_CHAPTERS,
+    CHECKPOINT_FLUSH_SECONDS,
+    _atomic_write_json,
+    append_checkpoint_journal_entry,
+    chunk_chapters,
+    save_markdown_output,
+    save_translation_checkpoint,
+)
 from .common import (
     ACTIVE_BATCH_STATES,
     DEFAULT_LOOKAHEAD_PCT,
@@ -107,6 +115,31 @@ def _translate_mega_chapters_sync(
         lang_kw["next_chapter_by_index"] = next_chapter_by_index
     if effective_pct != DEFAULT_LOOKAHEAD_PCT:
         lang_kw["lookahead_pct"] = effective_pct
+    if len(mega_chapters) < args.workers and args.workers > 1:
+        chunk_workers = max(1, min(4, args.workers // max(1, len(mega_chapters))))
+        if chunk_workers > 1:
+            lang_kw["chunk_workers"] = chunk_workers
+
+    def _flush_mega_checkpoint() -> None:
+        payload = call_with_optional_facade(
+            _save_cp_fn,
+            _facade,
+            results_by_index=results_by_index,
+            out_json=args.out_json,
+            chapters_path=args.chapters,
+            bible_path=args.bible,
+            workers=args.workers,
+            max_retries=args.max_retries,
+            batch_mode=True,
+            model=args.model,
+            heal_model=heal_model,
+            provider=args.provider,
+            service_tier=service_tier,
+            source_lang=source_lang if source_lang != "auto" else None,
+            **({"target_lang": resolved_target} if resolved_target != "en" else {}),
+        )
+        save_markdown_output(payload["chapters"], args.out_md)
+
     print(
         f"[Post-Batch] Translating {len(mega_chapters)} mega-chapter(s) "
         f"(> {MAX_SINGLE_SHOT_HANZI} source chars) via chunked sync translator..."
@@ -136,25 +169,32 @@ def _translate_mega_chapters_sync(
             )
             for chapter in mega_chapters
         ]
-        for future in as_completed(futures):
-            res = future.result()
-            results_by_index[int(res["index"])] = res
-            payload = call_with_optional_facade(_save_cp_fn, _facade, 
-                results_by_index=results_by_index,
-                out_json=args.out_json,
-                chapters_path=args.chapters,
-                bible_path=args.bible,
-                workers=args.workers,
-                max_retries=args.max_retries,
-                batch_mode=True,
-                model=args.model,
-                heal_model=heal_model,
-                provider=args.provider,
-                service_tier=service_tier,
-                source_lang=source_lang if source_lang != "auto" else None,
-                **({"target_lang": resolved_target} if resolved_target != "en" else {}),
-            )
-            save_markdown_output(payload["chapters"], args.out_md)
+        completed_mega = 0
+        last_flush_ts = time.monotonic()
+        dirty_since_flush = False
+        try:
+            for future in as_completed(futures):
+                res = future.result()
+                results_by_index[int(res["index"])] = res
+                call_with_optional_facade(
+                    append_checkpoint_journal_entry,
+                    _facade,
+                    args.out_json,
+                    res,
+                )
+                dirty_since_flush = True
+                completed_mega += 1
+                now_ts = time.monotonic()
+                if (
+                    completed_mega % CHECKPOINT_FLUSH_CHAPTERS == 0
+                    or (now_ts - last_flush_ts) >= CHECKPOINT_FLUSH_SECONDS
+                ):
+                    _flush_mega_checkpoint()
+                    last_flush_ts = now_ts
+                    dirty_since_flush = False
+        finally:
+            if dirty_since_flush:
+                _flush_mega_checkpoint()
 
 def build_batch_jsonl_entries(
     chapters: list[dict[str, Any]],

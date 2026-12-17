@@ -101,6 +101,58 @@ export async function render(container, params = {}) {
     refreshEditMetaDom: () => refreshEditMetaDom(),
     showToast,
   });
+
+  const CHAPTER_CACHE_MAX = 20;
+  const chapterDetailCache = new Map();
+  state.chapterDetailCache = chapterDetailCache;
+  let prefetchTimer = null;
+
+  function cacheChapterDetail(idx, detailObj) {
+    const key = Number(idx);
+    if (!Number.isFinite(key) || !detailObj) return;
+    if (chapterDetailCache.has(key)) chapterDetailCache.delete(key);
+    chapterDetailCache.set(key, detailObj);
+    while (chapterDetailCache.size > CHAPTER_CACHE_MAX) {
+      const oldest = chapterDetailCache.keys().next().value;
+      chapterDetailCache.delete(oldest);
+    }
+  }
+
+  function clearPrefetchTimer() {
+    if (prefetchTimer !== null) {
+      clearTimeout(prefetchTimer);
+      prefetchTimer = null;
+    }
+  }
+
+  function scheduleNeighborPrefetch() {
+    clearPrefetchTimer();
+    if (state.disposed || !state.slug || state.noTranslation) return;
+    const activeSlug = state.slug;
+    const { prev, next } = getNeighbors();
+    const targets = [next, prev].filter((c) => c && !chapterDetailCache.has(Number(c.index)));
+    if (targets.length === 0) return;
+    prefetchTimer = setTimeout(() => {
+      prefetchTimer = null;
+      if (state.disposed || state.slug !== activeSlug) return;
+      for (const ch of targets) {
+        const targetIdx = Number(ch.index);
+        if (chapterDetailCache.has(targetIdx)) continue;
+        apiGet(`/api/books/${encodeURIComponent(activeSlug)}/chapters/${targetIdx}`)
+          .then((detail) => {
+            if (state.disposed || state.slug !== activeSlug) return;
+            const chObj = detail?.chapter && typeof detail.chapter === "object" ? detail.chapter : detail;
+            if (chObj) {
+              cacheChapterDetail(targetIdx, {
+                chapter: chObj,
+                version: Number(detail?.version ?? chObj?.version ?? 1),
+              });
+            }
+          })
+          .catch(() => {});
+      }
+    }, 120);
+  }
   const tts = createTtsController({
     container,
     state,
@@ -217,9 +269,83 @@ export async function render(container, params = {}) {
     };
   }
 
+  function getWindowedChapters(filteredChapters) {
+    const WINDOW_THRESHOLD = 600;
+    const WINDOW_SIZE = 400;
+    if (filteredChapters.length <= WINDOW_THRESHOLD) {
+      return { items: filteredChapters, beforeCount: 0, afterCount: 0 };
+    }
+    let anchor = filteredChapters.findIndex((c) => Number(c.index) === Number(state.currentIndex));
+    if (anchor < 0) anchor = 0;
+    const half = Math.floor(WINDOW_SIZE / 2);
+    let start = Math.max(0, anchor - half);
+    let end = start + WINDOW_SIZE;
+    if (end > filteredChapters.length) {
+      end = filteredChapters.length;
+      start = Math.max(0, end - WINDOW_SIZE);
+    }
+    return {
+      items: filteredChapters.slice(start, end),
+      beforeCount: start,
+      afterCount: filteredChapters.length - end,
+    };
+  }
+
+  function renderChapterSelectOptionsHtml(filteredChapters) {
+    if (filteredChapters.length === 0) {
+      return `<option value="">No matching chapters</option>`;
+    }
+    const { items, beforeCount, afterCount } = getWindowedChapters(filteredChapters);
+    const parts = [];
+    if (beforeCount > 0) {
+      parts.push(`<option value="" disabled>&hellip; ${beforeCount} earlier chapters (use search to jump) &hellip;</option>`);
+    }
+    for (const ch of items) {
+      const title = getChapterShortTitle(ch);
+      const label = `Ch ${ch.index} — ${title} [${statusShortLabel(ch.qa_status)}]`;
+      const selected = Number(ch.index) === Number(state.currentIndex) ? "selected" : "";
+      parts.push(`<option value="${ch.index}" ${selected}>${escapeHtml(label)}</option>`);
+    }
+    if (afterCount > 0) {
+      parts.push(`<option value="" disabled>&hellip; ${afterCount} more chapters (use search to jump) &hellip;</option>`);
+    }
+    return parts.join("");
+  }
+
+  function updateChapterPickerDom() {
+    const chapterSel = container.querySelector("#reader-chapter-select");
+    if (chapterSel) {
+      chapterSel.innerHTML = renderChapterSelectOptionsHtml(getFilteredChapters());
+    }
+    const filterSel = container.querySelector("#reader-filter-select");
+    if (filterSel) {
+      const counts = {
+        all: state.chapters.length,
+        flagged: state.chapters.filter((c) => c.qa_status === "flagged").length,
+        auto_healed: state.chapters.filter((c) => c.qa_status === "auto_healed").length,
+        passed_first_try: state.chapters.filter((c) => c.qa_status === "passed_first_try").length,
+      };
+      for (const [val, label] of [
+        ["all", `All (${counts.all})`],
+        ["flagged", `Flagged (${counts.flagged})`],
+        ["auto_healed", `Auto-Healed (${counts.auto_healed})`],
+        ["passed_first_try", `Passed First Try (${counts.passed_first_try})`],
+      ]) {
+        const opt = filterSel.querySelector(`option[value="${val}"]`);
+        if (opt) opt.textContent = label;
+      }
+    }
+    const { prev, next } = getNeighbors();
+    const prevBtn = container.querySelector("#reader-prev-btn");
+    const nextBtn = container.querySelector("#reader-next-btn");
+    if (prevBtn) prevBtn.disabled = !prev;
+    if (nextBtn) nextBtn.disabled = !next;
+  }
+
   async function loadBooks() {
     try {
       const payload = await apiGet("/api/books");
+      if (state.disposed) return;
       state.books = normalizeBooksList(payload);
       if (!state.slug && state.books.length > 0) {
         const translatedBook = state.books.find(
@@ -235,8 +361,10 @@ export async function render(container, params = {}) {
     }
   }
 
-  async function loadBookChapters() {
+  async function loadBookChapters(libraryPromise = null) {
     collab.disconnectCrdtWs();
+    clearPrefetchTimer();
+    chapterDetailCache.clear();
     state.chapters = [];
     state.currentChapter = null;
     state.noTranslation = false;
@@ -246,37 +374,79 @@ export async function render(container, params = {}) {
     if (!state.slug) return;
 
     try {
-      const slugEnc = encodeURIComponent(state.slug);
-      const pageSize = 500;
+      const activeSlug = state.slug;
+      const slugEnc = encodeURIComponent(activeSlug);
+      const pageSize = 2000;
+      const knownInitialIdx = state.currentIndex !== null && Number.isFinite(Number(state.currentIndex))
+        ? Number(state.currentIndex)
+        : null;
+      const initialDetailPromise = knownInitialIdx !== null
+        ? apiGet(`/api/books/${slugEnc}/chapters/${knownInitialIdx}`).catch(() => null)
+        : null;
+
       const [first, detailRes, illRes] = await Promise.all([
         apiGet(`/api/books/${slugEnc}/chapters?page=1&page_size=${pageSize}`),
         apiGet(`/api/books/${slugEnc}`).catch(() => null),
         apiGet(`/api/books/${slugEnc}/illustrations`).catch(() => null),
       ]);
-      if (state.disposed) return;
+      if (state.disposed || state.slug !== activeSlug) return;
       state.bookDetail = detailRes || null;
       state.illustrations = Array.isArray(illRes?.illustrations) ? illRes.illustrations : [];
 
       const list = [...normalizeChaptersList(first)];
       const total = Number(first?.total || list.length);
-      if (total > list.length) {
-        const totalPages = Math.ceil(total / pageSize);
-        for (let p = 2; p <= totalPages; p += 1) {
-          const nextPage = await apiGet(`/api/books/${slugEnc}/chapters?page=${p}&page_size=${pageSize}`);
-          list.push(...normalizeChaptersList(nextPage));
-        }
-      }
       list.sort((a, b) => Number(a.index) - Number(b.index));
       state.chapters = list;
       if (list.length === 0) {
         state.noTranslation = true;
         return;
       }
-      const targetExists = state.currentIndex !== null && list.some((c) => Number(c.index) === Number(state.currentIndex));
-      if (!targetExists) {
+
+      if (total > list.length) {
+        const totalPages = Math.ceil(total / pageSize);
+        const pagePromises = [];
+        for (let p = 2; p <= totalPages; p += 1) {
+          pagePromises.push(apiGet(`/api/books/${slugEnc}/chapters?page=${p}&page_size=${pageSize}`));
+        }
+        Promise.all(pagePromises)
+          .then((pages) => {
+            if (state.disposed || state.slug !== activeSlug) return;
+            const merged = [...list];
+            for (const pg of pages) {
+              merged.push(...normalizeChaptersList(pg));
+            }
+            merged.sort((a, b) => Number(a.index) - Number(b.index));
+            state.chapters = merged;
+            updateChapterPickerDom();
+          })
+          .catch(() => {});
+      }
+
+      const targetExists = knownInitialIdx !== null && list.some((c) => Number(c.index) === knownInitialIdx);
+      if (knownInitialIdx !== null && (targetExists || total > list.length)) {
+        state.currentIndex = knownInitialIdx;
+      } else {
+        if (libraryPromise) {
+          await libraryPromise;
+          if (state.disposed || state.slug !== activeSlug) return;
+        }
         const libCh = state.library?.current_chapter;
-        const libExists = libCh !== null && libCh !== undefined && list.some((c) => Number(c.index) === Number(libCh));
-        state.currentIndex = libExists ? Number(libCh) : Number(list[0].index);
+        const libNum = Number(libCh);
+        const libValid = libCh !== null && libCh !== undefined && Number.isFinite(libNum) && libNum >= 1;
+        const libExists = libValid && (list.some((c) => Number(c.index) === libNum) || total > list.length);
+        state.currentIndex = libExists ? libNum : Number(list[0].index);
+      }
+
+      if (initialDetailPromise && Number(state.currentIndex) === knownInitialIdx) {
+        const prefetched = await initialDetailPromise;
+        if (state.disposed || state.slug !== activeSlug) return;
+        if (prefetched && (prefetched.chapter || prefetched.translation !== undefined)) {
+          const chObj = prefetched?.chapter && typeof prefetched.chapter === "object" ? prefetched.chapter : prefetched;
+          cacheChapterDetail(knownInitialIdx, {
+            chapter: chObj,
+            version: Number(prefetched?.version ?? chObj?.version ?? 1),
+          });
+        }
       }
       await loadChapterDetail(state.currentIndex, false);
     } catch (err) {
@@ -298,11 +468,13 @@ export async function render(container, params = {}) {
       tts.stopTts(true);
     }
     collab.disconnectCrdtWs();
-    state.loadingChapter = true;
-    state.currentIndex = Number(chapterIndex);
+    clearPrefetchTimer();
+
+    const targetIdx = Number(chapterIndex);
+    const cachedEntry = !opts?.forceReload ? chapterDetailCache.get(targetIdx) : null;
+    state.currentIndex = targetIdx;
     state.activeFnId = "";
     state.remoteChapterUpdate = null;
-    renderUI();
 
     trackCurrentChapter(state.currentIndex);
     collab.sendPresenceHeartbeat(false);
@@ -316,12 +488,33 @@ export async function render(container, params = {}) {
     }
 
     const listItem = state.chapters.find((c) => Number(c.index) === state.currentIndex) || null;
+    if (cachedEntry) {
+      state.loadingChapter = false;
+      state.currentChapter = { ...(listItem || {}), ...(cachedEntry.chapter || {}) };
+      state.chapterVersion = Number(cachedEntry.version ?? 1);
+      state.draftText = String(state.currentChapter?.translation || "");
+      state.dirty = false;
+      renderUI();
+      if (state.viewMode === "edit") {
+        collab.connectCrdtWs();
+      }
+      scheduleNeighborPrefetch();
+      return;
+    }
+
+    state.loadingChapter = true;
+    renderUI();
+
     try {
       const detail = await apiGet(`/api/books/${encodeURIComponent(state.slug)}/chapters/${state.currentIndex}`);
       if (state.disposed) return;
       const chapterObj = detail?.chapter && typeof detail.chapter === "object" ? detail.chapter : detail;
+      const version = Number(detail?.version ?? chapterObj?.version ?? 1);
+      if (chapterObj) {
+        cacheChapterDetail(state.currentIndex, { chapter: chapterObj, version });
+      }
       state.currentChapter = { ...(listItem || {}), ...(chapterObj || {}) };
-      state.chapterVersion = Number(detail?.version ?? chapterObj?.version ?? 1);
+      state.chapterVersion = version;
     } catch (err) {
       if (state.disposed) return;
       if (listItem) {
@@ -339,6 +532,7 @@ export async function render(container, params = {}) {
         if (state.viewMode === "edit") {
           collab.connectCrdtWs();
         }
+        scheduleNeighborPrefetch();
       }
     }
   }
@@ -388,6 +582,7 @@ export async function render(container, params = {}) {
       state.currentChapter = merged;
       state.draftText = String(merged.translation || "");
       state.dirty = false;
+      cacheChapterDetail(state.currentIndex, { chapter: merged, version: newVer });
 
       const listIdx = state.chapters.findIndex((c) => Number(c.index) === Number(state.currentIndex));
       if (listIdx >= 0) {
@@ -797,6 +992,7 @@ export async function render(container, params = {}) {
               state.currentChapter = merged;
               state.draftText = String(merged.translation || "");
               state.dirty = false;
+              cacheChapterDetail(chIdx, { chapter: merged, version: newVer });
               const listIdx = state.chapters.findIndex((c) => Number(c.index) === chIdx);
               if (listIdx >= 0) {
                 state.chapters[listIdx] = {
@@ -1376,18 +1572,7 @@ export async function render(container, params = {}) {
             />
 
             <select id="reader-chapter-select" class="reader-control reader-chapter-select" title="Jump to chapter">
-              ${
-                filteredChapters.length === 0
-                  ? `<option value="">No matching chapters</option>`
-                  : filteredChapters
-                      .map((ch) => {
-                        const title = getChapterShortTitle(ch);
-                        const label = `Ch ${ch.index} — ${title} [${statusShortLabel(ch.qa_status)}]`;
-                        const selected = Number(ch.index) === Number(state.currentIndex) ? "selected" : "";
-                        return `<option value="${ch.index}" ${selected}>${escapeHtml(label)}</option>`;
-                      })
-                      .join("")
-              }
+              ${renderChapterSelectOptionsHtml(filteredChapters)}
             </select>
 
             <button type="button" id="reader-prev-btn" class="reader-btn" ${!prev ? "disabled" : ""} title="Previous chapter (Left Arrow)">&larr; Prev</button>
@@ -1510,14 +1695,8 @@ export async function render(container, params = {}) {
 
     const searchInput = container.querySelector("#reader-chapter-search");
     searchInput?.addEventListener("input", (e) => {
-      const selStart = e.target.selectionStart;
       state.searchQuery = e.target.value;
-      renderUI();
-      const restored = container.querySelector("#reader-chapter-search");
-      if (restored) {
-        restored.focus();
-        if (typeof selStart === "number") restored.setSelectionRange(selStart, selStart);
-      }
+      updateChapterPickerDom();
     });
     searchInput?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -1701,7 +1880,7 @@ export async function render(container, params = {}) {
     container.querySelector("#reader-illustrations-btn")?.addEventListener("click", openIllustrationsModal);
     container.querySelector("#reader-reload-latest-btn")?.addEventListener("click", () => {
       state.remoteChapterUpdate = null;
-      loadChapterDetail(state.currentIndex, false);
+      loadChapterDetail(state.currentIndex, false, { forceReload: true });
     });
     container.querySelector("#reader-dismiss-update-btn")?.addEventListener("click", () => {
       state.remoteChapterUpdate = null;
@@ -1807,18 +1986,42 @@ export async function render(container, params = {}) {
   container.innerHTML = `<div class="reader-stage reader-theme-${state.theme}"><p>Loading LoreLock Reader...</p></div>`;
   collab.start();
 
-  await loadBooks();
-  if (!state.disposed) {
-    await loadLibraryState();
-    await loadBookChapters();
-    if (!state.disposed) {
-      renderUI();
-      collab.sendPresenceHeartbeat(false);
+  const cachedDashBooks = store?.getState?.()?.dashboard?.books;
+  if (Array.isArray(cachedDashBooks) && cachedDashBooks.length > 0) {
+    state.books = normalizeBooksList(cachedDashBooks);
+    if (!state.slug && state.books.length > 0) {
+      const translatedBook = state.books.find(
+        (b) => b.has_translation || b.artifacts?.has_translated || Number(b.translated_count) > 0
+      );
+      state.slug = (translatedBook || state.books[0]).slug;
     }
+  }
+
+  if (state.slug) {
+    if (typeof store?.setSelectedSlug === "function") {
+      store.setSelectedSlug(state.slug);
+    }
+    if (state.books.length === 0) {
+      loadBooks().catch(() => {});
+    }
+    const libPromise = loadLibraryState();
+    await Promise.all([libPromise, loadBookChapters(libPromise)]);
+  } else {
+    await loadBooks();
+    if (!state.disposed && state.slug) {
+      const libPromise = loadLibraryState();
+      await Promise.all([libPromise, loadBookChapters(libPromise)]);
+    }
+  }
+  if (!state.disposed) {
+    renderUI();
+    collab.sendPresenceHeartbeat(false);
   }
 
   return () => {
     state.disposed = true;
+    clearPrefetchTimer();
+    chapterDetailCache.clear();
     collab.dispose();
     tts.dispose();
     selection.dispose();

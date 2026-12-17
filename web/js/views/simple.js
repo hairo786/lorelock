@@ -1884,21 +1884,43 @@ export async function render(container, params = {}) {
     bodyEl.innerHTML = `<div class="card" style="padding:24px; text-align:center;">Loading chapters…</div>`;
 
     let chapters = [];
+    let totalChapters = 0;
     try {
-      const firstPage = await apiGet(`/api/books/${encodeURIComponent(slug)}/chapters?page=1&page_size=200`);
+      const pageSize = 2000;
+      const firstPage = await apiGet(`/api/books/${encodeURIComponent(slug)}/chapters?page=1&page_size=${pageSize}`);
       if (disposed) return;
       chapters = Array.isArray(firstPage?.chapters) ? [...firstPage.chapters] : [];
       const total = Number(firstPage?.total || chapters.length);
-      let page = 2;
-      while (chapters.length < total && page <= 25) {
-        const nextPage = await apiGet(
-          `/api/books/${encodeURIComponent(slug)}/chapters?page=${page}&page_size=200`
-        );
-        if (disposed) return;
-        const batch = Array.isArray(nextPage?.chapters) ? nextPage.chapters : [];
-        if (!batch.length) break;
-        chapters.push(...batch);
-        page += 1;
+      totalChapters = total;
+      if (chapters.length < total) {
+        const totalPages = Math.min(25, Math.ceil(total / pageSize));
+        const pageReqs = [];
+        for (let p = 2; p <= totalPages; p += 1) {
+          pageReqs.push(apiGet(`/api/books/${encodeURIComponent(slug)}/chapters?page=${p}&page_size=${pageSize}`));
+        }
+        Promise.all(pageReqs)
+          .then((pages) => {
+            if (disposed) return;
+            for (const nextPage of pages) {
+              const batch = Array.isArray(nextPage?.chapters) ? nextPage.chapters : [];
+              if (batch.length) chapters.push(...batch);
+            }
+            const sel = bodyEl.querySelector("#sm-ch-select");
+            if (sel) {
+              sel.innerHTML = chapters
+                .map((c) => {
+                  const idx = Number(c.index);
+                  const label = c.en_title
+                    ? `Ch ${idx}: ${c.en_title}`
+                    : c.source_title
+                    ? `Ch ${idx}: ${c.source_title}`
+                    : `Chapter ${idx}`;
+                  return `<option value="${idx}" ${idx === currentIndex ? "selected" : ""}>${escapeHtml(label)}</option>`;
+                })
+                .join("");
+            }
+          })
+          .catch(() => {});
       }
     } catch {
       chapters = [];
@@ -1919,15 +1941,24 @@ export async function render(container, params = {}) {
 
     let currentIndex = Number(chapters[0].index);
     try {
+      const hasMorePages = totalChapters > chapters.length;
       const savedLocal = Number(window.localStorage.getItem(`lorelock.simple.ch.${slug}`));
-      if (chapters.some((c) => Number(c.index) === savedLocal)) {
+      if (
+        Number.isFinite(savedLocal) &&
+        savedLocal >= 1 &&
+        (chapters.some((c) => Number(c.index) === savedLocal) || hasMorePages)
+      ) {
         currentIndex = savedLocal;
       } else {
         const libRes = await apiGet("/api/library").catch(() => null);
         const entries = Array.isArray(libRes?.books) ? libRes.books : Array.isArray(libRes) ? libRes : [];
         const match = entries.find((e) => e?.slug === slug);
         const libCh = Number(match?.current_chapter);
-        if (chapters.some((c) => Number(c.index) === libCh)) {
+        if (
+          Number.isFinite(libCh) &&
+          libCh >= 1 &&
+          (chapters.some((c) => Number(c.index) === libCh) || hasMorePages)
+        ) {
           currentIndex = libCh;
         }
       }
@@ -1942,8 +1973,30 @@ export async function render(container, params = {}) {
     let chapterData = null;
     let draftText = "";
     let saving = false;
+    const chapterCache = new Map();
+    const SIMPLE_CACHE_MAX = 15;
 
-    const loadChapter = async (idx) => {
+    const putChapterCache = (idx, data) => {
+      const key = Number(idx);
+      if (!Number.isFinite(key) || !data) return;
+      if (chapterCache.has(key)) chapterCache.delete(key);
+      chapterCache.set(key, data);
+      while (chapterCache.size > SIMPLE_CACHE_MAX) {
+        chapterCache.delete(chapterCache.keys().next().value);
+      }
+    };
+
+    const prefetchNextChapter = (nextIdx) => {
+      const key = Number(nextIdx);
+      if (!Number.isFinite(key) || chapterCache.has(key) || disposed) return;
+      apiGet(`/api/books/${encodeURIComponent(slug)}/chapters/${encodeURIComponent(key)}`)
+        .then((data) => {
+          if (!disposed && data) putChapterCache(key, data);
+        })
+        .catch(() => {});
+    };
+
+    const loadChapter = async (idx, { forceReload = false } = {}) => {
       currentIndex = Number(idx);
       editMode = false;
       try {
@@ -1955,6 +2008,16 @@ export async function render(container, params = {}) {
         () => {}
       );
 
+      const cached = !forceReload ? chapterCache.get(currentIndex) : null;
+      if (cached) {
+        chapterData = cached;
+        if (!disposed) {
+          paint();
+          prefetchNextChapter(chapterData?.next_index);
+        }
+        return;
+      }
+
       const surface = bodyEl.querySelector("#sm-reader-surface");
       if (surface) {
         surface.innerHTML = `<div style="text-align:center; padding:32px;">Loading chapter…</div>`;
@@ -1963,6 +2026,7 @@ export async function render(container, params = {}) {
         chapterData = await apiGet(
           `/api/books/${encodeURIComponent(slug)}/chapters/${encodeURIComponent(currentIndex)}`
         );
+        if (chapterData) putChapterCache(currentIndex, chapterData);
       } catch (err) {
         chapterData = {
           index: currentIndex,
@@ -1971,7 +2035,10 @@ export async function render(container, params = {}) {
           error: err?.message || "Could not load chapter.",
         };
       }
-      if (!disposed) paint();
+      if (!disposed) {
+        paint();
+        prefetchNextChapter(chapterData?.next_index);
+      }
     };
 
     const paint = () => {
@@ -2116,6 +2183,7 @@ export async function render(container, params = {}) {
             { translation: draftText }
           );
           if (chapterData) chapterData.translation = draftText;
+          chapterCache.delete(currentIndex);
           editMode = false;
           showToast("Saved chapter changes.", "success");
         } catch (err) {

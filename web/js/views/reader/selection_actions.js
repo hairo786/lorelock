@@ -392,6 +392,7 @@ export function createSelectionController({
                   state.currentChapter = merged;
                   state.draftText = String(merged.translation || "");
                   state.dirty = false;
+                  state.chapterDetailCache?.delete(chIdx);
                   const listIdx = state.chapters.findIndex((c) => Number(c.index) === chIdx);
                   if (listIdx >= 0) {
                     state.chapters[listIdx] = {

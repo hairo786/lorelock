@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -195,9 +196,12 @@ class WorkspaceStore:
         self.factory_state_path = self.work_dir / "factory_state.json"
         self.studio_settings_path = self.work_dir / "_studio_settings.json"
         self.workspaces_path = self.work_dir / "_workspaces.json"
+        self.metrics_cache_path = self.work_dir / "_metrics_cache.json"
 
         self._lock = threading.RLock()
-        self._file_metric_cache: dict[str, tuple[int, int, Any]] = {}
+        self._file_metric_cache: OrderedDict[str, tuple[int, int, Any]] = OrderedDict()
+        self._metrics_cache_loaded = False
+        self._metrics_cache_dirty = False
 
         if str(self.src_dir) not in sys.path:
             sys.path.insert(0, str(self.src_dir))
@@ -225,17 +229,25 @@ class WorkspaceStore:
 
     def find_raw_txt(self, slug: str) -> Path | None:
         """Return the primary `.txt` file inside `raw/<slug>/` if present."""
-        book_raw = self.raw_book_dir(slug)
+        valid = validate_slug(slug)
+        book_raw = resolve_contained_path(self.raw_dir, valid)
         if not book_raw.is_dir():
             return None
-        preferred = resolve_contained_path(book_raw, f"{validate_slug(slug)}.txt")
+        preferred = book_raw / f"{valid}.txt"
         if preferred.is_file():
             return preferred
-        txt_files = sorted(
-            (p for p in book_raw.iterdir() if p.is_file() and p.suffix.lower() == ".txt"),
-            key=lambda p: p.name.lower(),
-        )
-        return txt_files[0] if txt_files else None
+        txt_names: list[str] = []
+        try:
+            with os.scandir(book_raw) as it:
+                for entry in it:
+                    if entry.name.lower().endswith(".txt") and entry.is_file():
+                        txt_names.append(entry.name)
+        except OSError:
+            return None
+        if not txt_names:
+            return None
+        txt_names.sort(key=str.lower)
+        return book_raw / txt_names[0]
 
     def find_cover_file(self, slug: str) -> Path | None:
         """Return existing cover image (`cover.png`, `cover.jpg`, or `cover.jpeg`) in `work/<slug>/`."""
@@ -258,19 +270,75 @@ class WorkspaceStore:
             return work_epub
         return None
 
-    def _cached_json_metrics(self, path: Path, kind: str) -> Any:
-        """Read and cache compact JSON metrics keyed by `(path, mtime_ns, size)`."""
-        if not path.is_file():
-            return None
+    def _ensure_metrics_cache_loaded_unlocked(self) -> None:
+        """Load persisted `_metrics_cache.json` once (caller must hold `self._lock`)."""
+        if self._metrics_cache_loaded:
+            return
+        self._metrics_cache_loaded = True
+        if not self.metrics_cache_path.is_file():
+            return
         try:
-            st = path.stat()
+            raw = json.loads(self.metrics_cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            return
+        entries = raw.get("entries")
+        if not isinstance(entries, dict):
+            return
+        for key, item in entries.items():
+            if (
+                isinstance(key, str)
+                and isinstance(item, list)
+                and len(item) == 3
+                and isinstance(item[0], int)
+                and isinstance(item[1], int)
+            ):
+                self._file_metric_cache[key] = (item[0], item[1], item[2])
+
+    def _flush_metrics_cache_unlocked(self) -> None:
+        """Persist `_metrics_cache.json` atomically when dirty (caller must hold `self._lock`)."""
+        if not self._metrics_cache_dirty or not self.work_dir.is_dir():
+            return
+        payload = {
+            "version": 1,
+            "entries": {
+                key: [val[0], val[1], val[2]]
+                for key, val in self._file_metric_cache.items()
+            },
+        }
+        try:
+            serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            atomic_write_text(self.metrics_cache_path, serialized, backup=False)
+            self._metrics_cache_dirty = False
         except OSError:
-            return None
+            pass
+
+    def _cached_json_metrics(
+        self,
+        path: Path,
+        kind: str,
+        *,
+        stat_result: os.stat_result | None = None,
+        flush_disk: bool = True,
+    ) -> Any:
+        """Read and cache compact JSON metrics keyed by `(path, mtime_ns, size)`."""
+        if stat_result is not None:
+            st = stat_result
+        else:
+            if not path.is_file():
+                return None
+            try:
+                st = path.stat()
+            except OSError:
+                return None
 
         cache_key = f"{kind}:{path}"
         with self._lock:
+            self._ensure_metrics_cache_loaded_unlocked()
             cached = self._file_metric_cache.get(cache_key)
             if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                self._file_metric_cache.move_to_end(cache_key)
                 return cached[2]
 
         try:
@@ -299,6 +367,12 @@ class WorkspaceStore:
 
         with self._lock:
             self._file_metric_cache[cache_key] = (st.st_mtime_ns, st.st_size, value)
+            self._file_metric_cache.move_to_end(cache_key)
+            while len(self._file_metric_cache) > 500:
+                self._file_metric_cache.popitem(last=False)
+            self._metrics_cache_dirty = True
+            if flush_disk:
+                self._flush_metrics_cache_unlocked()
         return value
 
     def _load_factory_state(self) -> dict[str, Any]:
@@ -703,6 +777,7 @@ class WorkspaceStore:
                     exp_path.unlink()
                     removed.append(f"library/{fname}")
 
+            self._ensure_metrics_cache_loaded_unlocked()
             work_prefix = str(book_work)
             raw_prefix = str(book_raw)
             stale_cache_keys = [
@@ -712,6 +787,9 @@ class WorkspaceStore:
             ]
             for k in stale_cache_keys:
                 self._file_metric_cache.pop(k, None)
+            if stale_cache_keys:
+                self._metrics_cache_dirty = True
+                self._flush_metrics_cache_unlocked()
 
         return {"deleted": valid, "removed": removed}
 
@@ -861,38 +939,92 @@ class WorkspaceStore:
 
         for folder in (self.raw_dir, self.work_dir):
             if folder.is_dir():
-                for child in folder.iterdir():
-                    if child.is_dir() and SLUG_RE.match(child.name):
-                        slugs.add(child.name)
+                try:
+                    with os.scandir(folder) as it:
+                        for child in it:
+                            if SLUG_RE.match(child.name) and child.is_dir():
+                                slugs.add(child.name)
+                except OSError:
+                    pass
 
         if self.library_dir.is_dir():
-            for child in self.library_dir.iterdir():
-                if child.is_file() and child.suffix.lower() == ".epub" and SLUG_RE.match(child.stem):
-                    slugs.add(child.stem)
+            try:
+                with os.scandir(self.library_dir) as it:
+                    for child in it:
+                        name = child.name
+                        if name.lower().endswith(".epub"):
+                            stem = name[:-5]
+                            if SLUG_RE.match(stem) and child.is_file():
+                                slugs.add(stem)
+            except OSError:
+                pass
 
         return sorted(slugs)
+
+    def count_books(self, *, allowed_workspaces: set[str] | None = None) -> int:
+        """Return total visible books count without parsing per-book JSON artifacts."""
+        catalog = self.list_catalog()
+        state = self._load_factory_state()
+        slugs = self._collect_book_slugs(catalog, state)
+        if allowed_workspaces is None:
+            return len(slugs)
+        cat_ws = {
+            e["slug"]: str(e.get("workspace_id") or DEFAULT_WORKSPACE_ID)
+            for e in catalog
+        }
+        return sum(
+            1 for s in slugs if cat_ws.get(s, DEFAULT_WORKSPACE_ID) in allowed_workspaces
+        )
 
     def _build_book_summary(
         self,
         slug: str,
         catalog_by_slug: dict[str, dict[str, str]],
         state_books: dict[str, Any],
+        *,
+        lib_epub_slugs: set[str] | None = None,
+        raw_dir_slugs: set[str] | None = None,
+        defer_metrics_flush: bool = False,
     ) -> dict[str, Any]:
         """Merge catalog, factory state, and on-disk files into one normalized book record."""
+        if not isinstance(slug, str) or not SLUG_RE.match(slug):
+            slug = validate_slug(slug)
+        work_dir = self.work_dir / slug
+        if work_dir.parent != self.work_dir:
+            raise PathTraversalError(f"Invalid work directory for slug: {slug!r}")
+
         cat = catalog_by_slug.get(slug, {})
         rec = state_books.get(slug) if isinstance(state_books.get(slug), dict) else {}
         rec_meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
 
-        raw_txt = self.find_raw_txt(slug)
-        work_dir = self.work_book_dir(slug)
-        chapters_path = resolve_contained_path(work_dir, "chapters.json")
-        bible_path = resolve_contained_path(work_dir, "story_bible.json")
-        translated_json_path = resolve_contained_path(work_dir, "translated.json")
-        translated_md_path = resolve_contained_path(work_dir, "translated.md")
-        report_path = resolve_contained_path(work_dir, "REPORT.md")
-        log_path = resolve_contained_path(work_dir, "factory.log")
-        cover_path = self.find_cover_file(slug)
-        epub_path = self.find_epub_file(slug)
+        work_files: dict[str, os.DirEntry[str]] = {}
+        if work_dir.is_dir():
+            try:
+                with os.scandir(work_dir) as it:
+                    for entry in it:
+                        if entry.is_file():
+                            work_files[entry.name.lower()] = entry
+            except OSError:
+                work_files = {}
+
+        if raw_dir_slugs is not None and slug not in raw_dir_slugs:
+            has_raw = False
+        else:
+            has_raw = self.find_raw_txt(slug) is not None
+
+        chapters_entry = work_files.get("chapters.json")
+        translated_entry = work_files.get("translated.json")
+        has_chapters = chapters_entry is not None
+        has_bible = "story_bible.json" in work_files
+        has_translated = translated_entry is not None
+        has_translated_md = "translated.md" in work_files
+        has_report = "report.md" in work_files
+        has_log = "factory.log" in work_files
+        has_cover = any(f"cover{ext}" in work_files for ext in COVER_EXTENSIONS)
+        if lib_epub_slugs is not None:
+            has_epub = (slug in lib_epub_slugs) or (f"{slug}.epub" in work_files)
+        else:
+            has_epub = self.find_epub_file(slug) is not None
 
         zh_title = cat.get("zh_title") or str(rec_meta.get("zh_title", "")).strip() or slug
         en_title = cat.get("en_title") or str(rec_meta.get("en_title", "")).strip() or zh_title
@@ -901,28 +1033,46 @@ class WorkspaceStore:
         book_id = cat.get("book_id") or str(rec_meta.get("book_id", "")).strip()
         workspace_id = cat.get("workspace_id") or str(rec_meta.get("workspace_id", "")).strip() or DEFAULT_WORKSPACE_ID
 
-        has_raw = raw_txt is not None
-        has_chapters = chapters_path.is_file()
-        has_bible = bible_path.is_file()
-        has_translated = translated_json_path.is_file()
-        has_translated_md = translated_md_path.is_file()
-        has_epub = epub_path is not None
-        has_cover = cover_path is not None
-        has_report = report_path.is_file()
-        has_log = log_path.is_file()
-
         chapters_count = int(rec.get("chapters_count", 0) or 0)
-        if chapters_count <= 0 and has_chapters:
-            cached_ch = self._cached_json_metrics(chapters_path, "chapters_count")
+        if chapters_count <= 0 and chapters_entry is not None:
+            try:
+                ch_stat = chapters_entry.stat()
+            except OSError:
+                ch_stat = None
+            cached_ch = self._cached_json_metrics(
+                work_dir / chapters_entry.name,
+                "chapters_count",
+                stat_result=ch_stat,
+                flush_disk=not defer_metrics_flush,
+            )
             if isinstance(cached_ch, int):
                 chapters_count = cached_ch
 
+        costs = rec.get("costs") if isinstance(rec.get("costs"), dict) else {}
+        pass1_usd = float(costs.get("pass1_usd", 0.0) or 0.0)
+        pass2_usd = float(costs.get("pass2_usd", 0.0) or 0.0)
+        total_usd = float(costs.get("total_usd", 0.0) or 0.0)
         english_words = int(rec.get("english_words", 0) or 0)
-        translated_metrics = (
-            self._cached_json_metrics(translated_json_path, "translated_metrics")
-            if has_translated
-            else None
+        pass2_qa = dict(rec.get("pass2_qa") or {})
+
+        needs_translated_metrics = has_translated and (
+            english_words <= 0
+            or chapters_count <= 0
+            or (pass2_usd == 0.0 and total_usd == 0.0)
+            or not pass2_qa
         )
+        translated_metrics: dict[str, Any] | None = None
+        if needs_translated_metrics and translated_entry is not None:
+            try:
+                tr_stat = translated_entry.stat()
+            except OSError:
+                tr_stat = None
+            translated_metrics = self._cached_json_metrics(
+                work_dir / translated_entry.name,
+                "translated_metrics",
+                stat_result=tr_stat,
+                flush_disk=not defer_metrics_flush,
+            )
         if isinstance(translated_metrics, dict):
             if english_words <= 0:
                 english_words = int(translated_metrics.get("english_words", 0) or 0)
@@ -955,16 +1105,11 @@ class WorkspaceStore:
             if has_report:
                 stages_completed.append("REPORT")
 
-        costs = rec.get("costs") if isinstance(rec.get("costs"), dict) else {}
-        pass1_usd = float(costs.get("pass1_usd", 0.0) or 0.0)
-        pass2_usd = float(costs.get("pass2_usd", 0.0) or 0.0)
         if pass2_usd == 0.0 and isinstance(translated_metrics, dict):
             pass2_usd = float(translated_metrics.get("estimated_cost_usd", 0.0) or 0.0)
-        total_usd = float(costs.get("total_usd", 0.0) or 0.0)
         if total_usd == 0.0 and (pass1_usd > 0.0 or pass2_usd > 0.0):
             total_usd = round(pass1_usd + pass2_usd, 6)
 
-        pass2_qa = dict(rec.get("pass2_qa") or {})
         if not pass2_qa and isinstance(translated_metrics, dict) and translated_metrics.get("qa_summary"):
             qa_sum = translated_metrics["qa_summary"]
             passed = int(qa_sum.get("passed_first_try", 0) or 0) + int(qa_sum.get("auto_healed", 0) or 0)
@@ -1033,8 +1178,43 @@ class WorkspaceStore:
         settings = self._load_studio_settings()
         state_books = state.get("books") if isinstance(state.get("books"), dict) else {}
 
+        lib_epub_slugs: set[str] = set()
+        if self.library_dir.is_dir():
+            try:
+                with os.scandir(self.library_dir) as it:
+                    for child in it:
+                        name = child.name
+                        if name.lower().endswith(".epub"):
+                            stem = name[:-5]
+                            if SLUG_RE.match(stem) and child.is_file():
+                                lib_epub_slugs.add(stem)
+            except OSError:
+                pass
+
+        raw_dir_slugs: set[str] = set()
+        if self.raw_dir.is_dir():
+            try:
+                with os.scandir(self.raw_dir) as it:
+                    for child in it:
+                        if SLUG_RE.match(child.name) and child.is_dir():
+                            raw_dir_slugs.add(child.name)
+            except OSError:
+                pass
+
         slugs = self._collect_book_slugs(catalog, state)
-        books = [self._build_book_summary(s, catalog_by_slug, state_books) for s in slugs]
+        books = [
+            self._build_book_summary(
+                s,
+                catalog_by_slug,
+                state_books,
+                lib_epub_slugs=lib_epub_slugs,
+                raw_dir_slugs=raw_dir_slugs,
+                defer_metrics_flush=True,
+            )
+            for s in slugs
+        ]
+        with self._lock:
+            self._flush_metrics_cache_unlocked()
         if allowed_workspaces is not None:
             books = [b for b in books if b.get("workspace_id", DEFAULT_WORKSPACE_ID) in allowed_workspaces]
 

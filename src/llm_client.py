@@ -7,6 +7,9 @@ import re
 import sys
 import threading
 import time
+import weakref
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, TypeVar
 
 import anthropic
@@ -110,6 +113,113 @@ FENCE_END_RE = re.compile(r"\n```$")
 T = TypeVar("T", bound=BaseModel)
 
 _thread_local = threading.local()
+_PROVIDER_COOLDOWN_LOCK = threading.Lock()
+_PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
+MAX_SHARED_RATE_LIMIT_WAIT_SECONDS = 15.0
+
+_CLIENT_THINK_LOCK = threading.RLock()
+_CLIENT_THINK_MODES: dict[int, dict[tuple[str, bool], str]] = {}
+_CLIENT_THINK_REFS: dict[int, weakref.ref[Any]] = {}
+
+
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    """Parse numeric or HTTP-date Retry-After header from an SDK exception response."""
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else getattr(exc, "headers", None)
+    if not headers:
+        return None
+    raw_val: Any = None
+    if hasattr(headers, "get"):
+        raw_val = headers.get("retry-after") or headers.get("Retry-After")
+    if raw_val is None:
+        return None
+    cleaned = str(raw_val).strip()
+    if not cleaned:
+        return None
+    try:
+        secs = float(cleaned)
+        if secs >= 0.0:
+            return min(60.0, secs)
+        return None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return min(60.0, max(0.0, delta))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _is_rate_limit_exception(exc: Exception) -> bool:
+    """Return True if exception represents HTTP 429 rate limiting."""
+    if getattr(exc, "status_code", None) == 429:
+        return True
+    name = type(exc).__name__
+    if "RateLimit" in name:
+        return True
+    return False
+
+
+def note_provider_rate_limit(provider: str, delay_seconds: float) -> None:
+    """Record a bounded shared cooldown deadline after a 429 rate-limit response."""
+    if not provider:
+        return
+    wait_s = min(MAX_SHARED_RATE_LIMIT_WAIT_SECONDS, max(0.0, float(delay_seconds)))
+    if wait_s <= 0.0:
+        return
+    deadline = time.monotonic() + wait_s
+    with _PROVIDER_COOLDOWN_LOCK:
+        prev = _PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0)
+        if deadline > prev:
+            _PROVIDER_COOLDOWN_UNTIL[provider] = deadline
+
+
+def wait_for_provider_cooldown(provider: str) -> None:
+    """Sleep briefly if another worker recently recorded a 429 cooldown for `provider`."""
+    if not provider:
+        return
+    with _PROVIDER_COOLDOWN_LOCK:
+        deadline = _PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0)
+    remaining = deadline - time.monotonic()
+    if remaining > 0.0:
+        time.sleep(min(MAX_SHARED_RATE_LIMIT_WAIT_SECONDS, remaining))
+
+
+def _get_cached_deepseek_think_mode(
+    client: Any, model: str, json_mode: bool
+) -> str | None:
+    """Return memoized working DeepSeek think-mode for this client instance, if any."""
+    cid = id(client)
+    with _CLIENT_THINK_LOCK:
+        ref = _CLIENT_THINK_REFS.get(cid)
+        if ref is None or ref() is not client:
+            return None
+        return _CLIENT_THINK_MODES.get(cid, {}).get((model, json_mode))
+
+
+def _set_cached_deepseek_think_mode(
+    client: Any, model: str, json_mode: bool, mode: str
+) -> None:
+    """Memoize working DeepSeek think-mode scoped strictly to `client` lifetime."""
+    cid = id(client)
+
+    def _cleanup(_ref: Any) -> None:
+        with _CLIENT_THINK_LOCK:
+            _CLIENT_THINK_MODES.pop(cid, None)
+            _CLIENT_THINK_REFS.pop(cid, None)
+
+    with _CLIENT_THINK_LOCK:
+        existing_ref = _CLIENT_THINK_REFS.get(cid)
+        if existing_ref is None or existing_ref() is not client:
+            try:
+                _CLIENT_THINK_REFS[cid] = weakref.ref(client, _cleanup)
+            except TypeError:
+                return
+            _CLIENT_THINK_MODES[cid] = {}
+        _CLIENT_THINK_MODES.setdefault(cid, {})[(model, json_mode)] = mode
 
 
 def get_openrouter_pricing(model: str | None) -> tuple[float, float]:
@@ -403,13 +513,20 @@ def _create_chat_completion_with_backoff(
     client: OpenAI, **kwargs: Any
 ) -> Any:
     """Call client.chat.completions.create with exponential backoff + jitter."""
+    rate_provider = str(kwargs.pop("_rate_limit_provider", "") or "")
     for attempt in range(MAX_API_BACKOFF_ATTEMPTS + 1):
+        wait_for_provider_cooldown(rate_provider)
         try:
             return client.chat.completions.create(**kwargs)
         except Exception as exc:
             if attempt >= MAX_API_BACKOFF_ATTEMPTS or not _is_retryable_openai_error(exc):
                 raise
             delay = min(30.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+            retry_after = _extract_retry_after_seconds(exc)
+            if retry_after is not None:
+                delay = max(delay, retry_after)
+            if _is_rate_limit_exception(exc):
+                note_provider_rate_limit(rate_provider, delay)
             print(
                 f"[API Retry {attempt + 1}/{MAX_API_BACKOFF_ATTEMPTS}] "
                 f"{type(exc).__name__} on {kwargs.get('model', 'model')} — retrying in {delay:.1f}s...",
@@ -503,7 +620,9 @@ def call_openai_json(
                 req["reasoning_effort"] = "high" if think_flag else "none"
 
         try:
-            resp = _create_chat_completion_with_backoff(client, **req)
+            resp = _create_chat_completion_with_backoff(
+                client, _rate_limit_provider=provider, **req
+            )
         except Exception as exc:
             if _is_bad_request_error(exc):
                 if provider == "deepseek" and deepseek_think_mode == "thinking":
@@ -526,14 +645,21 @@ def call_openai_json(
                     )
             raise
 
+        if provider == "deepseek":
+            _set_cached_deepseek_think_mode(client, model, True, deepseek_think_mode)
         raw_text = _extract_choice_text(resp)
         usage = extract_openai_usage(resp)
         if provider == "deepseek" and not think_flag:
             _warn_unexpected_deepseek_thought(model, usage)
         return strip_thinking_and_fences(raw_text), usage
 
+    initial_ds_mode = (
+        _get_cached_deepseek_think_mode(client, model, True)
+        if provider == "deepseek"
+        else None
+    ) or "thinking"
     total_usage = {"input": 0, "output": 0, "thought": 0, "cached_input": 0}
-    cleaned_text, usage1 = _run_once(use_thinking)
+    cleaned_text, usage1 = _run_once(use_thinking, deepseek_think_mode=initial_ds_mode)
     total_usage = _merge_usage(total_usage, usage1)
 
     try:
@@ -587,21 +713,25 @@ def call_openai_prose(
         return req
 
     if provider == "deepseek":
-        try:
-            resp = _create_chat_completion_with_backoff(client, **_build_req("thinking"))
-        except Exception as exc:
-            if not _is_bad_request_error(exc):
-                raise
+        ds_order = ("thinking", "reasoning_effort", "none")
+        cached_mode = _get_cached_deepseek_think_mode(client, model, False)
+        start_idx = ds_order.index(cached_mode) if cached_mode in ds_order else 0
+        resp = None
+        for mode_idx in range(start_idx, len(ds_order)):
+            mode = ds_order[mode_idx]
             try:
                 resp = _create_chat_completion_with_backoff(
-                    client, **_build_req("reasoning_effort")
+                    client, _rate_limit_provider=provider, **_build_req(mode)
                 )
-            except Exception as exc2:
-                if not _is_bad_request_error(exc2):
+                _set_cached_deepseek_think_mode(client, model, False, mode)
+                break
+            except Exception as exc:
+                if mode_idx == len(ds_order) - 1 or not _is_bad_request_error(exc):
                     raise
-                resp = _create_chat_completion_with_backoff(client, **_build_req("none"))
     else:
-        resp = _create_chat_completion_with_backoff(client, **_build_req("none"))
+        resp = _create_chat_completion_with_backoff(
+            client, _rate_limit_provider=provider, **_build_req("none")
+        )
 
     text = strip_thinking_and_fences(_extract_choice_text(resp))
     if not text:
@@ -823,6 +953,7 @@ def _is_retryable_anthropic_error(exc: Exception) -> bool:
 def _call_anthropic_with_backoff(fn: Any, **kwargs: Any) -> Any:
     """Execute an Anthropic SDK call with exponential backoff + jitter."""
     for attempt in range(MAX_API_BACKOFF_ATTEMPTS + 1):
+        wait_for_provider_cooldown("anthropic")
         try:
             return fn(**kwargs)
         except Exception as exc:
@@ -834,6 +965,11 @@ def _call_anthropic_with_backoff(fn: Any, **kwargs: Any) -> Any:
             if attempt >= MAX_API_BACKOFF_ATTEMPTS or not _is_retryable_anthropic_error(exc):
                 raise
             delay = min(30.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+            retry_after = _extract_retry_after_seconds(exc)
+            if retry_after is not None:
+                delay = max(delay, retry_after)
+            if _is_rate_limit_exception(exc):
+                note_provider_rate_limit("anthropic", delay)
             time.sleep(delay)
     raise RuntimeError("Exhausted API backoff attempts.")
 

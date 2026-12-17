@@ -88,7 +88,7 @@ export function createCollabController({
     slot.innerHTML = renderUpdateBannerHtml();
     slot.querySelector("#reader-reload-latest-btn")?.addEventListener("click", () => {
       state.remoteChapterUpdate = null;
-      loadChapterDetail(state.currentIndex, false);
+      loadChapterDetail(state.currentIndex, false, { forceReload: true });
     });
     slot.querySelector("#reader-dismiss-update-btn")?.addEventListener("click", () => {
       state.remoteChapterUpdate = null;
@@ -512,7 +512,7 @@ export function createCollabController({
       onMount: (modalEl) => {
         modalEl.querySelector("#reader-conflict-reload-btn")?.addEventListener("click", async () => {
           closeModal();
-          await loadChapterDetail(state.currentIndex, false);
+          await loadChapterDetail(state.currentIndex, false, { forceReload: true });
           notify?.(`Reloaded latest Chapter ${state.currentIndex}.`, "info");
         });
         modalEl.querySelector("#reader-conflict-rebase-btn")?.addEventListener("click", () => {

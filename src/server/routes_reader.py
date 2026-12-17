@@ -109,6 +109,11 @@ class ReaderRoutesMixin:
         ingest_mod = self._import_module("01_ingest")
         updated, stats = ingest_mod.remove_selected_boilerplate_lines(chapters, selected)
         atomic_write_json(chapters_path, updated, backup=True)
+        try:
+            reader_api_mod = self._import_module("server.reader_api")
+            reader_api_mod.invalidate_book_cache(self.store.work_dir, slug)
+        except Exception:
+            pass
         remaining = ingest_mod.detect_repeated_boilerplate(updated)
         send_json(
             handler,
@@ -126,7 +131,7 @@ class ReaderRoutesMixin:
         chapters_path, translated_path, _ = self._reader_paths(slug)
         q = parse_query_params(handler.path)
         page = max(1, int(get_query_param(q, "page", "1") or "1"))
-        page_size = max(1, min(500, int(get_query_param(q, "page_size", "50") or "50")))
+        page_size = max(1, min(2000, int(get_query_param(q, "page_size", "50") or "50")))
         search = (get_query_param(q, "q") or get_query_param(q, "search") or "").strip()
         qa_filter = (get_query_param(q, "qa_status") or get_query_param(q, "status") or "").strip()
 
@@ -279,15 +284,28 @@ class ReaderRoutesMixin:
         # Seed SQLite chapter row if absent so OCC checks work on first edit
         if self.db.get_chapter(slug, idx) is None:
             try:
-                existing_tr = json.loads(translated_path.read_text(encoding="utf-8"))
-                existing_ch = next(
-                    (
-                        c
-                        for c in (existing_tr.get("chapters") or [])
-                        if isinstance(c, dict) and int(c.get("index", -1)) == idx
-                    ),
-                    None,
+                existing_ch: dict[str, Any] | None = None
+                seeded_ok, seeded_res = _try_delegate(
+                    "server.reader_api",
+                    ("get_chapter",),
+                    {
+                        "work_dir": self.store.work_dir,
+                        "slug": slug,
+                        "index": idx,
+                    },
                 )
+                if seeded_ok and isinstance(seeded_res, dict):
+                    existing_ch = seeded_res
+                else:
+                    existing_tr = json.loads(translated_path.read_text(encoding="utf-8"))
+                    existing_ch = next(
+                        (
+                            c
+                            for c in (existing_tr.get("chapters") or [])
+                            if isinstance(c, dict) and int(c.get("index", -1)) == idx
+                        ),
+                        None,
+                    )
                 if existing_ch is not None:
                     self.db.save_chapter_occ(
                         slug,
@@ -357,6 +375,11 @@ class ReaderRoutesMixin:
             target["qa_issues"] = []
 
         atomic_write_json(translated_path, tr_data, backup=True)
+        try:
+            reader_api_mod = self._import_module("server.reader_api")
+            reader_api_mod.invalidate_book_cache(self.store.work_dir, slug)
+        except Exception:
+            pass
         md_path = resolve_contained_path(self.store.work_book_dir(slug), "translated.md")
         atomic_write_text(md_path, _rebuild_translated_md(chapters), backup=False)
 

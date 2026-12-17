@@ -72,7 +72,7 @@ class LibraryRoutesMixin:
     """Health, dashboard, catalog, books, covers, exports, library sync, analytics, search, and OPDS handlers."""
 
     def _handle_health(self, handler: BaseHTTPRequestHandler, _params: dict[str, str]) -> None:
-        dash = self.store.get_dashboard()
+        books_count = self.store.count_books()
         db_status = self.db.status()
         send_json(
             handler,
@@ -82,7 +82,7 @@ class LibraryRoutesMixin:
                 "version": SERVER_VERSION,
                 "python": platform.python_version(),
                 "workspace": str(self.root_dir),
-                "books_count": dash["totals"]["books"],
+                "books_count": books_count,
                 "active_jobs": self.jobs.active_count(),
                 "auth_enabled": self.auth.is_enabled(),
                 "tracker_running": False,
@@ -189,7 +189,7 @@ class LibraryRoutesMixin:
             pass
         try:
             reader_api_mod = self._import_module("server.reader_api")
-            reader_api_mod.invalidate_audit_cache(self.store.work_dir, slug)
+            reader_api_mod.invalidate_book_cache(self.store.work_dir, slug)
         except Exception:
             pass
         send_json(handler, 200, result)
@@ -210,10 +210,10 @@ class LibraryRoutesMixin:
         auto = get_query_bool(q, "auto", True)
         theme = get_query_param(q, "theme", "auto") or "auto"
 
-        detail = self.store.get_book_detail(slug)
         cover_path = self.store.find_cover_file(slug)
 
         if cover_path is None and auto:
+            detail = self.store.get_book_detail(slug)
             meta = detail.get("meta") or {}
             title = str(meta.get("en_title") or meta.get("zh_title") or slug)
             author = str(meta.get("author") or "Unknown")
@@ -234,7 +234,12 @@ class LibraryRoutesMixin:
         if cover_path is None or not cover_path.is_file():
             raise FileNotFoundError(f"Cover not found for slug {slug!r}.")
 
-        serve_static_file(handler, self.store.work_book_dir(slug), cover_path.name)
+        serve_static_file(
+            handler,
+            self.store.work_book_dir(slug),
+            cover_path.name,
+            cache_control="no-cache",
+        )
 
     def _handle_book_cover_post(self, handler: BaseHTTPRequestHandler, params: dict[str, str]) -> None:
         slug = self._assert_book_access(handler, params["slug"])

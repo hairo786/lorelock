@@ -1042,6 +1042,7 @@ def word_inflections(word: str) -> list[str]:
     return forms
 
 
+@functools.lru_cache(maxsize=4096)
 def build_term_pattern(en_term: str) -> re.Pattern[str] | None:
     """Build an inflection-, article-, and hyphen/space-aware regex for an English term."""
     normalized = " ".join(normalize_brackets(en_term).strip().lower().split())

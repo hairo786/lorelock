@@ -160,6 +160,11 @@ build_chapter_prompt_preview = _prompts.build_chapter_prompt_preview
 
 
 load_subtext_notes_checkpoint = _checkpoints.load_subtext_notes_checkpoint
+CHECKPOINT_FLUSH_CHAPTERS = _checkpoints.CHECKPOINT_FLUSH_CHAPTERS
+CHECKPOINT_FLUSH_SECONDS = _checkpoints.CHECKPOINT_FLUSH_SECONDS
+checkpoint_journal_path = _checkpoints.checkpoint_journal_path
+append_checkpoint_journal_entry = _checkpoints.append_checkpoint_journal_entry
+clear_checkpoint_journal = _checkpoints.clear_checkpoint_journal
 _load_prior_estimated_cost = _checkpoints._load_prior_estimated_cost
 _atomic_write_json = _checkpoints._atomic_write_json
 save_markdown_output = _checkpoints.save_markdown_output
@@ -540,6 +545,7 @@ def call_gemini_with_backoff(
     if service_tier == "flex":
         config_kwargs["service_tier"] = "flex"
     for attempt in range(MAX_API_BACKOFF_ATTEMPTS + 1):
+        llm_client.wait_for_provider_cooldown("gemini")
         try:
             response = client.models.generate_content(
                 model=model,
@@ -561,6 +567,11 @@ def call_gemini_with_backoff(
             if attempt >= MAX_API_BACKOFF_ATTEMPTS or not _is_retryable_api_error(exc):
                 raise
             delay = min(30.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+            retry_after = llm_client._extract_retry_after_seconds(exc)
+            if retry_after is not None:
+                delay = max(delay, retry_after)
+            if llm_client._is_rate_limit_exception(exc) or getattr(exc, "code", None) == 429:
+                llm_client.note_provider_rate_limit("gemini", delay)
             time.sleep(delay)
 
     raise RuntimeError("Exhausted API backoff attempts.")
@@ -1004,8 +1015,9 @@ def translate_chapter_chunked(
     calques: dict[str, str] | None = None,
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
+    chunk_workers: int = 1,
 ) -> tuple[str, tuple[int, int, int, int, int], dict[str, Any]]:
-    """Translate a chapter sequentially in paragraph-aligned chunks and stitch seamlessly."""
+    """Translate a chapter in paragraph-aligned chunks (optionally parallel) and stitch seamlessly."""
     index = int(chapter["index"])
     raw_title = str(chapter.get("title", ""))
     raw_text = str(chapter.get("text", ""))
@@ -1078,7 +1090,18 @@ def translate_chapter_chunked(
             flush=True,
         )
 
-    for chunk_num, chunk_text in enumerate(chunks, start=1):
+    can_fallback = bool(fallback_provider and fallback_provider != provider)
+
+    def _translate_one_chunk(
+        chunk_num: int, chunk_text: str
+    ) -> tuple[
+        int,
+        str,
+        tuple[int, int, int, int, int],
+        tuple[int, int, int, int, int],
+        bool,
+        llm_client.AnthropicRefusalError | None,
+    ]:
         chunk_chapter = {
             **chapter,
             "title": raw_title if chunk_num == 1 else "",
@@ -1132,13 +1155,15 @@ def translate_chapter_chunked(
         prompt = build_translation_prompt(
             chunk_chapter, chunk_context, qa_feedback=feedback, target_lang=resolved_target
         )
-        can_fallback = bool(fallback_provider and fallback_provider != provider)
         raw_chunk = ""
+        chunk_primary_toks = (0, 0, 0, 0, 0)
+        chunk_fb_toks = (0, 0, 0, 0, 0)
+        used_fallback = False
         refused_exc: llm_client.AnthropicRefusalError | None = None
         refused_in_text = False
 
         try:
-            raw_chunk, toks = _invoke_translation_model(
+            raw_chunk, chunk_primary_toks = _invoke_translation_model(
                 prompt,
                 thinking_level,
                 model=model,
@@ -1147,11 +1172,10 @@ def translate_chapter_chunked(
                 system_instruction=sys_inst,
                 service_tier=service_tier,
             )
-            primary_tokens = _add_tokens(primary_tokens, toks)
             if detect_refusal(raw_chunk) or detect_meta_chatter(raw_chunk):
                 refused_in_text = True
         except llm_client.AnthropicRefusalError as exc:
-            primary_tokens = _add_tokens(primary_tokens, _usage_dict_to_tuple(exc.usage))
+            chunk_primary_toks = _usage_dict_to_tuple(exc.usage)
             refused_exc = exc
 
         if refused_exc is not None or refused_in_text:
@@ -1172,7 +1196,7 @@ def translate_chapter_chunked(
                         target_lang=resolved_target,
                     )
                 )
-                raw_chunk, fb_toks = _invoke_translation_model(
+                raw_chunk, chunk_fb_toks = _invoke_translation_model(
                     fallback_prompt,
                     thinking_level,
                     model=fallback_model,
@@ -1181,37 +1205,27 @@ def translate_chapter_chunked(
                     system_instruction=sys_inst,
                     service_tier=service_tier,
                 )
-                fallback_tokens = _add_tokens(fallback_tokens, fb_toks)
-                fallback_chunks.append(chunk_num)
+                used_fallback = True
             elif refused_exc is not None:
-                p_in, p_out, p_thought, p_cached, p_write = primary_tokens
-                raise llm_client.AnthropicRefusalError(
-                    str(refused_exc),
-                    usage={
-                        "input": p_in,
-                        "output": p_out,
-                        "thought": p_thought,
-                        "cached_input": p_cached,
-                        "cache_write_input": p_write,
-                    },
-                    text=refused_exc.text,
-                    reason=getattr(refused_exc, "reason", "stop_reason='refusal'"),
-                ) from refused_exc
+                return (
+                    chunk_num,
+                    "",
+                    chunk_primary_toks,
+                    chunk_fb_toks,
+                    False,
+                    refused_exc,
+                )
 
         if chunk_num == 1:
-            translated_parts.append(
-                normalize_chapter_header(
-                    raw_chunk,
-                    index,
-                    raw_title,
-                    source_lang=resolved_lang,
-                    target_lang=resolved_target,
-                )
+            part = normalize_chapter_header(
+                raw_chunk,
+                index,
+                raw_title,
+                source_lang=resolved_lang,
+                target_lang=resolved_target,
             )
         else:
             part = _strip_leading_chapter_header(raw_chunk)
-            if part:
-                translated_parts.append(part)
 
         with _print_lock:
             print(
@@ -1219,6 +1233,53 @@ def translate_chapter_chunked(
                 f"chunk {chunk_num}/{total_chunks} complete.",
                 flush=True,
             )
+        return chunk_num, part, chunk_primary_toks, chunk_fb_toks, used_fallback, None
+
+    chunk_results: list[
+        tuple[
+            int,
+            str,
+            tuple[int, int, int, int, int],
+            tuple[int, int, int, int, int],
+            bool,
+            llm_client.AnthropicRefusalError | None,
+        ]
+    ] = []
+    effective_chunk_workers = max(1, min(int(chunk_workers or 1), total_chunks))
+    if effective_chunk_workers > 1:
+        with ThreadPoolExecutor(max_workers=effective_chunk_workers) as chunk_pool:
+            chunk_futures = [
+                chunk_pool.submit(_translate_one_chunk, c_num, c_text)
+                for c_num, c_text in enumerate(chunks, start=1)
+            ]
+            for fut in as_completed(chunk_futures):
+                chunk_results.append(fut.result())
+        chunk_results.sort(key=lambda item: item[0])
+    else:
+        for c_num, c_text in enumerate(chunks, start=1):
+            chunk_results.append(_translate_one_chunk(c_num, c_text))
+
+    for c_num, part, c_prim_toks, c_fb_toks, used_fb, c_refused_exc in chunk_results:
+        primary_tokens = _add_tokens(primary_tokens, c_prim_toks)
+        fallback_tokens = _add_tokens(fallback_tokens, c_fb_toks)
+        if c_refused_exc is not None:
+            p_in, p_out, p_thought, p_cached, p_write = primary_tokens
+            raise llm_client.AnthropicRefusalError(
+                str(c_refused_exc),
+                usage={
+                    "input": p_in,
+                    "output": p_out,
+                    "thought": p_thought,
+                    "cached_input": p_cached,
+                    "cache_write_input": p_write,
+                },
+                text=c_refused_exc.text,
+                reason=getattr(c_refused_exc, "reason", "stop_reason='refusal'"),
+            ) from c_refused_exc
+        if used_fb:
+            fallback_chunks.append(c_num)
+        if part:
+            translated_parts.append(part)
 
     stitched = "\n\n".join(p for p in translated_parts if p).strip()
     sanitized = sanitize_chapter_markdown(
@@ -1313,6 +1374,7 @@ def heal_chapter_from_initial(
     cached_book_context: str | None = None,
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
+    chunk_workers: int = 1,
 ) -> dict[str, Any]:
     """Run synchronous self-healing retries (Split Rescue / Guarded Surgery / full retry)."""
     index = int(chapter["index"])
@@ -1676,6 +1738,7 @@ def translate_chapter(
     cached_book_context: str | None = None,
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
+    chunk_workers: int = 1,
 ) -> dict[str, Any]:
     """Translate a single chapter with proactive mega-chapter chunking, QA checks, and healing."""
     index = int(chapter["index"])
@@ -1722,6 +1785,7 @@ def translate_chapter(
                 calques=calques,
                 next_chapter_by_index=next_chapter_by_index,
                 lookahead_pct=effective_pct,
+                **({"chunk_workers": chunk_workers} if chunk_workers > 1 else {}),
             )
         else:
             prompt = build_translation_prompt(
@@ -1989,17 +2053,13 @@ def main(argv: list[str] | None = None) -> int:
         getattr(args, "target_lang", "en")
     )
     calques_override: Path | None = getattr(args, "calques", None)
-    loaded_calques = (
-        load_calques(calques_override, source_lang=resolved_source_lang)
-        if calques_override is not None or resolved_source_lang != "zh"
-        else None
-    )
+    loaded_calques = load_calques(calques_override, source_lang=resolved_source_lang)
     lang_call_kw: dict[str, Any] = {}
     if resolved_source_lang != "zh":
         lang_call_kw["source_lang"] = resolved_source_lang
     if resolved_target_lang != "en":
         lang_call_kw["target_lang"] = resolved_target_lang
-    if loaded_calques is not None:
+    if calques_override is not None or resolved_source_lang != "zh" or loaded_calques:
         lang_call_kw["calques"] = loaded_calques
 
     recap_by_index = {
@@ -2286,6 +2346,24 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                 )
 
+            def _flush_sync_checkpoint() -> None:
+                save_translation_checkpoint(
+                    results_by_index=results_by_index,
+                    out_json=args.out_json,
+                    chapters_path=args.chapters,
+                    bible_path=args.bible,
+                    workers=args.workers,
+                    max_retries=args.max_retries,
+                    batch_mode=False,
+                    model=args.model,
+                    heal_model=heal_model,
+                    provider=args.provider,
+                    service_tier=effective_service_tier,
+                    source_lang=resolved_source_lang,
+                    **({"target_lang": resolved_target_lang} if resolved_target_lang != "en" else {}),
+                    estimated_cost_usd=_effective_book_cost(completed_this_run),
+                )
+
             with ThreadPoolExecutor(max_workers=args.workers) as executor:
                 futures = [
                     executor.submit(_run_one_chapter, chapter)
@@ -2293,41 +2371,47 @@ def main(argv: list[str] | None = None) -> int:
                 ]
                 completed_count = 0
                 total_pending = len(pending_chapters)
-                for future in as_completed(futures):
-                    res = future.result()
-                    res_idx = int(res["index"])
-                    results_by_index[res_idx] = res
-                    completed_this_run.add(res_idx)
-                    save_translation_checkpoint(
-                        results_by_index=results_by_index,
-                        out_json=args.out_json,
-                        chapters_path=args.chapters,
-                        bible_path=args.bible,
-                        workers=args.workers,
-                        max_retries=args.max_retries,
-                        batch_mode=False,
-                        model=args.model,
-                        heal_model=heal_model,
-                        provider=args.provider,
-                        service_tier=effective_service_tier,
-                        source_lang=resolved_source_lang,
-                        **({"target_lang": resolved_target_lang} if resolved_target_lang != "en" else {}),
-                        estimated_cost_usd=_effective_book_cost(completed_this_run),
-                    )
-                    completed_count += 1
-                    print(
-                        f"[Progress {completed_count}/{total_pending}] Chapter {res['index']}: "
-                        f"{res['qa_status']} (retries={res['retries']}, "
-                        f"words={res['english_word_count']}, issues={len(res['qa_issues'])})",
-                        flush=True,
-                    )
+                last_flush_ts = time.monotonic()
+                dirty_since_flush = False
+                try:
+                    for future in as_completed(futures):
+                        res = future.result()
+                        res_idx = int(res["index"])
+                        results_by_index[res_idx] = res
+                        completed_this_run.add(res_idx)
+                        append_checkpoint_journal_entry(args.out_json, res)
+                        dirty_since_flush = True
+                        completed_count += 1
+                        now_ts = time.monotonic()
+                        if (
+                            completed_count % CHECKPOINT_FLUSH_CHAPTERS == 0
+                            or (now_ts - last_flush_ts) >= CHECKPOINT_FLUSH_SECONDS
+                        ):
+                            _flush_sync_checkpoint()
+                            last_flush_ts = now_ts
+                            dirty_since_flush = False
+                        print(
+                            f"[Progress {completed_count}/{total_pending}] Chapter {res['index']}: "
+                            f"{res['qa_status']} (retries={res['retries']}, "
+                            f"words={res['english_word_count']}, issues={len(res['qa_issues'])})",
+                            flush=True,
+                        )
+                finally:
+                    if dirty_since_flush:
+                        _flush_sync_checkpoint()
 
     if getattr(args, "literary_escalation", False) and pending_chapters:
         pending_by_idx = {int(ch["index"]): ch for ch in pending_chapters}
+        escalation_candidates: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
         for idx, ch in pending_by_idx.items():
             rec = results_by_index.get(idx)
-            if not rec or "escalation" in rec:
-                continue
+            if rec and "escalation" not in rec:
+                escalation_candidates.append((idx, ch, rec))
+
+        def _run_escalation_item(
+            item: tuple[int, dict[str, Any], dict[str, Any]],
+        ) -> tuple[int, str, list[str], int, float, dict[str, Any] | None]:
+            idx, ch, rec = item
             ch_notes = scout_notes_by_index.get(idx)
             ctx = build_chapter_context(
                 ch,
@@ -2362,7 +2446,14 @@ def main(argv: list[str] | None = None) -> int:
                     else {}
                 ),
             )
-            if esc_meta is not None:
+            return idx, esc_tr, esc_issues, esc_words, esc_ratio, esc_meta
+
+        def _apply_escalation_result(
+            res_tuple: tuple[int, str, list[str], int, float, dict[str, Any] | None],
+        ) -> None:
+            idx, esc_tr, esc_issues, esc_words, esc_ratio, esc_meta = res_tuple
+            rec = results_by_index.get(idx)
+            if rec is not None and esc_meta is not None:
                 rec["escalation"] = esc_meta
                 if esc_meta.get("accepted"):
                     rec["translation"] = esc_tr
@@ -2371,6 +2462,20 @@ def main(argv: list[str] | None = None) -> int:
                     rec["completeness_ratio"] = esc_ratio
                     if not esc_issues and rec.get("qa_status") == "flagged":
                         rec["qa_status"] = "auto_healed"
+
+        if len(escalation_candidates) > 1 and args.workers > 1:
+            with ThreadPoolExecutor(
+                max_workers=min(args.workers, len(escalation_candidates))
+            ) as esc_pool:
+                esc_futures = [
+                    esc_pool.submit(_run_escalation_item, item)
+                    for item in escalation_candidates
+                ]
+                for fut in as_completed(esc_futures):
+                    _apply_escalation_result(fut.result())
+        else:
+            for item in escalation_candidates:
+                _apply_escalation_result(_run_escalation_item(item))
 
     enable_tl_notes = bool(getattr(args, "tl_notes", False))
     for idx, rec in results_by_index.items():

@@ -3,6 +3,7 @@
 import json
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -38,13 +39,29 @@ def resolve_calques_path(
     profile = lang_profiles.get_language_profile(source_lang)
     return app_paths.resolve_calques_file(profile.calques_filename)
 
+_CALQUES_LOCK = threading.RLock()
+_CALQUES_CACHE: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
+
+
 def load_calques(
     path: Path | None = None, *, source_lang: str = "zh"
 ) -> dict[str, str]:
     """Load optional calques JSON map (source term -> natural English guidance), returning {} if missing."""
     target = resolve_calques_path(source_lang=source_lang, calques_path=path)
+    cache_key = str(target)
     if not target.is_file():
+        with _CALQUES_LOCK:
+            _CALQUES_CACHE.pop(cache_key, None)
         return {}
+    try:
+        st = target.stat()
+    except OSError:
+        return {}
+    sig = (int(st.st_mtime_ns), int(st.st_size))
+    with _CALQUES_LOCK:
+        cached = _CALQUES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
     except Exception:
@@ -65,7 +82,9 @@ def load_calques(
                 guide = str(item.get("guidance") or item.get("en") or "").strip()
                 if term and guide:
                     mapping[term] = guide
-    return mapping
+    with _CALQUES_LOCK:
+        _CALQUES_CACHE[cache_key] = (sig, mapping)
+    return dict(mapping)
 
 def build_system_instruction(
     source_lang: str = "zh",
@@ -405,9 +424,16 @@ def match_bible_entries(
         if zh:
             candidate_terms.add(zh)
 
+    blob_chars = set(source_blob)
+    present_terms = [
+        term
+        for term in candidate_terms
+        if term and term[0] in blob_chars and term in source_blob
+    ]
+
     remaining_blob = source_blob
     matched_terms: set[str] = set()
-    for term in sorted(candidate_terms, key=lambda t: (-len(t), t)):
+    for term in sorted(present_terms, key=lambda t: (-len(t), t)):
         if term in remaining_blob:
             matched_terms.add(term)
             remaining_blob = remaining_blob.replace(term, "\x00" * len(term))
