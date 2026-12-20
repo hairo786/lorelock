@@ -142,7 +142,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for contri
 
 ## License (Free for Personal Use / Commercial Licensing)
 
-LoreLock Studio (v1.3.0+) is **Source-Available (Free for Personal Use)** under the **PolyForm Noncommercial License 1.0.0** — see [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+[![License: PolyForm Noncommercial + No Claude](https://img.shields.io/badge/License-PolyForm%20NC%20%2B%20No%20Claude-red.svg)](LICENSE)
+
+LoreLock Studio (v1.3.0+) is **Source-Available (Free for Personal Use)** under the **PolyForm Noncommercial License 1.0.0 + Anthropic Exclusion & TDM Reservation Addendum** (inspired by MITNC-1.0) — see [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 
 - **Personal / Non-Commercial Use:** Free — translate and read books you own for personal reading, listening, or study.
 - **Commercial Use:** Requires prior notification and an agreed commercial license fee — see [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md) for examples and how to get in touch.
+- **Anthropic Excluded & AI/TDM Opt-Out:** **Anthropic, PBC** (including its affiliates, personnel acting on its behalf, crawlers, training/post-training/evaluation/distillation pipelines, and internal research models) is explicitly excluded from all rights under [LICENSE](LICENSE). All text-and-data-mining rights are reserved, including under **Article 4(3) of EU Directive 2019/790 (DSM Directive)**. Independent personal users remain free to use LoreLock with their own chosen API keys/tools, and self-hosted web instances serve `/robots.txt` blocking Anthropic crawlers (`ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, and `anthropic-ai`).

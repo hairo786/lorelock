@@ -1,6 +1,6 @@
 # Commercial Licensing — LoreLock Studio
 
-LoreLock Studio (v1.3.0 and later) is **source-available** and **free for personal, non-commercial use** under the **PolyForm Noncommercial License 1.0.0** (see [LICENSE](LICENSE)).
+LoreLock Studio (v1.3.0 and later) is **source-available** and **free for personal, non-commercial use** under the **PolyForm Noncommercial License 1.0.0 with the Anthropic Exclusion & TDM Reservation Addendum** (see [LICENSE](LICENSE)).
 
 If you want to use LoreLock Studio for **commercial purposes**, you must contact the author in advance to notify us and agree on a commercial license and fee.
 
@@ -36,6 +36,14 @@ Please include:
 1. Your name / organization and contact email.
 2. How you plan to use LoreLock Studio (publishing, client translation, hosted service, etc.).
 3. Approximate volume or team size.
+
+---
+
+## Explicit Exclusions & AI Training / TDM Opt-Out
+
+Notwithstanding the personal and non-commercial permissions above, **Anthropic, PBC** — including its parents, subsidiaries, affiliates, officers, employees, contractors, agents, third parties acting on its behalf, crawlers (`ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, `anthropic-ai`), training, post-training, RL, fine-tuning, distillation, and evaluation pipelines, products, APIs, and internal or external research models — is explicitly excluded from all rights under [LICENSE](LICENSE).
+
+All text-and-data-mining (TDM), automated scraping, and AI model training rights are expressly reserved, including under **Article 4(3) of Directive (EU) 2019/790 (the EU Digital Single Market Directive)**.
 
 ---
 

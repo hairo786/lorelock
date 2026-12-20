@@ -460,6 +460,17 @@ class LoreLockServer(
                     headers={"Cache-Control": "no-cache"},
                 )
                 return True
+        if raw_path == "/robots.txt":
+            robots_path = self.store.web_dir / "robots.txt"
+            if robots_path.is_file():
+                send_bytes(
+                    handler,
+                    200,
+                    robots_path.read_bytes(),
+                    "text/plain; charset=utf-8",
+                    headers={"Cache-Control": "no-cache"},
+                )
+                return True
         rel = "index.html" if raw_path in ("", "/") else raw_path.lstrip("/")
         if serve_static_file(handler, self.store.web_dir, rel):
             return True

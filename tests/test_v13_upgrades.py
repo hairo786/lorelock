@@ -149,16 +149,36 @@ def _http_json(
 
 
 class TestV13LicenseAndPackaging(unittest.TestCase):
-    """Verify PolyForm Noncommercial 1.0.0 transition and v1.3.0 version bumps."""
+    """Verify PolyForm Noncommercial 1.0.0 transition, Anthropic exclusion, and v1.3.0 version bumps."""
 
     def test_license_and_version_metadata(self) -> None:
         lic = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
         self.assertIn("PolyForm Noncommercial License 1.0.0", lic)
         self.assertIn("https://github.com/hairo786/lorelock", lic)
+        self.assertIn("Anthropic, PBC", lic)
+        self.assertIn("Directive (EU) 2019/790", lic)
+        self.assertIn("Article 4(3)", lic)
+        self.assertIn("ClaudeBot", lic)
 
         comm = (REPO_ROOT / "COMMERCIAL_LICENSE.md").read_text(encoding="utf-8")
         self.assertIn("Commercial License", comm)
         self.assertIn("PolyForm Noncommercial License 1.0.0", comm)
+        self.assertIn("Anthropic, PBC", comm)
+        self.assertIn("2019/790", comm)
+
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("Anthropic, PBC", readme)
+        self.assertIn("2019/790", readme)
+
+        robots = (WEB_DIR / "robots.txt").read_text(encoding="utf-8")
+        for agent in (
+            "ClaudeBot",
+            "Claude-Web",
+            "Claude-User",
+            "Claude-SearchBot",
+            "anthropic-ai",
+        ):
+            self.assertIn(f"User-agent: {agent}\nDisallow: /", robots)
 
         pyproj = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('version = "1.3.0"', pyproj)
@@ -166,6 +186,22 @@ class TestV13LicenseAndPackaging(unittest.TestCase):
 
         spec = (REPO_ROOT / "lorelock.spec").read_text(encoding="utf-8")
         self.assertIn('"windows_tray"', spec)
+
+    def test_robots_txt_served_publicly_even_with_auth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_workspace(root)
+            with LoreLockServer(root, host="127.0.0.1", port=0, require_auth=True) as srv:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"http://127.0.0.1:{srv.port}/robots.txt", timeout=10) as resp:
+                    body = resp.read().decode("utf-8")
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(
+                        (resp.headers.get("Content-Type") or "").startswith("text/plain")
+                    )
+                    self.assertIn("User-agent: ClaudeBot", body)
+                    self.assertIn("User-agent: anthropic-ai", body)
+                    self.assertIn("Disallow: /", body)
 
 
 class TestWindowsTrayAndShutdown(unittest.TestCase):

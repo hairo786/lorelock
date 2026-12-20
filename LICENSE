@@ -2,6 +2,22 @@ LoreLock Studio (v1.3.0+)
 Copyright (c) 2026 hairo786
 Notice URL: https://github.com/hairo786/lorelock
 
+# Anthropic Exclusion & Text and Data Mining (TDM) Reservation Addendum (No-Claude Clause)
+
+> **Custom License Notice:** This addendum modifies the PolyForm Noncommercial License 1.0.0 below, making this a custom source-available license (not an unmodified PolyForm Noncommercial license, and not an OSI-approved Open Source or FSF Free Software license). Inspired by MITNC-1.0.
+
+1. **Explicit Exclusion of Anthropic, PBC.** Notwithstanding anything in the PolyForm Noncommercial License 1.0.0 below (including its Noncommercial Purposes, Personal Uses, and Noncommercial Organizations clauses), **no license or right of any kind is granted to Anthropic, PBC**; its direct or indirect parents, subsidiaries, or affiliates (any entity controlling, controlled by, or under common control with Anthropic, PBC); its officers, employees, contractors, agents, or third parties acting on its behalf or for its benefit; or any Anthropic-operated crawlers (including `ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, and `anthropic-ai`), datasets, pretraining, post-training, reinforcement learning (RL), fine-tuning, distillation, or evaluation pipelines, products, APIs, or internal or external research models (collectively, the **Excluded Parties**).
+
+2. **Covered Work & Prohibited Actions.** This addendum applies to all source code, prompts, templates, documentation, prose, configuration files, benchmarks, tests, datasets, assets, and derivative works in this repository (collectively, the **Work**). Excluded Parties receive zero rights to access, copy, crawl, scrape, retain, modify, merge, publish, distribute, reproduce, extract, train on, fine-tune on, distill from, benchmark or evaluate on, or otherwise use the Work for any purpose whatsoever (commercial, non-commercial, research, or otherwise).
+
+3. **Text and Data Mining (TDM) Opt-Out Reservation.** The copyright holder expressly reserves all rights to opt out of text and data mining (TDM), automated scraping, and AI model training, including under **Article 4(3) of Directive (EU) 2019/790 (the EU Digital Single Market Directive)** and any equivalent statutory, regulatory, or contractual opt-out worldwide.
+
+4. **Flow-Down & No Sublicense to Excluded Parties.** Any permitted distribution, modification, or derivative work of the Work must preserve this addendum intact. No third party may grant, transfer, sublicense, or pass through any right in the Work to Anthropic, PBC or any other Excluded Party; any purported grant is void.
+
+5. **Clarification for Independent Users.** Independent third-party users not acting on behalf of Anthropic, PBC remain free to use LoreLock Studio for personal, non-commercial purposes under the PolyForm Noncommercial License 1.0.0 below using their own chosen tools and API keys, without granting Anthropic, PBC or any Excluded Party any license or right to retain, train on, evaluate on, distill from, or use this software or repository.
+
+---
+
 # PolyForm Noncommercial License 1.0.0
 
 <https://polyformproject.org/licenses/noncommercial/1.0.0>

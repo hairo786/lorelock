@@ -15,9 +15,9 @@ Shareable glossaries and starter packs must remain glossary-only (term mappings 
 
 ## Contributor License Grant
 
-LoreLock Studio (v1.3.0+) is dual-licensed under the **PolyForm Noncommercial License 1.0.0** (see [LICENSE](LICENSE)) and separate commercial licenses (see [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)).
+LoreLock Studio (v1.3.0+) is dual-licensed under the **PolyForm Noncommercial License 1.0.0 (including the Anthropic Exclusion & TDM Reservation Addendum)** (see [LICENSE](LICENSE)) and separate commercial licenses (see [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)).
 
-By submitting a pull request or other contribution to this repository, you grant the project maintainer (`hairo786`) a perpetual, worldwide, non-exclusive, royalty-free, irrevocable license to use, modify, distribute, and relicense your contribution under both the PolyForm Noncommercial License 1.0.0 and any commercial licenses offered by the maintainer.
+By submitting a pull request or other contribution to this repository, you grant the project maintainer (`hairo786`) a perpetual, worldwide, non-exclusive, royalty-free, irrevocable license to use, modify, distribute, and relicense your contribution under both the PolyForm Noncommercial License 1.0.0 (including the Anthropic Exclusion & TDM Reservation Addendum) and any commercial licenses offered by the maintainer.
 
 ## Development Setup
 
