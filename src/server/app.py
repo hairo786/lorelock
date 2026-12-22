@@ -483,6 +483,20 @@ class LoreLockServer(
                     headers={"Cache-Control": "no-cache"},
                 )
                 return True
+        if raw_path == "/sw.js":
+            sw_path = self.store.web_dir / "sw.js"
+            if sw_path.is_file():
+                send_bytes(
+                    handler,
+                    200,
+                    sw_path.read_bytes(),
+                    "application/javascript; charset=utf-8",
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "Service-Worker-Allowed": "/",
+                    },
+                )
+                return True
         rel = "index.html" if raw_path in ("", "/") else raw_path.lstrip("/")
         if serve_static_file(handler, self.store.web_dir, rel):
             return True
@@ -721,6 +735,29 @@ class LoreLockServer(
         r.add("GET", "/api/system/paths", self._handle_system_paths)
         r.add("POST", "/api/system/open-folder", self._handle_system_open_folder)
         r.add("POST", "/api/system/shutdown", self._handle_system_shutdown)
+
+        # v1.5.0 Reader, Language-Learner & Commercial Upgrades
+        r.add("POST", "/api/demo/install", self._handle_demo_install)
+        r.add("GET", "/api/books/{slug}/bible/glossary-tooltips", self._handle_bible_glossary_tooltips)
+        r.add("GET", "/api/books/{slug}/bible/graph", self._handle_bible_graph)
+        r.add("GET", "/api/books/{slug}/pronunciation", self._handle_pronunciation_get)
+        r.add("PUT", "/api/books/{slug}/pronunciation", self._handle_pronunciation_put)
+        r.add("POST", "/api/books/{slug}/pronunciation/seed", self._handle_pronunciation_seed)
+        r.add("GET", "/api/series", self._handle_series_list)
+        r.add("POST", "/api/series", self._handle_series_upsert)
+        r.add("DELETE", "/api/series/{series_id}", self._handle_series_delete)
+        r.add("POST", "/api/series/{series_id}/sync/{slug}", self._handle_series_sync)
+        r.add("POST", "/api/series/{series_id}/apply/{slug}", self._handle_series_apply)
+        r.add("POST", "/api/books/{slug}/chapters/{index}/judge", self._handle_chapter_judge)
+        r.add("GET", "/api/books/{slug}/export/anki", self._handle_export_anki)
+        r.add("GET", "/api/books/{slug}/export/bilingual-epub", self._handle_export_bilingual_epub)
+        r.add("GET", "/api/books/{slug}/export/read-along-epub", self._handle_export_read_along_epub)
+        r.add("GET", "/api/books/{slug}/audio/chapter/{index}", self._handle_chapter_audio_stream)
+        r.add(
+            "GET",
+            "/api/books/{slug}/audio/chapter/{index}/timings",
+            self._handle_chapter_audio_timings,
+        )
 
 
 

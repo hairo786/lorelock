@@ -40,9 +40,9 @@ const PROVIDER_CARDS = [
   },
   {
     id: "openai",
-    name: "OpenAI (TTS Audiobooks)",
+    name: "OpenAI — GPT-5 / GPT-4o & TTS",
     envVar: "OPENAI_API_KEY",
-    description: "Optional neural speech synthesis backend (gpt-4o-mini-tts / tts-1) for MP3 & M4B audiobooks.",
+    description: "Powers GPT-5, GPT-5 Mini, and GPT-4o novel translation & Story Bible extraction, plus neural TTS audiobooks (gpt-4o-mini-tts / tts-1).",
   },
 ];
 
@@ -1126,17 +1126,13 @@ export async function render(container) {
                     >
                       ${isRemoving ? "Removing..." : "Remove"}
                     </button>
-                    ${
-                      card.id !== "openai"
-                        ? `<button
-                            class="btn btn-secondary"
-                            data-smoke-test="${card.id}"
-                            ${runningSmokeFor ? "disabled" : ""}
-                          >
-                            ${isTesting ? "Starting..." : "Run Smoke Test"}
-                          </button>`
-                        : ""
-                    }
+                    <button
+                      class="btn btn-secondary"
+                      data-smoke-test="${card.id}"
+                      ${runningSmokeFor ? "disabled" : ""}
+                    >
+                      ${isTesting ? "Starting..." : "Run Smoke Test"}
+                    </button>
                   </div>
                 </div>
               `;
@@ -1172,10 +1168,16 @@ export async function render(container) {
             <div>
               <label for="def-provider">Default Provider</label>
               <select id="def-provider" class="select">
-                ${["anthropic", "gemini", "deepseek", "openrouter"]
+                ${[
+                  ["anthropic", "Anthropic Claude"],
+                  ["gemini", "Google Gemini"],
+                  ["deepseek", "DeepSeek"],
+                  ["openai", "OpenAI — GPT-5 / GPT-4o"],
+                  ["openrouter", "OpenRouter (1-Key All Models)"],
+                ]
                   .map(
-                    (p) =>
-                      `<option value="${p}" ${defaults.default_provider === p ? "selected" : ""}>${p}</option>`
+                    ([p, label]) =>
+                      `<option value="${p}" ${defaults.default_provider === p ? "selected" : ""}>${escapeHtml(label)}</option>`
                   )
                   .join("")}
               </select>

@@ -7,10 +7,11 @@ import random
 import re
 import sys
 import time
+import warnings
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, TypedDict
 
 from dotenv import load_dotenv
 from google import genai
@@ -504,6 +505,11 @@ class WorldProfile(BaseModel):
     discovered_topics: list[str]
 
 
+class EvolutionNote(TypedDict):
+    chapter: int
+    note: str
+
+
 class CharacterEntry(BaseModel):
     zh: str
     en: str
@@ -512,6 +518,28 @@ class CharacterEntry(BaseModel):
     role: str
     address_notes: str
     speech_style: str = ""
+    first_appearance_chapter: int = 1
+    pronunciation: str = ""
+    evolution_notes: list[EvolutionNote] = Field(default_factory=list)
+
+
+CharacterProfile = CharacterEntry
+
+
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message=r'Field name "register" in "RelationshipEntry" shadows an attribute in parent "BaseModel"',
+        category=UserWarning,
+    )
+
+    class RelationshipEntry(BaseModel):
+        source: str
+        target: str
+        relation: str
+        address_form: str = ""
+        register: str = ""
+        chapter: int = 1
 
 
 class HierarchyTier(BaseModel):
@@ -530,6 +558,8 @@ class LoreEntry(BaseModel):
     zh: str
     en: str
     usage_note: str
+    first_appearance_chapter: int = 1
+    pronunciation: str = ""
 
 
 class ChapterRecap(BaseModel):
@@ -543,6 +573,7 @@ class StoryBible(BaseModel):
     hierarchies: list[HierarchyLadder]
     lore_entries: list[LoreEntry]
     chapter_recaps: list[ChapterRecap]
+    relationships: list[RelationshipEntry] = Field(default_factory=list)
 
 
 class CharacterAliasUpdate(BaseModel):
@@ -557,6 +588,7 @@ class StoryBibleDelta(BaseModel):
     new_hierarchies: list[HierarchyLadder]
     new_lore_entries: list[LoreEntry]
     chapter_recaps: list[ChapterRecap]
+    relationships: list[RelationshipEntry] = Field(default_factory=list)
 
 
 class CollisionFix(BaseModel):
@@ -836,6 +868,90 @@ def _split_zh_and_en(zh_raw: str, en_raw: str) -> list[tuple[str, str]]:
     return [(zh_part, shared_en) for zh_part in zh_parts]
 
 
+def _clean_evolution_notes(raw_notes: Any) -> list[EvolutionNote]:
+    """Normalize, deduplicate, and sort character evolution_notes by chapter."""
+    cleaned: list[EvolutionNote] = []
+    seen: set[tuple[int, str]] = set()
+    if not isinstance(raw_notes, list):
+        return cleaned
+    for item in raw_notes:
+        if isinstance(item, dict):
+            raw_ch = item.get("chapter", 1)
+            raw_note = item.get("note", "")
+        else:
+            raw_ch = getattr(item, "chapter", 1)
+            raw_note = getattr(item, "note", "")
+        note_text = str(raw_note or "").strip()
+        if not note_text:
+            continue
+        try:
+            ch_num = max(1, int(raw_ch))
+        except (TypeError, ValueError):
+            ch_num = 1
+        dedup_key = (ch_num, note_text.lower())
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        cleaned.append({"chapter": ch_num, "note": note_text})
+    cleaned.sort(key=lambda n: n["chapter"])
+    return cleaned
+
+
+def _clean_relationships(raw_rels: Any) -> list[RelationshipEntry]:
+    """Normalize and deduplicate dyadic relationship entries by (source, target)."""
+    if not isinstance(raw_rels, list):
+        return []
+    merged: list[RelationshipEntry] = []
+    index_by_pair: dict[tuple[str, str], int] = {}
+    for item in raw_rels:
+        if isinstance(item, RelationshipEntry):
+            src = item.source.strip()
+            tgt = item.target.strip()
+            rel = item.relation.strip()
+            addr = item.address_form.strip()
+            reg = item.register.strip()
+            raw_ch = item.chapter
+        elif isinstance(item, dict):
+            src = str(item.get("source") or "").strip()
+            tgt = str(item.get("target") or "").strip()
+            rel = str(item.get("relation") or "").strip()
+            addr = str(item.get("address_form") or "").strip()
+            reg = str(item.get("register") or "").strip()
+            raw_ch = item.get("chapter", 1)
+        else:
+            continue
+        if not src or not tgt:
+            continue
+        try:
+            ch_num = max(1, int(raw_ch))
+        except (TypeError, ValueError):
+            ch_num = 1
+        pair_key = (src.lower(), tgt.lower())
+        if pair_key in index_by_pair:
+            existing = merged[index_by_pair[pair_key]]
+            if not existing.relation and rel:
+                existing.relation = rel
+            if addr and (not existing.address_form or len(addr) > len(existing.address_form)):
+                existing.address_form = addr
+            if reg and (not existing.register or len(reg) > len(existing.register)):
+                existing.register = reg
+            if ch_num < existing.chapter:
+                existing.chapter = ch_num
+        else:
+            index_by_pair[pair_key] = len(merged)
+            merged.append(
+                RelationshipEntry(
+                    source=src,
+                    target=tgt,
+                    relation=rel,
+                    address_form=addr,
+                    register=reg,
+                    chapter=ch_num,
+                )
+            )
+    return merged
+
+
 def sanitize_story_bible(bible: StoryBible, source_lang: str = "zh") -> StoryBible:
     """Deterministically clean aliases, split compound keys, and prune 1-char lore traps in place."""
     norm_lang = lang_profiles.normalize_source_lang(source_lang)
@@ -847,6 +963,12 @@ def sanitize_story_bible(bible: StoryBible, source_lang: str = "zh") -> StoryBib
     for idx, char in enumerate(bible.characters):
         char.zh = char.zh.strip()
         char.en = _normalize_brackets(char.en).strip()
+        char.pronunciation = (char.pronunciation or "").strip()
+        try:
+            char.first_appearance_chapter = max(1, int(char.first_appearance_chapter or 1))
+        except (TypeError, ValueError):
+            char.first_appearance_chapter = 1
+        char.evolution_notes = _clean_evolution_notes(char.evolution_notes)
         seen_lower: set[str] = set()
         kept: list[str] = []
         for raw_alias in char.aliases:
@@ -906,6 +1028,11 @@ def sanitize_story_bible(bible: StoryBible, source_lang: str = "zh") -> StoryBib
     expanded_lore: list[LoreEntry] = []
     seen_lore_zh: set[str] = set()
     for entry in bible.lore_entries:
+        try:
+            entry_first = max(1, int(entry.first_appearance_chapter or 1))
+        except (TypeError, ValueError):
+            entry_first = 1
+        entry_pron = (entry.pronunciation or "").strip()
         pairs = _split_zh_and_en(entry.zh, entry.en)
         for part_zh, part_en in pairs:
             cleaned_zh = part_zh.strip()
@@ -918,9 +1045,14 @@ def sanitize_story_bible(bible: StoryBible, source_lang: str = "zh") -> StoryBib
                     zh=cleaned_zh,
                     en=_normalize_brackets(part_en).strip(),
                     usage_note=entry.usage_note,
+                    first_appearance_chapter=entry_first,
+                    pronunciation=entry_pron,
                 )
             )
     bible.lore_entries = expanded_lore
+
+    # 4. Clean and deduplicate dyadic relationships
+    bible.relationships = _clean_relationships(bible.relationships)
     return bible
 
 
@@ -1306,11 +1438,49 @@ def _append_unique_aliases(existing: CharacterEntry, candidates: list[str]) -> N
             seen.add(cleaned)
 
 
+def _resolve_first_appearance(raw_val: Any, batch_start: int | None = None) -> int:
+    """Resolve first_appearance_chapter, defaulting to batch's earliest chapter when unset."""
+    try:
+        val = int(raw_val) if raw_val is not None else 1
+    except (TypeError, ValueError):
+        val = 1
+    if val <= 1 and batch_start is not None and batch_start > 1:
+        return int(batch_start)
+    return max(1, val)
+
+
+def _merge_evolution_notes(existing: CharacterEntry, incoming: Any) -> None:
+    """Merge incoming evolution_notes into existing character cleanly without duplicates."""
+    combined = list(existing.evolution_notes or [])
+    if isinstance(incoming, list):
+        combined.extend(incoming)
+    existing.evolution_notes = _clean_evolution_notes(combined)
+
+
 def merge_story_bible_delta(
-    bible: StoryBible, delta: StoryBibleDelta, source_lang: str = "zh"
+    bible: StoryBible,
+    delta: StoryBibleDelta,
+    source_lang: str = "zh",
+    *,
+    batch_start_chapter: int | None = None,
 ) -> StoryBible:
     """Deterministically merge a StoryBibleDelta into the locked StoryBible."""
     merged = bible.model_copy(deep=True)
+
+    inferred_batch_start: int | None = None
+    if batch_start_chapter is not None:
+        try:
+            cand = int(batch_start_chapter)
+            if cand >= 1:
+                inferred_batch_start = cand
+        except (TypeError, ValueError):
+            inferred_batch_start = None
+    if inferred_batch_start is None:
+        recap_indices = [
+            int(r.index) for r in delta.chapter_recaps if int(r.index) >= 1
+        ]
+        if recap_indices:
+            inferred_batch_start = min(recap_indices)
 
     # 1. Discovered topics (preserve existing world_profile fields untouched, enforce hard cap)
     existing_topics = {
@@ -1324,7 +1494,7 @@ def merge_story_bible_delta(
             merged.world_profile.discovered_topics.append(cleaned)
             existing_topics.add(cleaned.lower())
 
-    # 2. Characters (never overwrite locked zh -> en; only add new chars or append aliases)
+    # 2. Characters (never overwrite locked zh -> en; backfill unknown gender/voice/pronunciation, merge aliases & evolution)
     char_by_zh = {c.zh.strip(): c for c in merged.characters if c.zh.strip()}
     for new_char in delta.new_characters:
         zh = new_char.zh.strip()
@@ -1333,8 +1503,16 @@ def merge_story_bible_delta(
         if zh in char_by_zh:
             existing_char = char_by_zh[zh]
             _append_unique_aliases(existing_char, new_char.aliases)
+            if (
+                existing_char.gender == "unknown"
+                and new_char.gender in ("male", "female", "neutral")
+            ):
+                existing_char.gender = new_char.gender
             if not existing_char.speech_style.strip() and new_char.speech_style.strip():
                 existing_char.speech_style = new_char.speech_style.strip()
+            if not existing_char.pronunciation.strip() and new_char.pronunciation.strip():
+                existing_char.pronunciation = new_char.pronunciation.strip()
+            _merge_evolution_notes(existing_char, new_char.evolution_notes)
         else:
             cleaned_aliases: list[str] = []
             seen_aliases: set[str] = set()
@@ -1343,6 +1521,10 @@ def merge_story_bible_delta(
                 if a and a != zh and a not in seen_aliases:
                     cleaned_aliases.append(a)
                     seen_aliases.add(a)
+            first_ch = _resolve_first_appearance(
+                new_char.first_appearance_chapter,
+                batch_start=inferred_batch_start,
+            )
             char_entry = CharacterEntry(
                 zh=zh,
                 en=new_char.en.strip(),
@@ -1351,6 +1533,9 @@ def merge_story_bible_delta(
                 role=new_char.role,
                 address_notes=new_char.address_notes,
                 speech_style=new_char.speech_style.strip(),
+                first_appearance_chapter=first_ch,
+                pronunciation=new_char.pronunciation.strip(),
+                evolution_notes=_clean_evolution_notes(new_char.evolution_notes),
             )
             merged.characters.append(char_entry)
             char_by_zh[zh] = char_entry
@@ -1393,22 +1578,80 @@ def merge_story_bible_delta(
             merged.hierarchies.append(new_ladder)
             ladder_by_name[key] = new_ladder
 
-    # 4. Lore entries (never overwrite locked zh -> en)
-    existing_lore_zh = {e.zh.strip() for e in merged.lore_entries if e.zh.strip()}
+    # 4. Lore entries (never overwrite locked zh -> en; populate first_appearance_chapter & pronunciation)
+    lore_by_zh = {e.zh.strip(): e for e in merged.lore_entries if e.zh.strip()}
     for entry in delta.new_lore_entries:
         zh = entry.zh.strip()
-        if zh and zh not in existing_lore_zh:
-            merged.lore_entries.append(
-                LoreEntry(
-                    topic=entry.topic.strip(),
-                    zh=zh,
-                    en=entry.en.strip(),
-                    usage_note=entry.usage_note,
-                )
+        if not zh:
+            continue
+        if zh in lore_by_zh:
+            existing_lore = lore_by_zh[zh]
+            if not existing_lore.pronunciation.strip() and entry.pronunciation.strip():
+                existing_lore.pronunciation = entry.pronunciation.strip()
+        else:
+            first_ch = _resolve_first_appearance(
+                entry.first_appearance_chapter,
+                batch_start=inferred_batch_start,
             )
-            existing_lore_zh.add(zh)
+            new_lore = LoreEntry(
+                topic=entry.topic.strip(),
+                zh=zh,
+                en=entry.en.strip(),
+                usage_note=entry.usage_note,
+                first_appearance_chapter=first_ch,
+                pronunciation=entry.pronunciation.strip(),
+            )
+            merged.lore_entries.append(new_lore)
+            lore_by_zh[zh] = new_lore
 
-    # 5. Chapter recaps (deduplicate by index, sort by index)
+    # 5. Relationships (dedupe by (source, target), enrich address_form/register when richer)
+    rel_by_pair: dict[tuple[str, str], RelationshipEntry] = {
+        (r.source.strip().lower(), r.target.strip().lower()): r
+        for r in merged.relationships
+        if r.source.strip() and r.target.strip()
+    }
+    for rel in delta.relationships:
+        src = rel.source.strip()
+        tgt = rel.target.strip()
+        if not src or not tgt:
+            continue
+        pair_key = (src.lower(), tgt.lower())
+        relation = rel.relation.strip()
+        addr = rel.address_form.strip()
+        reg = rel.register.strip()
+        rel_ch = _resolve_first_appearance(
+            rel.chapter,
+            batch_start=inferred_batch_start,
+        )
+        if pair_key in rel_by_pair:
+            existing_rel = rel_by_pair[pair_key]
+            if not existing_rel.relation.strip() and relation:
+                existing_rel.relation = relation
+            if addr and (
+                not existing_rel.address_form.strip()
+                or len(addr) > len(existing_rel.address_form.strip())
+            ):
+                existing_rel.address_form = addr
+            if reg and (
+                not existing_rel.register.strip()
+                or len(reg) > len(existing_rel.register.strip())
+            ):
+                existing_rel.register = reg
+            if rel_ch < existing_rel.chapter:
+                existing_rel.chapter = rel_ch
+        else:
+            new_rel = RelationshipEntry(
+                source=src,
+                target=tgt,
+                relation=relation,
+                address_form=addr,
+                register=reg,
+                chapter=rel_ch,
+            )
+            merged.relationships.append(new_rel)
+            rel_by_pair[pair_key] = new_rel
+
+    # 6. Chapter recaps (deduplicate by index, sort by index)
     recaps_by_index = {r.index: r for r in merged.chapter_recaps}
     for recap in delta.chapter_recaps:
         if recap.index not in recaps_by_index:
@@ -1416,6 +1659,572 @@ def merge_story_bible_delta(
     merged.chapter_recaps = [recaps_by_index[idx] for idx in sorted(recaps_by_index)]
 
     return sanitize_story_bible(merged, source_lang=source_lang)
+
+
+_ASCII_WORD_TERM_RE = re.compile(r"^[A-Za-z0-9\u00C0-\u024F'’\- ]+$")
+_QUOTED_PHRASE_RE = re.compile(r"['\"“‘「『]([^'\"”’」』]{1,60})['\"”’」』]")
+_REGISTER_KEYWORDS: tuple[str, ...] = (
+    "deferential",
+    "respectful",
+    "honorific",
+    "formal",
+    "polite",
+    "casual",
+    "informal",
+    "intimate",
+    "blunt",
+    "hostile",
+    "cold",
+    "affectionate",
+    "playful",
+    "subservient",
+    "arrogant",
+)
+_RELATION_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("master", "master_disciple"),
+    ("teacher", "master_disciple"),
+    ("mentor", "mentor"),
+    ("disciple", "master_disciple"),
+    ("apprentice", "master_disciple"),
+    ("senior brother", "sect_siblings"),
+    ("junior brother", "sect_siblings"),
+    ("senior sister", "sect_siblings"),
+    ("junior sister", "sect_siblings"),
+    ("brother", "siblings_or_peers"),
+    ("sister", "siblings_or_peers"),
+    ("elder", "elder_junior"),
+    ("patriarch", "sect_hierarchy"),
+    ("emperor", "ruler_subject"),
+    ("empress", "ruler_subject"),
+    ("lord", "lord_retainer"),
+    ("lady", "lord_retainer"),
+    ("servant", "lord_retainer"),
+    ("rival", "rival"),
+    ("enemy", "enemy"),
+    ("nemesis", "enemy"),
+    ("wife", "spouse"),
+    ("husband", "spouse"),
+    ("lover", "romantic"),
+    ("father", "family"),
+    ("mother", "family"),
+    ("son", "family"),
+    ("daughter", "family"),
+    ("friend", "friend"),
+    ("ally", "ally"),
+    ("peer", "peer"),
+)
+_ROLE_GROUP_SYNONYMS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("elders", ("elder", "patriarch", "sect leader", "grand elder")),
+    ("elder", ("elder", "patriarch")),
+    ("disciples", ("disciple", "student", "apprentice", "junior")),
+    ("masters", ("master", "teacher", "mentor", "sect leader")),
+    ("master", ("master", "teacher", "mentor")),
+    ("peers", ("friend", "ally", "companion", "peer", "disciple", "rival", "colleague")),
+    ("friends", ("friend", "ally", "companion")),
+    ("seniors", ("senior", "elder", "master")),
+    ("juniors", ("junior", "disciple", "apprentice")),
+)
+
+
+def _as_bible_dict(bible: Any) -> dict[str, Any]:
+    """Convert a StoryBible model or dict into a plain dict cleanly."""
+    if hasattr(bible, "model_dump"):
+        return bible.model_dump()
+    return bible if isinstance(bible, dict) else {}
+
+
+def _name_matches_text(name: str, text: str) -> bool:
+    """Match a character/term name against text using word boundaries for Latin strings."""
+    cleaned = str(name or "").strip()
+    if len(cleaned) < 2 or not text:
+        return False
+    if _ASCII_WORD_TERM_RE.fullmatch(cleaned):
+        return bool(
+            re.search(
+                r"(?<!\w)" + re.escape(cleaned) + r"(?!\w)",
+                text,
+                re.IGNORECASE,
+            )
+        )
+    return cleaned in text
+
+
+def _infer_first_chapter_from_chapters(
+    terms: list[str],
+    sorted_chapters: list[tuple[int, str]],
+) -> int:
+    """Return earliest chapter index where any term appears in sorted_chapters, or 1."""
+    valid_terms = [t.strip() for t in terms if str(t or "").strip()]
+    if not valid_terms or not sorted_chapters:
+        return 1
+    for ch_idx, blob in sorted_chapters:
+        for term in valid_terms:
+            if _name_matches_text(term, blob) or (len(term) == 1 and term in blob):
+                return ch_idx
+    return 1
+
+
+def _effective_first_appearance(
+    entry: dict[str, Any],
+    *,
+    terms: list[str],
+    sorted_chapters: list[tuple[int, str]],
+    fallback_default: int = 1,
+) -> int:
+    """Resolve an entry's first_appearance_chapter honoring explicit values and optional chapter scan."""
+    raw = entry.get("first_appearance_chapter")
+    if raw is not None:
+        try:
+            return max(1, int(raw))
+        except (TypeError, ValueError):
+            pass
+    if sorted_chapters:
+        return _infer_first_chapter_from_chapters(terms, sorted_chapters)
+    return max(1, int(fallback_default))
+
+
+def build_spoiler_safe_tooltips(
+    bible: dict[str, Any],
+    chapter_index: int,
+    *,
+    chapters: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Return spoiler-safe tooltip entries strictly filtered to <= chapter_index."""
+    data = _as_bible_dict(bible)
+    ch_limit = int(chapter_index)
+
+    sorted_chapters: list[tuple[int, str]] = []
+    if isinstance(chapters, list):
+        for ch in chapters:
+            if not isinstance(ch, dict) or "index" not in ch:
+                continue
+            try:
+                idx = int(ch["index"])
+            except (TypeError, ValueError):
+                continue
+            blob = f"{ch.get('title', '')}\n{ch.get('text', '')}"
+            sorted_chapters.append((idx, blob))
+        sorted_chapters.sort(key=lambda item: item[0])
+
+    # Determine effective first appearance of every character first (for spoiler-safe relationship filtering)
+    char_records: list[tuple[dict[str, Any], int, set[str]]] = []
+    char_first_by_token: dict[str, int] = {}
+
+    for char in data.get("characters") or []:
+        if not isinstance(char, dict):
+            continue
+        zh = str(char.get("zh") or "").strip()
+        en = str(char.get("en") or "").strip()
+        if not zh and not en:
+            continue
+        aliases = [str(a).strip() for a in (char.get("aliases") or []) if str(a).strip()]
+        first_ch = _effective_first_appearance(
+            char,
+            terms=[zh, en, *aliases],
+            sorted_chapters=sorted_chapters,
+        )
+        tokens: set[str] = set()
+        for tok in (zh, en, *aliases):
+            if tok:
+                tokens.add(tok.lower())
+                if tok.lower() not in char_first_by_token or first_ch < char_first_by_token[tok.lower()]:
+                    char_first_by_token[tok.lower()] = first_ch
+        char_records.append((char, first_ch, tokens))
+
+    # Filter relationships strictly to chapter <= ch_limit AND both known endpoints <= ch_limit
+    safe_relationships: list[dict[str, Any]] = []
+    for rel in data.get("relationships") or []:
+        if not isinstance(rel, dict):
+            continue
+        src = str(rel.get("source") or "").strip()
+        tgt = str(rel.get("target") or "").strip()
+        if not src or not tgt:
+            continue
+        try:
+            rel_ch = max(1, int(rel.get("chapter", 1)))
+        except (TypeError, ValueError):
+            rel_ch = 1
+        if rel_ch > ch_limit:
+            continue
+        src_first = char_first_by_token.get(src.lower())
+        tgt_first = char_first_by_token.get(tgt.lower())
+        if (src_first is not None and src_first > ch_limit) or (
+            tgt_first is not None and tgt_first > ch_limit
+        ):
+            continue
+        safe_relationships.append(
+            {
+                "source": src,
+                "target": tgt,
+                "relation": str(rel.get("relation") or "").strip(),
+                "address_form": str(rel.get("address_form") or "").strip(),
+                "register": str(rel.get("register") or "").strip(),
+                "chapter": rel_ch,
+            }
+        )
+
+    terms_out: list[dict[str, Any]] = []
+
+    # 1. Characters
+    for char, first_ch, tokens in char_records:
+        if first_ch > ch_limit:
+            continue
+        zh = str(char.get("zh") or "").strip()
+        en = str(char.get("en") or "").strip()
+        aliases = [str(a).strip() for a in (char.get("aliases") or []) if str(a).strip()]
+        role = str(char.get("role") or "").strip()
+        addr = str(char.get("address_notes") or "").strip()
+        if role and addr:
+            summary = f"{role} — {addr}"
+        else:
+            summary = role or addr
+
+        safe_evolution: list[dict[str, Any]] = []
+        for note_item in _clean_evolution_notes(char.get("evolution_notes") or []):
+            if int(note_item["chapter"]) <= ch_limit:
+                safe_evolution.append(
+                    {"chapter": int(note_item["chapter"]), "note": str(note_item["note"])}
+                )
+
+        char_rels = [
+            dict(r)
+            for r in safe_relationships
+            if r["source"].lower() in tokens or r["target"].lower() in tokens
+        ]
+
+        terms_out.append(
+            {
+                "term": en or zh,
+                "source": zh,
+                "category": "character",
+                "summary": summary,
+                "gender": str(char.get("gender") or "unknown").strip(),
+                "speech_style": str(char.get("speech_style") or "").strip(),
+                "pronunciation": str(char.get("pronunciation") or "").strip(),
+                "first_appearance_chapter": first_ch,
+                "aliases": aliases,
+                "relationships": char_rels,
+                "evolution": safe_evolution,
+            }
+        )
+
+    # 2. Lore entries
+    for entry in data.get("lore_entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        zh = str(entry.get("zh") or "").strip()
+        en = str(entry.get("en") or "").strip()
+        if not zh and not en:
+            continue
+        first_ch = _effective_first_appearance(
+            entry,
+            terms=[zh, en],
+            sorted_chapters=sorted_chapters,
+        )
+        if first_ch > ch_limit:
+            continue
+        topic = str(entry.get("topic") or "lore").strip()
+        usage = str(entry.get("usage_note") or "").strip()
+        terms_out.append(
+            {
+                "term": en or zh,
+                "source": zh,
+                "category": "lore",
+                "summary": usage or topic,
+                "gender": "",
+                "speech_style": "",
+                "pronunciation": str(entry.get("pronunciation") or "").strip(),
+                "first_appearance_chapter": first_ch,
+                "aliases": [],
+                "relationships": [],
+                "evolution": [],
+            }
+        )
+
+    # 3. Hierarchy tiers
+    for ladder in data.get("hierarchies") or []:
+        if not isinstance(ladder, dict):
+            continue
+        ladder_name = str(ladder.get("name") or "").strip()
+        ladder_first = ladder.get("first_appearance_chapter")
+        tiers = sorted(
+            [t for t in (ladder.get("tiers") or []) if isinstance(t, dict)],
+            key=lambda t: int(t.get("order", 0)),
+        )
+        for tier in tiers:
+            zh = str(tier.get("zh") or "").strip()
+            en = str(tier.get("en") or "").strip()
+            if not zh and not en:
+                continue
+            tier_for_first = dict(tier)
+            if "first_appearance_chapter" not in tier_for_first and ladder_first is not None:
+                tier_for_first["first_appearance_chapter"] = ladder_first
+            first_ch = _effective_first_appearance(
+                tier_for_first,
+                terms=[zh, en],
+                sorted_chapters=sorted_chapters,
+            )
+            if first_ch > ch_limit:
+                continue
+            order = int(tier.get("order", 0))
+            summary = f"{ladder_name} (Tier {order})" if ladder_name else f"Tier {order}"
+            terms_out.append(
+                {
+                    "term": en or zh,
+                    "source": zh,
+                    "category": "hierarchy",
+                    "summary": summary,
+                    "gender": "",
+                    "speech_style": "",
+                    "pronunciation": str(tier.get("pronunciation") or "").strip(),
+                    "first_appearance_chapter": first_ch,
+                    "aliases": [],
+                    "relationships": [],
+                    "evolution": [],
+                }
+            )
+
+    return {"chapter": ch_limit, "terms": terms_out}
+
+
+def _infer_register_from_text(text: str) -> str:
+    """Extract speech register hints from address_notes or speech_style."""
+    lower = (text or "").lower()
+    found = [kw for kw in _REGISTER_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", lower)]
+    return ", ".join(found[:2])
+
+
+def _infer_relation_from_text(text: str) -> str:
+    """Extract a concise relation tag from address_notes or role text."""
+    lower = (text or "").lower()
+    for kw, label in _RELATION_KEYWORDS:
+        if re.search(rf"\b{re.escape(kw)}\b", lower):
+            return label
+    return "associated"
+
+
+def _extract_address_form_snippet(clause: str) -> str:
+    """Extract a quoted form of address or a concise cleaned clause."""
+    m = _QUOTED_PHRASE_RE.search(clause)
+    if m:
+        return m.group(1).strip()
+    m_as = re.search(
+        r"(?:addressed|called|referred to)\s+as\s+([^,;:.]+?)(?:\s+by\b|$)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_as:
+        return m_as.group(1).strip(" '\"")
+    m_called = re.search(
+        r"\bcalled\s+([^,;:.]+?)\s+by\b",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_called:
+        return m_called.group(1).strip(" '\"")
+    cleaned = re.sub(r"\s+", " ", clause).strip()
+    return cleaned[:80]
+
+
+def build_relationship_graph(bible: dict[str, Any]) -> dict[str, Any]:
+    """Build character graph (nodes, dyadic edges with address_notes fallback, and chapter timeline)."""
+    data = _as_bible_dict(bible)
+
+    nodes: list[dict[str, Any]] = []
+    seen_node_ids: set[str] = set()
+    char_lookup: dict[str, str] = {}
+    node_meta_by_id: dict[str, dict[str, Any]] = {}
+    char_raw_by_id: dict[str, dict[str, Any]] = {}
+
+    for char in data.get("characters") or []:
+        if not isinstance(char, dict):
+            continue
+        zh = str(char.get("zh") or "").strip()
+        en = str(char.get("en") or "").strip()
+        node_id = zh or en
+        if not node_id or node_id in seen_node_ids:
+            continue
+        seen_node_ids.add(node_id)
+        aliases = [str(a).strip() for a in (char.get("aliases") or []) if str(a).strip()]
+        try:
+            first_ch = max(1, int(char.get("first_appearance_chapter", 1) or 1))
+        except (TypeError, ValueError):
+            first_ch = 1
+        node = {
+            "id": node_id,
+            "label": en or zh,
+            "source": zh,
+            "role": str(char.get("role") or "").strip(),
+            "gender": str(char.get("gender") or "unknown").strip(),
+            "first_appearance_chapter": first_ch,
+            "aliases": aliases,
+            "speech_style": str(char.get("speech_style") or "").strip(),
+            "pronunciation": str(char.get("pronunciation") or "").strip(),
+        }
+        nodes.append(node)
+        node_meta_by_id[node_id] = node
+        char_raw_by_id[node_id] = char
+        for tok in (zh, en, *aliases):
+            if tok:
+                char_lookup.setdefault(tok.lower(), node_id)
+
+    edges: list[dict[str, Any]] = []
+    seen_edges: set[tuple[str, str, int]] = set()
+    raw_relationships = [
+        r for r in (data.get("relationships") or []) if isinstance(r, dict)
+    ]
+
+    if raw_relationships:
+        for rel in raw_relationships:
+            raw_src = str(rel.get("source") or "").strip()
+            raw_tgt = str(rel.get("target") or "").strip()
+            if not raw_src or not raw_tgt:
+                continue
+            src_id = char_lookup.get(raw_src.lower(), raw_src)
+            tgt_id = char_lookup.get(raw_tgt.lower(), raw_tgt)
+            try:
+                ch_num = max(1, int(rel.get("chapter", 1) or 1))
+            except (TypeError, ValueError):
+                ch_num = 1
+            edge_key = (src_id.lower(), tgt_id.lower(), ch_num)
+            if edge_key in seen_edges:
+                continue
+            seen_edges.add(edge_key)
+            edges.append(
+                {
+                    "source": src_id,
+                    "target": tgt_id,
+                    "relation": str(rel.get("relation") or "").strip(),
+                    "address_form": str(rel.get("address_form") or "").strip(),
+                    "register": str(rel.get("register") or "").strip(),
+                    "chapter": ch_num,
+                }
+            )
+    else:
+        # Fallback: infer dyadic edges from character address_notes so existing Story Bibles render rich graphs
+        inferred_pairs: set[tuple[str, str]] = set()
+
+        def _add_inferred(
+            src_id: str,
+            tgt_id: str,
+            clause: str,
+            fallback_style: str = "",
+        ) -> None:
+            if src_id == tgt_id:
+                return
+            pair = (src_id.lower(), tgt_id.lower())
+            if pair in inferred_pairs:
+                return
+            inferred_pairs.add(pair)
+            src_ch = node_meta_by_id[src_id]["first_appearance_chapter"]
+            tgt_ch = node_meta_by_id[tgt_id]["first_appearance_chapter"]
+            edges.append(
+                {
+                    "source": src_id,
+                    "target": tgt_id,
+                    "relation": _infer_relation_from_text(clause),
+                    "address_form": _extract_address_form_snippet(clause),
+                    "register": _infer_register_from_text(f"{clause} {fallback_style}"),
+                    "chapter": max(src_ch, tgt_ch),
+                }
+            )
+
+        for node in nodes:
+            a_id = node["id"]
+            raw_char = char_raw_by_id[a_id]
+            addr_notes = str(raw_char.get("address_notes") or "").strip()
+            if not addr_notes:
+                continue
+            clauses = [
+                c.strip() for c in re.split(r"[;；。\n]+", addr_notes) if c.strip()
+            ]
+            matched_direct_for_char = False
+            for clause in clauses:
+                clause_lower = clause.lower()
+                clause_matched_other = False
+                for other in nodes:
+                    b_id = other["id"]
+                    if b_id == a_id:
+                        continue
+                    candidate_names = [other["label"], other["source"], *other["aliases"]]
+                    matched_name = next(
+                        (nm for nm in candidate_names if _name_matches_text(nm, clause)),
+                        None,
+                    )
+                    if not matched_name:
+                        continue
+                    clause_matched_other = True
+                    matched_direct_for_char = True
+                    esc_nm = re.escape(matched_name.lower())
+                    if re.search(rf"\bby\s+(?:the\s+)?{esc_nm}\b", clause_lower):
+                        _add_inferred(b_id, a_id, clause, other["speech_style"])
+                    else:
+                        _add_inferred(a_id, b_id, clause, node["speech_style"])
+
+                if not clause_matched_other:
+                    # Match group/role phrases like "by elders", "by peers", "by disciples"
+                    for group_kw, role_terms in _ROLE_GROUP_SYNONYMS:
+                        if not re.search(rf"\bby\s+(?:his\s+|her\s+|the\s+)?{re.escape(group_kw)}\b", clause_lower):
+                            continue
+                        for other in nodes:
+                            b_id = other["id"]
+                            if b_id == a_id:
+                                continue
+                            other_role_lower = other["role"].lower()
+                            if any(rt in other_role_lower for rt in role_terms):
+                                _add_inferred(b_id, a_id, clause, other["speech_style"])
+                                matched_direct_for_char = True
+            if not matched_direct_for_char:
+                # Secondary check against character role text (e.g., "Master of Lin Fan")
+                role_text = node["role"]
+                if role_text:
+                    for other in nodes:
+                        b_id = other["id"]
+                        if b_id == a_id:
+                            continue
+                        candidate_names = [other["label"], other["source"], *other["aliases"]]
+                        if any(_name_matches_text(nm, role_text) for nm in candidate_names):
+                            _add_inferred(a_id, b_id, f"{role_text}: {addr_notes}", node["speech_style"])
+
+    # Timeline: sorted chapter recaps + character evolution milestones
+    recap_by_chapter: dict[int, str] = {}
+    for recap in data.get("chapter_recaps") or []:
+        if not isinstance(recap, dict) or "index" not in recap:
+            continue
+        try:
+            idx = int(recap["index"])
+        except (TypeError, ValueError):
+            continue
+        recap_by_chapter[idx] = str(recap.get("recap") or "").strip()
+
+    milestones_by_chapter: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for node in nodes:
+        raw_char = char_raw_by_id[node["id"]]
+        for ev in _clean_evolution_notes(raw_char.get("evolution_notes") or []):
+            milestones_by_chapter[int(ev["chapter"])].append(
+                {
+                    "character": node["label"],
+                    "character_id": node["id"],
+                    "source": node["source"],
+                    "note": str(ev["note"]),
+                }
+            )
+
+    all_chapters = sorted(set(recap_by_chapter.keys()) | set(milestones_by_chapter.keys()))
+    timeline = [
+        {
+            "chapter": ch_idx,
+            "recap": recap_by_chapter.get(ch_idx, ""),
+            "milestones": milestones_by_chapter.get(ch_idx, []),
+        }
+        for ch_idx in all_chapters
+    ]
+
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "timeline": timeline,
+    }
 
 
 def resolve_collisions(
@@ -2456,7 +3265,12 @@ def main(argv: list[str] | None = None) -> int:
                     **lang_kw,
                 )
             _record_tokens(args.model, batch_tokens)
-            bible = merge_story_bible_delta(bible, delta, source_lang=source_lang)
+            bible = merge_story_bible_delta(
+                bible,
+                delta,
+                source_lang=source_lang,
+                batch_start_chapter=min(active_indices) if active_indices else None,
+            )
 
         if parallel_recaps:
             batch_precomputed = [

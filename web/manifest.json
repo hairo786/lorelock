@@ -1,16 +1,34 @@
 {
+  "id": "/",
   "name": "LoreLock Studio",
   "short_name": "LoreLock",
-  "description": "Local-first multi-language novel translation workstation, Story Bible editor, bilingual reader, and audiobook studio.",
+  "version": "1.5.0",
+  "description": "Local-first multi-language novel translation workstation, Story Bible editor, bilingual reader, offline mobile PWA, and audiobook studio.",
   "start_url": "/#/simple",
+  "scope": "/",
   "display": "standalone",
+  "orientation": "any",
   "background_color": "#0f1218",
   "theme_color": "#d4a853",
+  "categories": ["books", "education", "utilities"],
   "icons": [
     {
       "src": "/icon.svg",
       "sizes": "any",
-      "type": "image/svg+xml"
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "My Books (Simple Mode)",
+      "short_name": "My Books",
+      "url": "/#/simple"
+    },
+    {
+      "name": "Studio Library",
+      "short_name": "Library",
+      "url": "/#/library"
     }
   ]
 }

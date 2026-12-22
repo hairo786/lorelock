@@ -42,6 +42,7 @@ from .http_router import (
     send_json,
     send_sse_comment,
     send_sse_event,
+    serve_static_file,
 )
 from .jobs import TERMINAL_STATUSES
 from .route_helpers import (
@@ -736,4 +737,191 @@ class ReaderRoutesMixin:
             },
         )
         send_json(handler, 200, result)
+
+    def _handle_chapter_judge(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        try:
+            chapter_idx = int(params["index"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid chapter index: {params['index']!r}") from exc
+        payload = read_json_body(handler, allow_empty=True)
+        if not isinstance(payload, dict):
+            payload = {}
+        book_dir = self.store.work_book_dir(slug)
+        chapters_path = resolve_contained_path(book_dir, "chapters.json")
+        translated_path = resolve_contained_path(book_dir, "translated.json")
+        bible_path = resolve_contained_path(book_dir, "story_bible.json")
+        if not translated_path.is_file():
+            raise FileNotFoundError(f"translated.json not found for slug {slug!r}.")
+
+        tr_doc = json.loads(translated_path.read_text(encoding="utf-8"))
+        tr_list = tr_doc.get("chapters", []) if isinstance(tr_doc, dict) else tr_doc
+        tr_ch = next(
+            (c for c in (tr_list or []) if isinstance(c, dict) and int(c.get("index", -1)) == chapter_idx),
+            None,
+        )
+        if tr_ch is None:
+            raise FileNotFoundError(f"Chapter {chapter_idx} not found for slug {slug!r}.")
+
+        raw_text = ""
+        if chapters_path.is_file():
+            raw_doc = json.loads(chapters_path.read_text(encoding="utf-8"))
+            raw_list = raw_doc.get("chapters", []) if isinstance(raw_doc, dict) else raw_doc
+            raw_ch = next(
+                (c for c in (raw_list or []) if isinstance(c, dict) and int(c.get("index", -1)) == chapter_idx),
+                None,
+            )
+            if isinstance(raw_ch, dict):
+                raw_text = str(raw_ch.get("text") or "")
+
+        bible = json.loads(bible_path.read_text(encoding="utf-8")) if bible_path.is_file() else None
+        judge_mod = self._import_module("llm_judge")
+        result = judge_mod.judge_chapter_translation(
+            raw_text,
+            str(tr_ch.get("translation") or ""),
+            bible=bible,
+            provider=str(payload.get("provider") or "heuristic"),
+            model=payload.get("model"),
+            source_lang=str(tr_ch.get("source_lang") or "zh"),
+            target_lang=str(tr_ch.get("target_lang") or "en"),
+        )
+        send_json(handler, 200, {"slug": slug, "index": chapter_idx, **result})
+
+    def _handle_export_anki(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        book_dir = self.store.work_book_dir(slug)
+        be_mod = self._import_module("bilingual_epub")
+        lib_state = None
+        try:
+            lib_mod = self._import_module("server.library_api")
+            user_obj = getattr(handler, "current_user", None)
+            user_id = str(user_obj.get("id") or "").strip() if isinstance(user_obj, dict) else None
+            full_state = lib_mod.get_library_state(self.store.work_dir, user_id=user_id or None)
+            if isinstance(full_state, dict):
+                books_map = full_state.get("books")
+                if isinstance(books_map, dict) and slug in books_map:
+                    lib_state = books_map[slug]
+                else:
+                    lib_state = full_state
+        except Exception:
+            lib_state = None
+        tsv = be_mod.export_anki_tsv(book_dir, book_title=slug, library_state=lib_state)
+        send_bytes(
+            handler,
+            200,
+            tsv.encode("utf-8"),
+            "text/tab-separated-values; charset=utf-8",
+            headers={
+                "Content-Disposition": _content_disposition_header(f"{slug}_anki.tsv"),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    def _handle_export_bilingual_epub(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        q = parse_query_params(handler.path)
+        mode = (get_query_param(q, "mode", "interleaved") or "interleaved").strip().lower()
+        include_ruby = get_query_bool(q, "ruby", True)
+        include_tooltips = get_query_bool(q, "tooltips", True)
+        book_dir = self.store.work_book_dir(slug)
+        cat = next((e for e in self.store.list_catalog() if e.get("slug") == slug), {})
+        be_mod = self._import_module("bilingual_epub")
+        out_epub = resolve_contained_path(book_dir, f"{slug}_bilingual.epub")
+        be_mod.export_bilingual_epub(
+            book_dir,
+            out_epub,
+            title=str(cat.get("en_title") or slug),
+            author=str(cat.get("author") or "Unknown"),
+            mode=mode,
+            include_ruby=include_ruby,
+            include_tooltips=include_tooltips,
+            cover_path=self.store.find_cover_file(slug),
+        )
+        if not serve_static_file(
+            handler,
+            book_dir,
+            out_epub.name,
+            download_name=f"{slug}_bilingual.epub",
+            cache_control="no-store",
+        ):
+            raise FileNotFoundError("Failed to generate bilingual EPUB.")
+
+    def _handle_export_read_along_epub(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        book_dir = self.store.work_book_dir(slug)
+        cat = next((e for e in self.store.list_catalog() if e.get("slug") == slug), {})
+        smil_mod = self._import_module("smil_epub")
+        out_epub = resolve_contained_path(book_dir, f"{slug}_read_along.epub")
+        smil_mod.export_read_along_epub(
+            book_dir,
+            out_epub,
+            title=str(cat.get("en_title") or slug),
+            author=str(cat.get("author") or "Unknown"),
+            cover_path=self.store.find_cover_file(slug),
+        )
+        if not serve_static_file(
+            handler,
+            book_dir,
+            out_epub.name,
+            download_name=f"{slug}_read_along.epub",
+            cache_control="no-store",
+        ):
+            raise FileNotFoundError("Failed to generate Read-Along EPUB.")
+
+    def _handle_chapter_audio_stream(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        try:
+            chapter_idx = int(params["index"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid chapter index: {params['index']!r}") from exc
+        audio_dir = resolve_contained_path(self.store.work_book_dir(slug), "audio")
+        for cand_name in (f"ch_{chapter_idx:04d}.mp3", f"chapter_{chapter_idx:04d}.mp3"):
+            if serve_static_file(handler, audio_dir, cand_name, cache_control="private, max-age=3600"):
+                return
+        raise FileNotFoundError(f"Chapter {chapter_idx} audio not yet synthesized for {slug!r}.")
+
+    def _handle_chapter_audio_timings(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        try:
+            chapter_idx = int(params["index"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid chapter index: {params['index']!r}") from exc
+        smil_mod = self._import_module("smil_epub")
+        timings = smil_mod.load_chapter_timings(self.store.work_book_dir(slug), chapter_idx)
+        if timings is None:
+            send_json(
+                handler,
+                200,
+                {
+                    "slug": slug,
+                    "chapter_index": chapter_idx,
+                    "has_audio": False,
+                    "duration_sec": 0.0,
+                    "sentences": [],
+                    "segments": [],
+                },
+            )
+            return
+        send_json(
+            handler,
+            200,
+            {
+                "slug": slug,
+                "has_audio": True,
+                "audio_url": f"/api/books/{slug}/audio/chapter/{chapter_idx}",
+                **timings,
+            },
+        )
 

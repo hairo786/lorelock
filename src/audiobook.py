@@ -29,6 +29,11 @@ try:
 except ImportError:
     from src import app_paths
 
+try:
+    import pronunciation
+except ImportError:
+    from src import pronunciation
+
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 VALID_FORMATS = ("m4b", "mp3_zip", "both")
 LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
@@ -52,6 +57,13 @@ _STANDALONE_BRACKET_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*$")
 _INLINE_BRACKET_RE = re.compile(r"\[([^\[\]]+)\]")
 _SENTENCE_SPLIT_RE = re.compile(
     r"(?<=[.!?…])\s+|(?<=[.!?…][\"'”’\)\]])\s+"
+)
+_TIMING_ABBREV_RE = re.compile(
+    r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|No|Vol|Ch|Lv)\.$",
+    re.IGNORECASE,
+)
+_TIMING_SENTENCE_SPLIT_RE = re.compile(
+    r'(?<=[.!?…])(?:["\'”’\)\]]+)?\s+|(?<=[。！？])(?:[”’」』）\)\]]+)?\s*(?=\S)'
 )
 _FILENAME_UNSAFE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _RATE_PCT_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)%$")
@@ -206,6 +218,31 @@ BACKEND_SPECS: dict[str, dict[str, Any]] = {
             "onyx",
             "nova",
             "shimmer",
+        ],
+    },
+    "qwen3_tts": {
+        "id": "qwen3_tts",
+        "label": "Qwen3-TTS Local Neural Voice Design (Apache 2.0)",
+        "free": True,
+        "offline": True,
+        "requires_api_key": False,
+        "env_key": None,
+        "base_url_env": "QWEN3_TTS_BASE_URL",
+        "default_base_url": "http://127.0.0.1:8890/v1",
+        "requires_ffmpeg": False,
+        "default_model": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        "models": [
+            "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+            "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+            "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        ],
+        "default_voice": "warm, articulate audiobook narrator",
+        "voices": [
+            "warm, articulate audiobook narrator",
+            "calm, resonant male narrator",
+            "crisp, expressive female narrator",
+            "raspy, wise elderly martial sect elder",
+            "energetic young protagonist",
         ],
     },
 }
@@ -503,6 +540,7 @@ def list_backends() -> dict[str, Any]:
     kokoro_installed = importlib.util.find_spec("kokoro_onnx") is not None
     kokoro_base_url = os.getenv("KOKORO_BASE_URL", "").strip()
     custom_tts_base_url = os.getenv("CUSTOM_TTS_BASE_URL", "").strip()
+    qwen3_tts_base_url = os.getenv("QWEN3_TTS_BASE_URL", "").strip()
 
     backends: dict[str, dict[str, Any]] = {}
     for key, spec in BACKEND_SPECS.items():
@@ -537,6 +575,12 @@ def list_backends() -> dict[str, Any]:
             entry["available"] = bool(custom_tts_base_url) and (
                 requests_installed or openai_installed
             )
+        elif key == "qwen3_tts":
+            entry["base_url"] = qwen3_tts_base_url or str(
+                spec.get("default_base_url") or "http://127.0.0.1:8890/v1"
+            )
+            entry["base_url_set"] = bool(qwen3_tts_base_url)
+            entry["available"] = requests_installed
         backends[key] = entry
 
     return {
@@ -1086,6 +1130,206 @@ def _resolve_backend_voice(backend: str, voice: str | None) -> str:
     return resolved
 
 
+def _build_qwen3_voice_instructions(
+    voice: str,
+    *,
+    instructions: str | None = None,
+    speech_style: str | None = None,
+    character: dict[str, Any] | None = None,
+) -> str:
+    """Resolve natural-language Voice Design instructions for Qwen3-TTS."""
+    explicit = (instructions or "").strip()
+    if explicit:
+        return explicit
+
+    style = (speech_style or "").strip()
+    if isinstance(character, dict):
+        parts: list[str] = []
+        c_style = style or str(character.get("speech_style") or "").strip()
+        c_gender = str(character.get("gender") or "").strip().lower()
+        c_role = str(character.get("role") or "").strip()
+        if c_style:
+            parts.append(c_style)
+        if c_gender in ("male", "female"):
+            parts.append(f"{c_gender} voice")
+        if c_role:
+            parts.append(c_role)
+        if parts:
+            return ", ".join(parts)
+
+    if style:
+        return style
+    return (voice or "").strip() or str(BACKEND_SPECS["qwen3_tts"]["default_voice"])
+
+
+def _build_qwen3_voice_cast(
+    story_bible: dict[str, Any] | None,
+    *,
+    narrator_voice: str | None = None,
+) -> dict[str, Any]:
+    """Build a natural-language Qwen3-TTS Voice Design cast map from Story Bible profiles."""
+    resolved_narrator = (narrator_voice or "").strip() or str(
+        BACKEND_SPECS["qwen3_tts"]["default_voice"]
+    )
+    system_voice = "crisp, neutral synthetic system announcement voice"
+    male_presets = [
+        "calm, resonant male narrator",
+        "energetic young protagonist",
+        "raspy, wise elderly martial sect elder",
+    ]
+    female_presets = [
+        "crisp, expressive female narrator",
+        "warm, poised young woman voice",
+        "cool, authoritative noblewoman voice",
+    ]
+    neutral_presets = [
+        "warm, articulate audiobook narrator",
+        "clear, calm storyteller voice",
+    ]
+
+    counters = {"male": 0, "female": 0, "neutral": 0}
+    cast_characters: dict[str, dict[str, str]] = {}
+    raw_chars = story_bible.get("characters", []) if isinstance(story_bible, dict) else []
+    if isinstance(raw_chars, list):
+        for entry in raw_chars:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("en") or entry.get("zh") or "").strip()
+            if not name or name in cast_characters:
+                continue
+            raw_gender = str(entry.get("gender") or "unknown").strip().lower()
+            if raw_gender == "female":
+                bucket = "female"
+                choices = female_presets
+            elif raw_gender == "male":
+                bucket = "male"
+                choices = male_presets
+            else:
+                bucket = "neutral"
+                choices = neutral_presets
+                raw_gender = "unknown" if raw_gender not in ("neutral", "unknown") else raw_gender
+
+            fallback_preset = choices[counters[bucket] % len(choices)]
+            counters[bucket] += 1
+            speech_style = str(entry.get("speech_style") or "").strip()
+            if speech_style:
+                voice_desc = _build_qwen3_voice_instructions(
+                    fallback_preset,
+                    speech_style=speech_style,
+                    character=entry,
+                )
+            else:
+                voice_desc = fallback_preset
+
+            cast_characters[name] = {
+                "voice": voice_desc,
+                "instructions": voice_desc,
+                "speech_style": speech_style,
+                "gender": raw_gender,
+                "rate": "+0%",
+                "pitch": "+0Hz",
+            }
+
+    return {
+        "backend": "qwen3_tts",
+        "target_lang": "en",
+        "narrator": {
+            "voice": resolved_narrator,
+            "instructions": resolved_narrator,
+            "rate": "+0%",
+            "pitch": "+0Hz",
+        },
+        "system": {
+            "voice": system_voice,
+            "instructions": system_voice,
+            "rate": "+5%",
+            "pitch": "-2Hz",
+        },
+        "characters": cast_characters,
+    }
+
+
+def _synthesize_qwen3_tts_mp3(
+    chunks: list[str],
+    tmp_dir: Path,
+    tmp_final: Path,
+    *,
+    voice: str,
+    model: str | None = None,
+    rate: str = "+0%",
+    bitrate: str = "128k",
+    loudnorm: bool = False,
+    instructions: str | None = None,
+    speech_style: str | None = None,
+    base_url: str | None = None,
+) -> Path:
+    """Synthesize chunks via local Qwen3-TTS OpenAI-compatible `/audio/speech` endpoint."""
+    import requests
+
+    spec = BACKEND_SPECS["qwen3_tts"]
+    raw_base = (
+        (base_url or "").strip()
+        or os.getenv(str(spec.get("base_url_env") or "QWEN3_TTS_BASE_URL"), "").strip()
+        or str(spec.get("default_base_url") or "http://127.0.0.1:8890/v1")
+    )
+    base = raw_base.rstrip("/")
+    endpoint = (
+        base
+        if base.endswith("/audio/speech")
+        else (f"{base}/audio/speech" if base.endswith("/v1") else f"{base}/v1/audio/speech")
+    )
+
+    api_key = os.getenv("QWEN3_TTS_API_KEY", "").strip()
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    resolved_model = (model or "").strip() or str(spec["default_model"])
+    resolved_voice = (voice or "").strip() or str(spec["default_voice"])
+    resolved_instructions = _build_qwen3_voice_instructions(
+        resolved_voice,
+        instructions=instructions,
+        speech_style=speech_style,
+    )
+    speed = _parse_rate_multiplier(rate)
+
+    chunk_files: list[Path] = []
+    for idx, chunk in enumerate(chunks):
+        part_mp3 = tmp_dir / f"chunk_{idx:04d}.mp3"
+
+        def _do_qwen3_chunk(c: str = chunk) -> bytes:
+            resp = requests.post(
+                endpoint,
+                headers=headers,
+                json={
+                    "model": resolved_model,
+                    "voice": resolved_voice,
+                    "input": c,
+                    "instructions": resolved_instructions,
+                    "speed": speed,
+                    "response_format": "mp3",
+                },
+                timeout=180,
+            )
+            if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                raise _TransientTTSError(
+                    f"Qwen3-TTS transient error {resp.status_code}: {resp.text[:300]}",
+                    status_code=resp.status_code,
+                    retry_after=_parse_retry_after(getattr(resp, "headers", None)),
+                )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Qwen3-TTS endpoint error {resp.status_code}: {resp.text[:300]}"
+                )
+            return bytes(resp.content)
+
+        part_mp3.write_bytes(_call_with_tts_retry(_do_qwen3_chunk))
+        chunk_files.append(part_mp3)
+
+    _concat_mp3_chunks(chunk_files, tmp_final, loudnorm=loudnorm, bitrate=bitrate)
+    return tmp_final
+
+
 def synthesize_chapter_mp3(
     text: str,
     out_mp3: Path,
@@ -1097,10 +1341,26 @@ def synthesize_chapter_mp3(
     pitch: str = "+0Hz",
     bitrate: str = "128k",
     loudnorm: bool = False,
+    instructions: str | None = None,
+    speech_style: str | None = None,
+    pronunciation_entries: list[dict[str, Any]] | None = None,
+    book_dir: Path | None = None,
+    use_ssml: bool = False,
 ) -> Path:
     """Synthesize spoken `text` into an MP3 file at `out_mp3` using the chosen backend."""
     resolved_voice = _resolve_backend_voice(backend, voice)
     resolved_pitch = _normalize_pitch(pitch)
+
+    active_pron = pronunciation_entries
+    if active_pron is None and book_dir is not None:
+        book_path = Path(book_dir)
+        if (book_path / pronunciation.PRONUNCIATION_FILENAME).is_file():
+            active_pron = pronunciation.load_pronunciation_lexicon(book_path).get("entries", [])
+    if active_pron:
+        text = pronunciation.apply_pronunciation_lexicon(
+            text, active_pron, use_ssml=use_ssml
+        )
+
     chunks = chunk_text(text, max_chars=3000)
     if not chunks:
         raise ValueError("Cannot synthesize empty chapter text.")
@@ -1530,6 +1790,20 @@ def synthesize_chapter_mp3(
                     chunk_files.append(part_mp3)
                 _concat_mp3_chunks(chunk_files, tmp_final, loudnorm=loudnorm, bitrate=bitrate)
 
+            elif backend == "qwen3_tts":
+                _synthesize_qwen3_tts_mp3(
+                    chunks,
+                    tmp_dir,
+                    tmp_final,
+                    voice=resolved_voice,
+                    model=model,
+                    rate=rate,
+                    bitrate=bitrate,
+                    loudnorm=loudnorm,
+                    instructions=instructions,
+                    speech_style=speech_style,
+                )
+
         _atomic_replace_file(tmp_final, out_mp3)
         return out_mp3
     finally:
@@ -1937,6 +2211,168 @@ def _load_translated_chapters(translated_path: Path) -> tuple[list[dict[str, Any
     return sorted_chapters, raw
 
 
+def _split_paragraph_sentences(paragraph: str) -> list[str]:
+    """Split a paragraph into clean sentences without breaking common abbreviations."""
+    normalized = re.sub(r"\s+", " ", (paragraph or "").strip())
+    if not normalized:
+        return []
+    raw_parts = [p.strip() for p in _TIMING_SENTENCE_SPLIT_RE.split(normalized) if p.strip()]
+    if not raw_parts:
+        return [normalized]
+
+    merged: list[str] = []
+    for part in raw_parts:
+        if merged and _TIMING_ABBREV_RE.search(merged[-1]):
+            merged[-1] = f"{merged[-1]} {part}"
+        else:
+            merged.append(part)
+    return merged
+
+
+def build_chapter_timing_manifest(
+    chapter_index: int,
+    text: str,
+    total_duration_sec: float,
+    *,
+    segments: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build per-sentence and per-paragraph timestamps (`s1`, `s2`, ...) matching chapter audio."""
+    total_dur = max(0.0, float(total_duration_sec or 0.0))
+
+    def _char_weight(sentence: str) -> int:
+        return max(1, len(re.sub(r"\s+", "", sentence)))
+
+    sentences_out: list[dict[str, Any]] = []
+    timing_mode = "proportional"
+
+    usable_segments: list[dict[str, Any]] = []
+    if segments:
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            seg_text = str(seg.get("text") or "").strip()
+            if not seg_text:
+                continue
+            raw_dur = 0.0
+            if seg.get("duration_sec") is not None:
+                try:
+                    raw_dur = max(0.0, float(seg["duration_sec"]))
+                except (TypeError, ValueError):
+                    raw_dur = 0.0
+            elif seg.get("duration_ms") is not None:
+                try:
+                    raw_dur = max(0.0, float(seg["duration_ms"]) / 1000.0)
+                except (TypeError, ValueError):
+                    raw_dur = 0.0
+            usable_segments.append(
+                {
+                    "text": seg_text,
+                    "duration_sec": raw_dur,
+                    "speaker": str(seg.get("speaker") or "narrator"),
+                    "kind": str(seg.get("kind") or "narration"),
+                }
+            )
+
+    seg_raw_total = sum(s["duration_sec"] for s in usable_segments)
+    if usable_segments and seg_raw_total > 0.0:
+        timing_mode = "segments"
+        resolved_total = total_dur if total_dur > 0.0 else seg_raw_total
+        scale = resolved_total / seg_raw_total
+        total_rounded = round(resolved_total, 3)
+
+        sent_counter = 0
+        cursor_exact = 0.0
+        prev_end = 0.0
+        for p_idx, seg in enumerate(usable_segments, start=1):
+            p_id = f"p{p_idx}"
+            seg_dur = seg["duration_sec"] * scale
+            seg_sents = _split_paragraph_sentences(seg["text"])
+            if not seg_sents:
+                continue
+            weights = [_char_weight(s) for s in seg_sents]
+            w_sum = sum(weights) or 1
+            for s_text, w in zip(seg_sents, weights):
+                sent_counter += 1
+                s_dur = seg_dur * (w / w_sum)
+                cursor_exact += s_dur
+                end_val = min(total_rounded, max(prev_end, round(cursor_exact, 3)))
+                sentences_out.append(
+                    {
+                        "id": f"s{sent_counter}",
+                        "paragraph_id": p_id,
+                        "text": s_text,
+                        "start_sec": prev_end,
+                        "end_sec": end_val,
+                        "speaker": seg["speaker"],
+                        "kind": seg["kind"],
+                    }
+                )
+                prev_end = end_val
+
+        if sentences_out:
+            sentences_out[-1]["end_sec"] = total_rounded
+    else:
+        resolved_total = total_dur
+        total_rounded = round(resolved_total, 3)
+        normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        raw_paragraphs = [
+            p.strip() for p in re.split(r"\n\s*\n+", normalized) if p.strip()
+        ]
+        flat_items: list[tuple[str, str]] = []
+        for p_idx, para in enumerate(raw_paragraphs, start=1):
+            p_id = f"p{p_idx}"
+            for sent in _split_paragraph_sentences(para):
+                flat_items.append((p_id, sent))
+
+        if flat_items:
+            weights = [_char_weight(s) for _, s in flat_items]
+            w_sum = sum(weights) or 1
+            cursor_exact = 0.0
+            prev_end = 0.0
+            for s_idx, ((p_id, s_text), w) in enumerate(zip(flat_items, weights), start=1):
+                s_dur = resolved_total * (w / w_sum)
+                cursor_exact += s_dur
+                if s_idx == len(flat_items):
+                    end_val = total_rounded
+                else:
+                    end_val = min(total_rounded, max(prev_end, round(cursor_exact, 3)))
+                sentences_out.append(
+                    {
+                        "id": f"s{s_idx}",
+                        "paragraph_id": p_id,
+                        "text": s_text,
+                        "start_sec": prev_end,
+                        "end_sec": end_val,
+                    }
+                )
+                prev_end = end_val
+
+    paragraphs_map: dict[str, dict[str, Any]] = {}
+    para_order: list[str] = []
+    for item in sentences_out:
+        p_id = str(item["paragraph_id"])
+        if p_id not in paragraphs_map:
+            para_order.append(p_id)
+            paragraphs_map[p_id] = {
+                "id": p_id,
+                "start_sec": item["start_sec"],
+                "end_sec": item["end_sec"],
+                "sentence_ids": [item["id"]],
+            }
+        else:
+            paragraphs_map[p_id]["end_sec"] = item["end_sec"]
+            paragraphs_map[p_id]["sentence_ids"].append(item["id"])
+
+    return {
+        "version": 1,
+        "chapter_index": int(chapter_index),
+        "duration_sec": round(resolved_total, 3),
+        "timing_mode": timing_mode,
+        "sentences": sentences_out,
+        "paragraphs": [paragraphs_map[pid] for pid in para_order],
+    }
+
+
 def _compute_chapter_hash(
     backend: str,
     voice: str,
@@ -1946,9 +2382,10 @@ def _compute_chapter_hash(
     model: str | None = None,
     bitrate: str | None = None,
     ambient_mtime_ns: int | None = None,
+    pronunciation_hash: str | None = None,
     extra: Any = None,
 ) -> str:
-    """Compute SHA-256 cache key for chapter TTS settings, text, model, bitrate, and ambient mtime."""
+    """Compute SHA-256 cache key for chapter TTS settings, text, model, bitrate, ambient mtime, and lexicon."""
     items: list[Any] = [backend, voice, rate, spoken_text]
     if model is not None or bitrate is not None or ambient_mtime_ns is not None:
         items.append(
@@ -1958,6 +2395,8 @@ def _compute_chapter_hash(
                 "ambient_mtime_ns": ambient_mtime_ns,
             }
         )
+    if pronunciation_hash:
+        items.append({"pronunciation_hash": str(pronunciation_hash)})
     if extra is not None:
         items.append(extra)
     payload = json.dumps(
@@ -1991,10 +2430,15 @@ def _compute_segment_hash(
     model: str | None,
     bitrate: str,
     text: str,
+    *,
+    instructions: str | None = None,
 ) -> str:
     """Compute a deterministic short SHA-256 hash for a cached multi-voice segment."""
+    items: list[Any] = [backend, voice, rate, pitch, model or "", bitrate, text]
+    if instructions:
+        items.append(str(instructions))
     payload = json.dumps(
-        [backend, voice, rate, pitch, model or "", bitrate, text],
+        items,
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -2035,7 +2479,8 @@ def _synthesize_multivoice_chapter(
     force: bool = False,
     bitrate: str = "128k",
     loudnorm: bool = True,
-) -> None:
+    pronunciation_entries: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Split chapter into attributed speaker segments, cache each segment, and master-concat."""
     import audiobook_cast
 
@@ -2056,6 +2501,17 @@ def _synthesize_multivoice_chapter(
     system_cfg = cast.get("system") if isinstance(cast.get("system"), dict) else {}
     chars_cfg = cast.get("characters") if isinstance(cast.get("characters"), dict) else {}
 
+    char_by_name: dict[str, dict[str, Any]] = {}
+    for ch_entry in characters or []:
+        if not isinstance(ch_entry, dict):
+            continue
+        en_name = str(ch_entry.get("en") or "").strip()
+        zh_name = str(ch_entry.get("zh") or "").strip()
+        if en_name:
+            char_by_name[en_name] = ch_entry
+        if zh_name:
+            char_by_name[zh_name] = ch_entry
+
     out_audio = Path(out_audio)
     out_audio.parent.mkdir(parents=True, exist_ok=True)
     tmp_final = out_audio.with_name(
@@ -2074,12 +2530,14 @@ def _synthesize_multivoice_chapter(
     seg_dir.mkdir(parents=True, exist_ok=True)
 
     accepts_pitch = _callable_accepts_kwarg(synthesize_chapter_mp3, "pitch")
+    accepts_instructions = _callable_accepts_kwarg(synthesize_chapter_mp3, "instructions")
 
     try:
         segment_files: list[Path] = []
+        segment_timings: list[dict[str, Any]] = []
         for seg in segments:
-            seg_text = str(seg.get("text") or "").strip()
-            if not seg_text:
+            orig_seg_text = str(seg.get("text") or "").strip()
+            if not orig_seg_text:
                 continue
             speaker = str(seg.get("speaker") or "narrator")
             kind = str(seg.get("kind") or "narration")
@@ -2094,8 +2552,29 @@ def _synthesize_multivoice_chapter(
             seg_voice = str(cfg.get("voice") or fallback_voice).strip() or fallback_voice
             seg_rate = str(cfg.get("rate") or fallback_rate).strip() or fallback_rate
             seg_pitch = _normalize_pitch(str(cfg.get("pitch") or "+0Hz"))
+            seg_instructions: str | None = None
+            if backend == "qwen3_tts":
+                seg_instructions = _build_qwen3_voice_instructions(
+                    seg_voice,
+                    instructions=str(cfg.get("instructions") or "").strip() or None,
+                    speech_style=str(cfg.get("speech_style") or "").strip() or None,
+                    character=char_by_name.get(speaker),
+                )
+
+            tts_seg_text = (
+                pronunciation.apply_pronunciation_lexicon(orig_seg_text, pronunciation_entries)
+                if pronunciation_entries
+                else orig_seg_text
+            )
             seg_hash = _compute_segment_hash(
-                backend, seg_voice, seg_rate, seg_pitch, model, bitrate, seg_text
+                backend,
+                seg_voice,
+                seg_rate,
+                seg_pitch,
+                model,
+                bitrate,
+                tts_seg_text,
+                instructions=seg_instructions,
             )
             seg_path = seg_dir / f"seg_{seg_hash}.mp3"
 
@@ -2109,8 +2588,19 @@ def _synthesize_multivoice_chapter(
                 }
                 if accepts_pitch:
                     synth_kwargs["pitch"] = seg_pitch
-                synthesize_chapter_mp3(seg_text, seg_path, **synth_kwargs)
+                if seg_instructions and accepts_instructions:
+                    synth_kwargs["instructions"] = seg_instructions
+                synthesize_chapter_mp3(tts_seg_text, seg_path, **synth_kwargs)
             segment_files.append(seg_path)
+            seg_dur_ms = probe_duration_ms(seg_path)
+            segment_timings.append(
+                {
+                    "speaker": speaker,
+                    "kind": kind,
+                    "text": orig_seg_text,
+                    "duration_sec": round(seg_dur_ms / 1000.0, 3),
+                }
+            )
 
         if not segment_files:
             raise ValueError("No spoken segments produced for multi-voice chapter.")
@@ -2121,6 +2611,7 @@ def _synthesize_multivoice_chapter(
             bitrate=bitrate,
         )
         _atomic_replace_file(tmp_final, out_audio)
+        return segment_timings
     finally:
         if tmp_final.exists():
             try:
@@ -2162,6 +2653,8 @@ def export_audiobook(
     ambient_volume: float = 0.12,
     intro_chime: bool = False,
     loudnorm: bool = True,
+    pronunciation_entries: list[dict[str, Any]] | None = None,
+    instructions: str | None = None,
 ) -> dict[str, Any]:
     """Export translated chapters for `slug` to cached MP3s, MP3 ZIP, and/or chaptered M4B."""
     valid_slug = _validate_slug(slug)
@@ -2193,6 +2686,15 @@ def export_audiobook(
     book_meta = _load_book_metadata(root_path, work_book_dir, valid_slug, translated_raw)
     cover_path = _find_cover_path(work_book_dir)
 
+    active_pronunciation_entries: list[dict[str, Any]] = []
+    if pronunciation_entries is not None:
+        active_pronunciation_entries = list(pronunciation_entries)
+    elif (work_book_dir / pronunciation.PRONUNCIATION_FILENAME).is_file():
+        active_pronunciation_entries = list(
+            pronunciation.load_pronunciation_lexicon(work_book_dir).get("entries", [])
+        )
+    lexicon_hash = pronunciation.lexicon_fingerprint(active_pronunciation_entries)
+
     active_cast: dict[str, Any] | None = None
     story_bible_chars: list[dict[str, Any]] = []
     if multi_voice:
@@ -2202,13 +2704,17 @@ def export_audiobook(
         raw_chars = story_bible.get("characters", []) if isinstance(story_bible, dict) else []
         if isinstance(raw_chars, list):
             story_bible_chars = [c for c in raw_chars if isinstance(c, dict)]
-        active_cast = (
-            voice_cast
-            or audiobook_cast.load_voice_cast(work_book_dir)
-            or audiobook_cast.build_default_voice_cast(
+        loaded_cast = voice_cast or audiobook_cast.load_voice_cast(work_book_dir)
+        if loaded_cast is not None:
+            active_cast = loaded_cast
+        elif backend == "qwen3_tts":
+            active_cast = _build_qwen3_voice_cast(
+                story_bible, narrator_voice=resolved_voice
+            )
+        else:
+            active_cast = audiobook_cast.build_default_voice_cast(
                 story_bible, backend=backend, narrator_voice=resolved_voice
             )
-        )
 
     ambient_path = Path(ambient_audio) if ambient_audio is not None else None
     ambient_mtime_ns: int | None = None
@@ -2219,8 +2725,9 @@ def export_audiobook(
             ambient_mtime_ns = None
     has_mix = ambient_path is not None or bool(intro_chime)
     resolved_model_name = (model or "").strip() or BACKEND_SPECS[backend].get("default_model")
+    resolved_instructions = (instructions or "").strip() or None
     mix_extra: dict[str, Any] | None = None
-    if multi_voice or has_mix or not loudnorm:
+    if multi_voice or has_mix or not loudnorm or resolved_instructions:
         mix_extra = {
             "multi_voice": bool(multi_voice),
             "voice_cast": active_cast if multi_voice else None,
@@ -2233,9 +2740,12 @@ def export_audiobook(
             "intro_chime": bool(intro_chime),
             "loudnorm": bool(loudnorm),
         }
+        if resolved_instructions:
+            mix_extra["instructions"] = resolved_instructions
 
     audio_dir = work_book_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
+    timings_dir = audio_dir / "timings"
     manifest_path = audio_dir / "manifest.json"
     manifest = _load_manifest(manifest_path)
     manifest["version"] = 1
@@ -2251,6 +2761,7 @@ def export_audiobook(
     total_duration_ms = 0
     chapter_records: list[dict[str, Any]] = []
     total_selected = len(selected)
+    accepts_instructions = _callable_accepts_kwarg(synthesize_chapter_mp3, "instructions")
 
     print(
         f"[audiobook] Exporting '{book_meta['title']}' ({valid_slug}) "
@@ -2272,11 +2783,13 @@ def export_audiobook(
             model=str(resolved_model_name or ""),
             bitrate=bitrate,
             ambient_mtime_ns=ambient_mtime_ns,
+            pronunciation_hash=lexicon_hash or None,
             extra=mix_extra,
         )
 
         filename = f"ch_{ch_idx:04d}.mp3"
         out_mp3 = audio_dir / filename
+        timing_path = timings_dir / f"ch_{ch_idx:04d}.json"
         cached_entry = manifest_chapters.get(str(ch_idx))
 
         cache_hit = (
@@ -2293,6 +2806,13 @@ def export_audiobook(
             duration_ms = int(cached_entry.get("duration_ms") or 0)
             if duration_ms <= 0:
                 duration_ms = probe_duration_ms(out_mp3)
+            if not timing_path.is_file():
+                timing_manifest = build_chapter_timing_manifest(
+                    ch_idx,
+                    spoken_text,
+                    duration_ms / 1000.0,
+                )
+                _atomic_write_json(timing_path, timing_manifest)
             print(
                 f"[audiobook] [{step_idx}/{total_selected}] Cached Chapter {ch_idx}: "
                 f"{clean_title} ({duration_ms} ms)",
@@ -2304,8 +2824,9 @@ def export_audiobook(
                 f"{clean_title}...",
                 flush=True,
             )
+            seg_timings: list[dict[str, Any]] | None = None
             if multi_voice and active_cast is not None:
-                _synthesize_multivoice_chapter(
+                seg_timings = _synthesize_multivoice_chapter(
                     raw_md,
                     clean_title,
                     out_mp3,
@@ -2324,18 +2845,27 @@ def export_audiobook(
                     force=force,
                     bitrate="128k",
                     loudnorm=loudnorm,
+                    pronunciation_entries=active_pronunciation_entries or None,
                 )
             else:
-                synthesize_chapter_mp3(
-                    spoken_text,
-                    out_mp3,
-                    backend=backend,
-                    voice=resolved_voice,
-                    model=model,
-                    rate=rate,
-                    bitrate="128k",
-                    loudnorm=loudnorm,
+                tts_text = (
+                    pronunciation.apply_pronunciation_lexicon(
+                        spoken_text, active_pronunciation_entries
+                    )
+                    if active_pronunciation_entries
+                    else spoken_text
                 )
+                synth_kwargs: dict[str, Any] = {
+                    "backend": backend,
+                    "voice": resolved_voice,
+                    "model": model,
+                    "rate": rate,
+                    "bitrate": "128k",
+                    "loudnorm": loudnorm,
+                }
+                if resolved_instructions and accepts_instructions:
+                    synth_kwargs["instructions"] = resolved_instructions
+                synthesize_chapter_mp3(tts_text, out_mp3, **synth_kwargs)
             if has_mix:
                 import audiobook_cast
 
@@ -2347,6 +2877,13 @@ def export_audiobook(
                     intro_chime=intro_chime,
                 )
             duration_ms = probe_duration_ms(out_mp3)
+            timing_manifest = build_chapter_timing_manifest(
+                ch_idx,
+                spoken_text,
+                duration_ms / 1000.0,
+                segments=seg_timings,
+            )
+            _atomic_write_json(timing_path, timing_manifest)
             synthesized_count += 1
 
         manifest_chapters[str(ch_idx)] = {
@@ -2431,7 +2968,11 @@ def export_audiobook(
         "mp3_zip_path": str(mp3_zip_path) if mp3_zip_path else None,
         "cover_path": str(cover_path) if cover_path else None,
         "audio_dir": str(audio_dir),
+        "timings_dir": str(timings_dir),
         "manifest_path": str(manifest_path),
+        "pronunciation_count": sum(
+            1 for e in active_pronunciation_entries if isinstance(e, dict) and e.get("enabled", True)
+        ),
     }
 
 

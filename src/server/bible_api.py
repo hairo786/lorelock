@@ -10,9 +10,10 @@ import shutil
 import sys
 import threading
 import uuid
+import warnings
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -36,6 +37,11 @@ class _WorldProfileModel(BaseModel):
     discovered_topics: list[str] = Field(default_factory=list)
 
 
+class _EvolutionNoteModel(TypedDict):
+    chapter: int
+    note: str
+
+
 class _CharacterEntryModel(BaseModel):
     zh: str
     en: str
@@ -45,6 +51,25 @@ class _CharacterEntryModel(BaseModel):
     address_notes: str = ""
     speech_style: str = ""
     strict: bool = True
+    first_appearance_chapter: int = 1
+    pronunciation: str = ""
+    evolution_notes: list[_EvolutionNoteModel] = Field(default_factory=list)
+
+
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message=r'Field name "register" in "_RelationshipEntryModel" shadows an attribute in parent "BaseModel"',
+        category=UserWarning,
+    )
+
+    class _RelationshipEntryModel(BaseModel):
+        source: str
+        target: str
+        relation: str
+        address_form: str = ""
+        register: str = ""
+        chapter: int = 1
 
 
 class _HierarchyTierModel(BaseModel):
@@ -65,6 +90,8 @@ class _LoreEntryModel(BaseModel):
     en: str
     usage_note: str = ""
     strict: bool = True
+    first_appearance_chapter: int = 1
+    pronunciation: str = ""
 
 
 class _ChapterRecapModel(BaseModel):
@@ -78,6 +105,7 @@ class _StoryBibleModel(BaseModel):
     hierarchies: list[_HierarchyLadderModel] = Field(default_factory=list)
     lore_entries: list[_LoreEntryModel] = Field(default_factory=list)
     chapter_recaps: list[_ChapterRecapModel] = Field(default_factory=list)
+    relationships: list[_RelationshipEntryModel] = Field(default_factory=list)
 
 
 def _validate_book_dir(work_dir: Path, slug: str) -> Path:
@@ -299,7 +327,22 @@ def upsert_character(
     if not zh or not en:
         raise ValueError("Character requires non-empty 'zh' and 'en'.")
 
+    chars: list[dict[str, Any]] = list(bible.get("characters") or [])
+    lookup_zh = (original_zh or zh).strip()
+
+    if original_zh is not None and zh != lookup_zh:
+        if any(str(c.get("zh", "")).strip() == zh for c in chars):
+            raise ValueError(f"Target character zh already exists: {zh!r}")
+
+    existing_char = next(
+        (c for c in chars if str(c.get("zh", "")).strip() == lookup_zh),
+        None,
+    )
     payload = dict(char_data)
+    if existing_char is not None:
+        for opt_key in ("first_appearance_chapter", "pronunciation", "evolution_notes"):
+            if opt_key not in payload and opt_key in existing_char:
+                payload[opt_key] = existing_char[opt_key]
     payload["zh"] = zh
     payload["en"] = en
     if "aliases" in payload and isinstance(payload["aliases"], list):
@@ -308,13 +351,6 @@ def upsert_character(
         validated_char = _CharacterEntryModel.model_validate(payload).model_dump()
     except ValidationError as exc:
         raise ValueError(f"Invalid character entry: {exc}") from exc
-
-    chars: list[dict[str, Any]] = list(bible.get("characters") or [])
-    lookup_zh = (original_zh or zh).strip()
-
-    if original_zh is not None and zh != lookup_zh:
-        if any(str(c.get("zh", "")).strip() == zh for c in chars):
-            raise ValueError(f"Target character zh already exists: {zh!r}")
 
     replaced = False
     for idx, existing in enumerate(chars):
@@ -418,7 +454,22 @@ def upsert_lore(
     if not zh or not en or not topic:
         raise ValueError("Lore entry requires non-empty 'topic', 'zh', and 'en'.")
 
+    entries: list[dict[str, Any]] = list(bible.get("lore_entries") or [])
+    lookup_zh = (original_zh or zh).strip()
+
+    if original_zh is not None and zh != lookup_zh:
+        if any(str(e.get("zh", "")).strip() == zh for e in entries):
+            raise ValueError(f"Target lore zh already exists: {zh!r}")
+
+    existing_lore = next(
+        (e for e in entries if str(e.get("zh", "")).strip() == lookup_zh),
+        None,
+    )
     payload = dict(lore_data)
+    if existing_lore is not None:
+        for opt_key in ("first_appearance_chapter", "pronunciation"):
+            if opt_key not in payload and opt_key in existing_lore:
+                payload[opt_key] = existing_lore[opt_key]
     payload["zh"] = zh
     payload["en"] = en
     payload["topic"] = topic
@@ -426,13 +477,6 @@ def upsert_lore(
         validated_lore = _LoreEntryModel.model_validate(payload).model_dump()
     except ValidationError as exc:
         raise ValueError(f"Invalid lore entry: {exc}") from exc
-
-    entries: list[dict[str, Any]] = list(bible.get("lore_entries") or [])
-    lookup_zh = (original_zh or zh).strip()
-
-    if original_zh is not None and zh != lookup_zh:
-        if any(str(e.get("zh", "")).strip() == zh for e in entries):
-            raise ValueError(f"Target lore zh already exists: {zh!r}")
 
     replaced = False
     for idx, existing in enumerate(entries):

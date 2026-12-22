@@ -1,9 +1,20 @@
 import { apiDelete, apiGet, apiPost, apiPut, closeModal, escapeHtml, formatNumber, formatUsd, showModal, showToast } from "../api.js";
 import { openAudiobookModal } from "../audiobook_modal.js";
+import {
+  getOfflineBook,
+  getOfflineChapter,
+  isBookOffline,
+  removeOfflineBook,
+  saveBookOffline,
+} from "../offline_store.js";
 import { store } from "../state.js";
 import {
   STORAGE_THEME_KEY,
   STORAGE_FONT_SIZE_KEY,
+  STORAGE_FONT_FAMILY_KEY,
+  STORAGE_LINE_HEIGHT_KEY,
+  STORAGE_MAX_WIDTH_KEY,
+  STORAGE_CONTINUOUS_SCROLL_KEY,
   STORAGE_MODE_KEY,
   STORAGE_TTS_VOICE_KEY,
   STORAGE_TTS_RATE_KEY,
@@ -11,10 +22,15 @@ import {
   STORAGE_FOCUS_KEY,
   VALID_THEMES,
   VALID_MODES,
+  VALID_FONT_FAMILIES,
+  FONT_FAMILY_OPTIONS,
   RTL_LANGS,
   TL_TOKEN_RE,
   getStoredSetting,
   setStoredSetting,
+  getFontFamilyCss,
+  readScrollRatio,
+  writeScrollRatio,
   normalizeBooksList,
   normalizeChaptersList,
   computeBodyWordsAndRatio,
@@ -30,6 +46,9 @@ import {
   renderFootnotesSection,
   renderBilingualHtml,
   renderContextChips,
+  decorateGlossaryTermsHtml,
+  decorateReadAlongSentencesHtml,
+  openLoreTermCardModal,
 } from "./reader/format.js";
 import { createTtsController } from "./reader/tts_player.js";
 import { createCollabController } from "./reader/collab_panel.js";
@@ -42,6 +61,8 @@ export async function render(container, params = {}) {
     typeof window.SpeechSynthesisUtterance === "function";
 
   const storedRate = Number(getStoredSetting(STORAGE_TTS_RATE_KEY, "1.0", (v) => Number(v) >= 0.8 && Number(v) <= 2.0));
+  const storedLineHeight = Number(getStoredSetting(STORAGE_LINE_HEIGHT_KEY, "1.75", (v) => Number(v) >= 1.5 && Number(v) <= 2.2));
+  const storedMaxWidth = Number(getStoredSetting(STORAGE_MAX_WIDTH_KEY, "720", (v) => Number(v) >= 560 && Number(v) <= 920));
 
   const state = {
     books: [],
@@ -58,6 +79,10 @@ export async function render(container, params = {}) {
     viewMode: getStoredSetting(STORAGE_MODE_KEY, "reading", (v) => VALID_MODES.has(v)),
     theme: getStoredSetting(STORAGE_THEME_KEY, "dark", (v) => VALID_THEMES.has(v)),
     fontSize: Number(getStoredSetting(STORAGE_FONT_SIZE_KEY, "18", (v) => Number(v) >= 14 && Number(v) <= 24)),
+    fontFamily: getStoredSetting(STORAGE_FONT_FAMILY_KEY, "serif", (v) => VALID_FONT_FAMILIES.has(v)),
+    lineHeight: Number.isFinite(storedLineHeight) ? storedLineHeight : 1.75,
+    maxWidth: Number.isFinite(storedMaxWidth) ? storedMaxWidth : 720,
+    continuousScroll: getStoredSetting(STORAGE_CONTINUOUS_SCROLL_KEY, "0") === "1",
     focusMode: getStoredSetting(STORAGE_FOCUS_KEY, "0") === "1",
     activeFnId: "",
     draftText: "",
@@ -67,6 +92,19 @@ export async function render(container, params = {}) {
     noTranslation: false,
     loadingChapter: false,
     disposed: false,
+    // v1.5 Spoiler-Safe Tooltips, Read-Along Audio, Continuous Scroll & Offline PWA
+    glossaryTerms: [],
+    audiobookStatus: null,
+    readAlong: null,
+    readAlongActiveIdx: -1,
+    readAlongAutoScroll: true,
+    readAlongRate: 1.0,
+    isOfflineCached: false,
+    offlineSaving: false,
+    readingFromOffline: false,
+    toolsMenuOpen: false,
+    appendedChapters: [],
+    loadingNextContinuous: false,
     // v4.0 TTS Audiobook state
     ttsSupported,
     ttsOpen: false,
@@ -106,8 +144,12 @@ export async function render(container, params = {}) {
 
   const CHAPTER_CACHE_MAX = 20;
   const chapterDetailCache = new Map();
+  const glossaryTooltipCache = new Map();
+  const readAlongCache = new Map();
   state.chapterDetailCache = chapterDetailCache;
   let prefetchTimer = null;
+  let scrollSaveTimer = null;
+  let skipNextScrollRestore = false;
 
   function cacheChapterDetail(idx, detailObj) {
     const key = Number(idx);
@@ -379,17 +421,33 @@ export async function render(container, params = {}) {
     collab.disconnectCrdtWs();
     clearPrefetchTimer();
     chapterDetailCache.clear();
+    glossaryTooltipCache.clear();
+    readAlongCache.clear();
     state.chapters = [];
     state.currentChapter = null;
     state.noTranslation = false;
     state.bookDetail = null;
     state.bookTitle = "";
     state.illustrations = [];
+    state.audiobookStatus = null;
+    state.glossaryTerms = [];
+    state.readAlong = null;
+    state.readAlongActiveIdx = -1;
+    state.appendedChapters = [];
+    state.readingFromOffline = false;
     state.remoteChapterUpdate = null;
     if (!state.slug) return;
 
+    const activeSlug = state.slug;
+    isBookOffline(activeSlug)
+      .then((cached) => {
+        if (!state.disposed && state.slug === activeSlug) {
+          state.isOfflineCached = Boolean(cached);
+        }
+      })
+      .catch(() => {});
+
     try {
-      const activeSlug = state.slug;
       const slugEnc = encodeURIComponent(activeSlug);
       const pageSize = 2000;
       const knownInitialIdx = state.currentIndex !== null && Number.isFinite(Number(state.currentIndex))
@@ -399,15 +457,17 @@ export async function render(container, params = {}) {
         ? apiGet(`/api/books/${slugEnc}/chapters/${knownInitialIdx}`).catch(() => null)
         : null;
 
-      const [first, detailRes, illRes] = await Promise.all([
+      const [first, detailRes, illRes, abRes] = await Promise.all([
         apiGet(`/api/books/${slugEnc}/chapters?page=1&page_size=${pageSize}`),
         apiGet(`/api/books/${slugEnc}`).catch(() => null),
         apiGet(`/api/books/${slugEnc}/illustrations`).catch(() => null),
+        apiGet(`/api/books/${slugEnc}/audiobook`).catch(() => null),
       ]);
       if (state.disposed || state.slug !== activeSlug) return;
       state.bookDetail = detailRes || null;
       state.bookTitle = resolveBookTitle();
       state.illustrations = Array.isArray(illRes?.illustrations) ? illRes.illustrations : [];
+      state.audiobookStatus = abRes || null;
 
       const list = [...normalizeChaptersList(first)];
       const total = Number(first?.total || list.length);
@@ -466,6 +526,23 @@ export async function render(container, params = {}) {
       }
       await loadChapterDetail(state.currentIndex, false);
     } catch (err) {
+      const offlineBook = await getOfflineBook(activeSlug).catch(() => null);
+      if (!state.disposed && state.slug === activeSlug && offlineBook && Array.isArray(offlineBook.chapters) && offlineBook.chapters.length > 0) {
+        state.readingFromOffline = true;
+        state.isOfflineCached = true;
+        state.bookDetail = offlineBook.meta || { slug: activeSlug, en_title: offlineBook.title || activeSlug };
+        state.bookTitle = resolveBookTitle() || offlineBook.title || activeSlug;
+        state.chapters = offlineBook.chapters;
+        for (const ch of offlineBook.chapters) {
+          cacheChapterDetail(ch.index, { chapter: ch, version: Number(ch?.version ?? 1) });
+        }
+        const wantIdx = state.currentIndex !== null && offlineBook.chapters.some((c) => Number(c.index) === Number(state.currentIndex))
+          ? Number(state.currentIndex)
+          : Number(offlineBook.chapters[0].index);
+        state.currentIndex = wantIdx;
+        await loadChapterDetail(wantIdx, false);
+        return;
+      }
       const msg = String(err?.message || err || "");
       if (state.chapters.length === 0 && (err?.status === 404 || /404|not found|no translation|translated\.json/i.test(msg))) {
         state.noTranslation = true;
@@ -475,6 +552,129 @@ export async function render(container, params = {}) {
           state.noTranslation = true;
         }
       }
+    }
+  }
+
+  function restoreSavedScrollPosition(activeSlug, targetIdx) {
+    if (skipNextScrollRestore) {
+      skipNextScrollRestore = false;
+      return;
+    }
+    if (state.viewMode === "edit") return;
+    const saved = readScrollRatio(activeSlug, targetIdx);
+    if (saved > 0.02 && saved < 0.96) {
+      requestAnimationFrame(() => {
+        if (state.disposed || state.slug !== activeSlug || Number(state.currentIndex) !== Number(targetIdx)) return;
+        const stage = container.querySelector(".reader-stage");
+        if (!stage) return;
+        const totalScrollable = Math.max(0, stage.offsetHeight - window.innerHeight * 0.65);
+        const stageTop = stage.getBoundingClientRect().top + window.scrollY;
+        const targetY = Math.max(0, stageTop + totalScrollable * saved - window.innerHeight * 0.15);
+        window.scrollTo?.({ top: targetY, behavior: "auto" });
+      });
+    }
+  }
+
+  async function loadGlossaryTooltips(activeSlug, targetIdx, reqSeq) {
+    const cacheKey = `${activeSlug}::${targetIdx}`;
+    if (glossaryTooltipCache.has(cacheKey)) {
+      state.glossaryTerms = glossaryTooltipCache.get(cacheKey) || [];
+      return;
+    }
+    try {
+      const res = await apiGet(
+        `/api/books/${encodeURIComponent(activeSlug)}/bible/glossary-tooltips?chapter=${encodeURIComponent(targetIdx)}`
+      );
+      if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return;
+      const terms = Array.isArray(res?.terms) ? res.terms : [];
+      glossaryTooltipCache.set(cacheKey, terms);
+      state.glossaryTerms = terms;
+      if (terms.length > 0 && state.viewMode !== "edit" && !state.loadingChapter) {
+        renderUI();
+      }
+    } catch {
+      if (!state.disposed && reqSeq === state.chapterReqSeq && state.slug === activeSlug) {
+        state.glossaryTerms = [];
+      }
+    }
+  }
+
+  async function loadReadAlongTimings(activeSlug, targetIdx, reqSeq, forceCheck = false) {
+    const ab = state.audiobookStatus;
+    const hasAnyAudio = Boolean(
+      forceCheck ||
+      Number(ab?.cached_chapters || 0) > 0 ||
+      ab?.has_m4b ||
+      ab?.has_mp3_zip
+    );
+    if (!hasAnyAudio) {
+      state.readAlong = null;
+      state.readAlongActiveIdx = -1;
+      return;
+    }
+    const cacheKey = `${activeSlug}::${targetIdx}`;
+    if (!forceCheck && readAlongCache.has(cacheKey)) {
+      state.readAlong = readAlongCache.get(cacheKey);
+      state.readAlongActiveIdx = -1;
+      return;
+    }
+    try {
+      const res = await apiGet(
+        `/api/books/${encodeURIComponent(activeSlug)}/audio/chapter/${encodeURIComponent(targetIdx)}/timings`
+      );
+      if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return;
+      const hasAudio = Boolean(res?.has_audio && Array.isArray(res?.segments) && res.segments.length > 0);
+      const val = hasAudio ? res : null;
+      readAlongCache.set(cacheKey, val);
+      state.readAlong = val;
+      state.readAlongActiveIdx = -1;
+      if (hasAudio && state.viewMode === "reading" && !state.loadingChapter) {
+        renderUI();
+      }
+    } catch {
+      if (!state.disposed && reqSeq === state.chapterReqSeq && state.slug === activeSlug) {
+        state.readAlong = null;
+        state.readAlongActiveIdx = -1;
+      }
+    }
+  }
+
+  async function loadNextContinuousChapter() {
+    if (!state.continuousScroll || state.viewMode !== "reading" || state.loadingNextContinuous || !state.slug) {
+      return;
+    }
+    const lastIdx = state.appendedChapters.length > 0
+      ? Number(state.appendedChapters[state.appendedChapters.length - 1].index)
+      : Number(state.currentIndex);
+    const list = state.chapters;
+    const pos = list.findIndex((c) => Number(c.index) === lastIdx);
+    const nextMeta = pos >= 0 && pos < list.length - 1 ? list[pos + 1] : null;
+    if (!nextMeta) return;
+    const nextIdx = Number(nextMeta.index);
+    if (state.appendedChapters.some((c) => Number(c.index) === nextIdx)) return;
+
+    state.loadingNextContinuous = true;
+    const activeSlug = state.slug;
+    try {
+      let chObj = chapterDetailCache.get(nextIdx)?.chapter || null;
+      if (!chObj) {
+        try {
+          const detail = await apiGet(`/api/books/${encodeURIComponent(activeSlug)}/chapters/${nextIdx}`);
+          chObj = detail?.chapter && typeof detail.chapter === "object" ? detail.chapter : detail;
+          if (chObj) {
+            cacheChapterDetail(nextIdx, { chapter: chObj, version: Number(detail?.version ?? chObj?.version ?? 1) });
+          }
+        } catch {
+          chObj = await getOfflineChapter(activeSlug, nextIdx).catch(() => null);
+        }
+      }
+      if (state.disposed || state.slug !== activeSlug || !chObj) return;
+      const merged = { ...nextMeta, ...chObj };
+      state.appendedChapters.push(merged);
+      trackCurrentChapter(nextIdx);
+      renderUI();
+    } finally {
+      state.loadingNextContinuous = false;
     }
   }
 
@@ -493,6 +693,10 @@ export async function render(container, params = {}) {
     state.currentIndex = targetIdx;
     state.activeFnId = "";
     state.remoteChapterUpdate = null;
+    state.appendedChapters = [];
+    state.readAlongActiveIdx = -1;
+    state.glossaryTerms = glossaryTooltipCache.get(`${activeSlug}::${targetIdx}`) || [];
+    state.readAlong = readAlongCache.get(`${activeSlug}::${targetIdx}`) || null;
 
     trackCurrentChapter(targetIdx);
     collab.sendPresenceHeartbeat(false);
@@ -502,8 +706,14 @@ export async function render(container, params = {}) {
       if (window.location.hash !== targetHash) {
         window.history.replaceState(null, "", targetHash);
       }
-      window.scrollTo?.({ top: 0, behavior: "smooth" });
+      if (opts?.resetScroll) {
+        skipNextScrollRestore = true;
+        window.scrollTo?.({ top: 0, behavior: "smooth" });
+      }
     }
+
+    loadGlossaryTooltips(activeSlug, targetIdx, reqSeq);
+    loadReadAlongTimings(activeSlug, targetIdx, reqSeq);
 
     const listItem = state.chapters.find((c) => Number(c.index) === targetIdx) || null;
     if (cachedEntry) {
@@ -513,6 +723,7 @@ export async function render(container, params = {}) {
       state.draftText = String(state.currentChapter?.translation || "");
       state.dirty = false;
       renderUI();
+      restoreSavedScrollPosition(activeSlug, targetIdx);
       if (state.viewMode === "edit") {
         collab.connectCrdtWs();
       }
@@ -533,9 +744,15 @@ export async function render(container, params = {}) {
       }
       state.currentChapter = { ...(listItem || {}), ...(chapterObj || {}) };
       state.chapterVersion = version;
+      state.readingFromOffline = false;
     } catch (err) {
       if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return;
-      if (listItem) {
+      const offlineCh = await getOfflineChapter(activeSlug, targetIdx).catch(() => null);
+      if (offlineCh) {
+        state.currentChapter = { ...(listItem || {}), ...offlineCh };
+        state.chapterVersion = Number(offlineCh?.version ?? 1);
+        state.readingFromOffline = true;
+      } else if (listItem) {
         state.currentChapter = { ...listItem };
         state.chapterVersion = Number(listItem?.version ?? 1);
       } else {
@@ -547,6 +764,7 @@ export async function render(container, params = {}) {
         state.draftText = String(state.currentChapter?.translation || "");
         state.dirty = false;
         renderUI();
+        restoreSavedScrollPosition(activeSlug, targetIdx);
         if (state.viewMode === "edit") {
           collab.connectCrdtWs();
         }
@@ -676,6 +894,11 @@ export async function render(container, params = {}) {
   async function handleBookmarkChapter() {
     if (!state.slug || !state.currentChapter) return;
     const chIdx = Number(state.currentIndex);
+    const existing = (state.library?.bookmarks || []).find((b) => Number(b.chapter_index) === chIdx);
+    if (existing && existing.id) {
+      await handleDeleteBookmark(existing.id);
+      return;
+    }
     const title = getChapterShortTitle(state.currentChapter);
     try {
       await apiPost(`/api/library/${encodeURIComponent(state.slug)}/bookmarks`, {
@@ -688,6 +911,321 @@ export async function render(container, params = {}) {
     } catch (err) {
       showToast?.(`Bookmark failed: ${err?.message || err}`, "error");
     }
+  }
+
+  function applyTypographyCssVars() {
+    const stage = container.querySelector(".reader-stage");
+    if (!stage) return;
+    stage.style.setProperty("--reader-font-size", `${state.fontSize}px`);
+    stage.style.setProperty("--reader-font-family", getFontFamilyCss(state.fontFamily));
+    stage.style.setProperty("--reader-line-height", String(state.lineHeight));
+    stage.style.setProperty("--reader-max-width", `${state.maxWidth}px`);
+  }
+
+  function openTypographyModal() {
+    showModal({
+      title: "Typography & Reading Ergonomics",
+      bodyHtml: `
+        <div style="display:flex; flex-direction:column; gap:14px;">
+          <div>
+            <label for="reader-typo-family" style="display:block; font-size:0.82rem; font-weight:600; margin-bottom:4px;">Font Family</label>
+            <select id="reader-typo-family" class="reader-control" style="width:100%;">
+              ${FONT_FAMILY_OPTIONS.map(
+                (opt) => `<option value="${escapeHtml(opt.id)}" ${state.fontFamily === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+              ).join("")}
+            </select>
+          </div>
+          <div>
+            <div style="display:flex; justify-content:space-between; font-size:0.82rem; margin-bottom:4px;">
+              <label for="reader-typo-size" style="font-weight:600;">Font Size</label>
+              <span id="reader-typo-size-val">${state.fontSize}px</span>
+            </div>
+            <input id="reader-typo-size" type="range" min="14" max="24" step="1" value="${state.fontSize}" style="width:100%;" />
+          </div>
+          <div>
+            <div style="display:flex; justify-content:space-between; font-size:0.82rem; margin-bottom:4px;">
+              <label for="reader-typo-lh" style="font-weight:600;">Line Height</label>
+              <span id="reader-typo-lh-val">${state.lineHeight.toFixed(2)}</span>
+            </div>
+            <input id="reader-typo-lh" type="range" min="1.5" max="2.2" step="0.05" value="${state.lineHeight}" style="width:100%;" />
+          </div>
+          <div>
+            <div style="display:flex; justify-content:space-between; font-size:0.82rem; margin-bottom:4px;">
+              <label for="reader-typo-width" style="font-weight:600;">Column Max Width</label>
+              <span id="reader-typo-width-val">${state.maxWidth}px</span>
+            </div>
+            <input id="reader-typo-width" type="range" min="560" max="920" step="20" value="${state.maxWidth}" style="width:100%;" />
+          </div>
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.86rem; padding:8px 10px; border-radius:8px; background:var(--bg-input, #11151d); border:1px solid var(--border-subtle, rgba(232,236,244,0.12));">
+            <input type="checkbox" id="reader-typo-continuous" ${state.continuousScroll ? "checked" : ""} />
+            <span><strong>Continuous Scroll</strong> — seamlessly append next chapter as you reach the bottom</span>
+          </label>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:4px;">
+            <button type="button" class="reader-btn" id="reader-typo-reset">Reset Defaults</button>
+            <button type="button" class="reader-btn reader-btn-primary" data-modal-close="1">Done</button>
+          </div>
+        </div>
+      `,
+      onMount: (modalEl) => {
+        const famSel = modalEl.querySelector("#reader-typo-family");
+        const sizeInp = modalEl.querySelector("#reader-typo-size");
+        const lhInp = modalEl.querySelector("#reader-typo-lh");
+        const wInp = modalEl.querySelector("#reader-typo-width");
+        const contChk = modalEl.querySelector("#reader-typo-continuous");
+
+        famSel?.addEventListener("change", (e) => {
+          const val = e.target.value;
+          if (!VALID_FONT_FAMILIES.has(val)) return;
+          state.fontFamily = val;
+          setStoredSetting(STORAGE_FONT_FAMILY_KEY, val);
+          applyTypographyCssVars();
+        });
+        sizeInp?.addEventListener("input", (e) => {
+          const val = Number(e.target.value);
+          state.fontSize = val;
+          setStoredSetting(STORAGE_FONT_SIZE_KEY, val);
+          const lbl = modalEl.querySelector("#reader-typo-size-val");
+          if (lbl) lbl.textContent = `${val}px`;
+          const mainSlider = container.querySelector("#reader-font-slider");
+          const mainVal = container.querySelector("#reader-font-value");
+          if (mainSlider) mainSlider.value = String(val);
+          if (mainVal) mainVal.textContent = `${val}px`;
+          applyTypographyCssVars();
+        });
+        lhInp?.addEventListener("input", (e) => {
+          const val = Number(e.target.value);
+          state.lineHeight = val;
+          setStoredSetting(STORAGE_LINE_HEIGHT_KEY, val);
+          const lbl = modalEl.querySelector("#reader-typo-lh-val");
+          if (lbl) lbl.textContent = val.toFixed(2);
+          applyTypographyCssVars();
+        });
+        wInp?.addEventListener("input", (e) => {
+          const val = Number(e.target.value);
+          state.maxWidth = val;
+          setStoredSetting(STORAGE_MAX_WIDTH_KEY, val);
+          const lbl = modalEl.querySelector("#reader-typo-width-val");
+          if (lbl) lbl.textContent = `${val}px`;
+          applyTypographyCssVars();
+        });
+        contChk?.addEventListener("change", (e) => {
+          state.continuousScroll = Boolean(e.target.checked);
+          setStoredSetting(STORAGE_CONTINUOUS_SCROLL_KEY, state.continuousScroll ? "1" : "0");
+          if (!state.continuousScroll) state.appendedChapters = [];
+          renderUI();
+        });
+        modalEl.querySelector("#reader-typo-reset")?.addEventListener("click", () => {
+          state.fontFamily = "serif";
+          state.fontSize = 18;
+          state.lineHeight = 1.75;
+          state.maxWidth = 720;
+          state.continuousScroll = false;
+          state.appendedChapters = [];
+          setStoredSetting(STORAGE_FONT_FAMILY_KEY, "serif");
+          setStoredSetting(STORAGE_FONT_SIZE_KEY, 18);
+          setStoredSetting(STORAGE_LINE_HEIGHT_KEY, 1.75);
+          setStoredSetting(STORAGE_MAX_WIDTH_KEY, 720);
+          setStoredSetting(STORAGE_CONTINUOUS_SCROLL_KEY, "0");
+          closeModal();
+          renderUI();
+          showToast?.("Typography reset to defaults.", "info");
+        });
+      },
+    });
+  }
+
+  async function openJudgeModal() {
+    if (!state.slug || !state.currentChapter) return;
+    const chIdx = Number(state.currentIndex);
+
+    showModal({
+      title: `AI Literary Critic (Judge) — Chapter ${chIdx}`,
+      size: "lg",
+      bodyHtml: `
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <p style="margin:0; font-size:0.84rem; color:var(--text-secondary, #a4aec0);">
+            Evaluates Voice Distinction, Pronoun Accuracy, Subtext Fidelity, and Natural Flow (1–5 rubric) with concrete rewrite suggestions.
+          </p>
+          <div style="display:flex; flex-wrap:wrap; align-items:flex-end; gap:10px;">
+            <div style="flex:1; min-width:200px;">
+              <label for="reader-judge-provider" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Critic Backend</label>
+              <select id="reader-judge-provider" class="reader-control" style="width:100%;">
+                <option value="heuristic">Offline Heuristic Rubric (Free / Instant)</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI (GPT-5 / GPT-4o)</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="local">Local OpenAI-Compatible</option>
+              </select>
+            </div>
+            <button type="button" class="reader-btn reader-btn-primary" id="reader-judge-run-btn">Run Literary Critic</button>
+          </div>
+          <div id="reader-judge-output" style="font-size:0.86rem; color:var(--text-secondary, #a4aec0);">
+            Choose a backend and click <strong>Run Literary Critic</strong> to score Chapter ${escapeHtml(String(chIdx))}.
+          </div>
+        </div>
+      `,
+      onMount: (modalEl) => {
+        const provSel = modalEl.querySelector("#reader-judge-provider");
+        const runBtn = modalEl.querySelector("#reader-judge-run-btn");
+        const outEl = modalEl.querySelector("#reader-judge-output");
+
+        const runJudge = async () => {
+          if (!runBtn || !outEl) return;
+          runBtn.disabled = true;
+          runBtn.textContent = "Evaluating...";
+          outEl.innerHTML = `<span>Analyzing Chapter ${escapeHtml(String(chIdx))}...</span>`;
+          try {
+            const res = await apiPost(
+              `/api/books/${encodeURIComponent(state.slug)}/chapters/${chIdx}/judge`,
+              { provider: provSel?.value || "heuristic" }
+            );
+            const scores = res?.scores && typeof res.scores === "object" ? res.scores : {};
+            const overall = Number(res?.overall ?? 0);
+            const summary = String(res?.summary || "");
+            const suggestions = Array.isArray(res?.suggestions) ? res.suggestions : [];
+            const axes = [
+              ["Voice Distinction", Number(scores.voice_distinction ?? 0)],
+              ["Pronoun Accuracy", Number(scores.pronoun_accuracy ?? 0)],
+              ["Subtext Fidelity", Number(scores.subtext_fidelity ?? 0)],
+              ["Natural Flow", Number(scores.natural_flow ?? 0)],
+            ];
+            outEl.innerHTML = `
+              <div style="display:flex; flex-direction:column; gap:12px;">
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px; border-radius:8px; background:var(--bg-input, #11151d); border:1px solid var(--border-strong, rgba(232,236,244,0.16));">
+                  <div>
+                    <div style="font-size:0.75rem; text-transform:uppercase; color:var(--text-muted, #8b949e);">Overall Literary Score</div>
+                    <div style="font-size:1.35rem; font-weight:700; color:var(--accent-gold, #d4a853);">${escapeHtml(overall.toFixed(2))} / 5.00</div>
+                  </div>
+                  <span class="reader-badge reader-badge-info">${escapeHtml(res?.mode === "llm" ? `LLM: ${res?.provider || ""}` : "Offline Heuristic")}</span>
+                </div>
+                ${summary ? `<p style="margin:0; color:var(--text-primary, #e8ecf4);">${escapeHtml(summary)}</p>` : ""}
+                <div class="reader-judge-grid">
+                  ${axes
+                    .map(([label, val]) => {
+                      const pct = Math.max(0, Math.min(100, (val / 5) * 100));
+                      return `
+                        <div class="reader-judge-card">
+                          <div style="display:flex; justify-content:space-between; font-size:0.8rem;">
+                            <span>${escapeHtml(label)}</span>
+                            <strong>${escapeHtml(String(val))}/5</strong>
+                          </div>
+                          <div class="reader-judge-bar-track">
+                            <div class="reader-judge-bar-fill" style="width:${pct}%;"></div>
+                          </div>
+                        </div>
+                      `;
+                    })
+                    .join("")}
+                </div>
+                <div>
+                  <div style="font-size:0.78rem; font-weight:700; text-transform:uppercase; color:var(--text-muted, #8b949e); margin-bottom:6px;">
+                    Suggestions (${suggestions.length})
+                  </div>
+                  ${
+                    suggestions.length === 0
+                      ? `<div style="color:#3fb950;">No literary defects flagged in this chapter.</div>`
+                      : `
+                        <div style="display:flex; flex-direction:column; gap:8px; max-height:260px; overflow-y:auto;">
+                          ${suggestions
+                            .map((s) => `
+                              <div class="reader-judge-suggestion">
+                                <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                                  <strong>Paragraph ${escapeHtml(String(s?.paragraph_index ?? "?"))}</strong>
+                                  <span class="reader-badge reader-badge-info">${escapeHtml(String(s?.category || "prose"))}</span>
+                                </div>
+                                ${s?.excerpt ? `<div style="font-style:italic; color:var(--text-secondary, #a4aec0);">&ldquo;${escapeHtml(String(s.excerpt))}&rdquo;</div>` : ""}
+                                ${s?.issue ? `<div style="color:var(--text-primary, #e8ecf4);"><strong>Issue:</strong> ${escapeHtml(String(s.issue))}</div>` : ""}
+                                ${s?.suggested_rewrite ? `<div style="color:#3fb950;"><strong>Suggestion:</strong> ${escapeHtml(String(s.suggested_rewrite))}</div>` : ""}
+                              </div>
+                            `)
+                            .join("")}
+                        </div>
+                      `
+                  }
+                </div>
+              </div>
+            `;
+          } catch (err) {
+            outEl.innerHTML = `<span style="color:#f85149;">Judge failed: ${escapeHtml(err?.message || err)}</span>`;
+          } finally {
+            runBtn.disabled = false;
+            runBtn.textContent = "Run Literary Critic";
+          }
+        };
+
+        runBtn?.addEventListener("click", runJudge);
+      },
+    });
+  }
+
+  async function handleToggleOfflineBook() {
+    if (!state.slug || state.offlineSaving) return;
+    if (state.isOfflineCached) {
+      const removed = await removeOfflineBook(state.slug);
+      if (removed) {
+        state.isOfflineCached = false;
+        showToast?.("Removed offline copy from this device.", "info");
+        renderUI();
+      }
+      return;
+    }
+
+    state.offlineSaving = true;
+    renderUI();
+    showToast?.("Downloading chapters for offline reading...", "info");
+    try {
+      const slugEnc = encodeURIComponent(state.slug);
+      const targets = state.chapters.slice();
+      const fullChapters = [];
+      const BATCH_SIZE = 6;
+      for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+        if (state.disposed) return;
+        const slice = targets.slice(i, i + BATCH_SIZE);
+        const batchResults = await Promise.all(
+          slice.map(async (chMeta) => {
+            const idx = Number(chMeta.index);
+            const cached = chapterDetailCache.get(idx)?.chapter;
+            if (cached && cached.translation) return { ...chMeta, ...cached };
+            try {
+              const detail = await apiGet(`/api/books/${slugEnc}/chapters/${idx}`);
+              const chObj = detail?.chapter && typeof detail.chapter === "object" ? detail.chapter : detail;
+              return { ...chMeta, ...(chObj || {}) };
+            } catch {
+              return chMeta;
+            }
+          })
+        );
+        fullChapters.push(...batchResults);
+      }
+      const res = await saveBookOffline(
+        state.slug,
+        state.bookDetail || { slug: state.slug, en_title: state.bookTitle || state.slug },
+        fullChapters
+      );
+      if (res?.ok) {
+        state.isOfflineCached = true;
+        showToast?.(`Saved ${formatNumber(res.chapters_saved)} chapter(s) for offline reading.`, "success");
+      } else {
+        showToast?.("Offline storage (IndexedDB) is unavailable in this browser.", "warning");
+      }
+    } catch (err) {
+      showToast?.(`Offline save failed: ${err?.message || err}`, "error");
+    } finally {
+      state.offlineSaving = false;
+      if (!state.disposed) renderUI();
+    }
+  }
+
+  function triggerDownloadUrl(url, filename) {
+    const a = document.createElement("a");
+    a.href = url;
+    if (filename) a.setAttribute("download", filename);
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   }
 
   async function handleDeleteBookmark(bmId) {
@@ -807,11 +1345,12 @@ export async function render(container, params = {}) {
             <div>
               <label for="ai-wb-provider" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;">Provider</label>
               <select id="ai-wb-provider" class="reader-control" style="width:100%;">
-                <option value="anthropic">anthropic</option>
-                <option value="gemini">gemini</option>
-                <option value="deepseek">deepseek</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="openai">OpenAI (GPT-5 / GPT-4o)</option>
                 <option value="openrouter">OpenRouter (1-Key All Models)</option>
-                <option value="local">local</option>
+                <option value="local">Local OpenAI-Compatible</option>
               </select>
             </div>
             <div>
@@ -1440,12 +1979,50 @@ export async function render(container, params = {}) {
     `;
   }
 
+  function renderReadAlongBarHtml() {
+    const ral = state.readAlong;
+    if (!ral || !ral.has_audio || !Array.isArray(ral.segments) || ral.segments.length === 0) {
+      return "";
+    }
+    const audioUrl = ral.audio_url || `/api/books/${encodeURIComponent(state.slug)}/audio/chapter/${encodeURIComponent(state.currentIndex)}`;
+    const activeSeg = state.readAlongActiveIdx >= 0 ? ral.segments[state.readAlongActiveIdx] : null;
+    return `
+      <div class="reader-readalong-bar" id="reader-readalong-bar" role="region" aria-label="Live Read-Along Audio">
+        <strong style="white-space:nowrap;">🎧 Read-Along</strong>
+        <audio id="reader-readalong-audio" controls preload="metadata" src="${escapeHtml(audioUrl)}"></audio>
+        <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.8rem;">
+          <span>Speed</span>
+          <select id="reader-readalong-rate" class="reader-control" style="padding:3px 6px; font-size:0.8rem;">
+            ${[0.85, 1.0, 1.15, 1.3, 1.5]
+              .map(
+                (r) => `<option value="${r}" ${Math.abs(state.readAlongRate - r) < 0.01 ? "selected" : ""}>${r}x</option>`
+              )
+              .join("")}
+          </select>
+        </label>
+        <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.8rem; cursor:pointer;">
+          <input type="checkbox" id="reader-readalong-autoscroll" ${state.readAlongAutoScroll ? "checked" : ""} />
+          <span>Auto-scroll</span>
+        </label>
+        <span id="reader-readalong-status" style="font-size:0.78rem; color:var(--text-secondary, #a4aec0);">
+          ${
+            activeSeg
+              ? `Line ${state.readAlongActiveIdx + 1} / ${ral.segments.length}`
+              : `${ral.segments.length} synced lines — click any sentence to seek`
+          }
+        </span>
+      </div>
+    `;
+  }
+
   function renderMainStage(ch, footnotes, workingBody) {
+    const stageStyle = `--reader-font-size: ${state.fontSize}px; --reader-font-family: ${getFontFamilyCss(state.fontFamily)}; --reader-line-height: ${state.lineHeight}; --reader-max-width: ${state.maxWidth}px;`;
+
     if (state.loadingChapter) {
-      return `<div class="reader-stage reader-theme-${state.theme}"><p>Loading chapter ${state.currentIndex}...</p></div>`;
+      return `<div class="reader-stage reader-theme-${state.theme}" style="${stageStyle}"><p>Loading chapter ${state.currentIndex}...</p></div>`;
     }
     if (!ch) {
-      return `<div class="reader-stage reader-theme-${state.theme}"><p>Select a chapter to begin reading.</p></div>`;
+      return `<div class="reader-stage reader-theme-${state.theme}" style="${stageStyle}"><p>Select a chapter to begin reading.</p></div>`;
     }
 
     const { heading } = extractHeadingAndBody(ch);
@@ -1476,11 +2053,50 @@ export async function render(container, params = {}) {
       const metaLine = [
         ch.source_title ? escapeHtml(ch.source_title) : "",
         `~${formatNumber(readMins)} min read (${formatNumber(chapterWords)} words)`,
+        state.glossaryTerms.length > 0 ? `${state.glossaryTerms.length} lore cards` : "",
       ]
         .filter(Boolean)
         .join(" · ");
+
+      let bodyHtml = renderReadingBodyHtml(workingBody, footnotes, activeTtsIdx);
+      if (state.readAlong?.has_audio && Array.isArray(state.readAlong.segments) && state.readAlong.segments.length > 0) {
+        bodyHtml = decorateReadAlongSentencesHtml(bodyHtml, state.readAlong.segments);
+      }
+      if (state.glossaryTerms.length > 0) {
+        bodyHtml = decorateGlossaryTermsHtml(bodyHtml, state.glossaryTerms);
+      }
+
+      const appendedHtml = state.continuousScroll && state.appendedChapters.length > 0
+        ? state.appendedChapters
+            .map((appCh) => {
+              const appParsed = extractHeadingAndBody(appCh);
+              const appPrep = prepareChapterFootnotes(appParsed.body, appCh.tl_notes);
+              let appBodyHtml = renderReadingBodyHtml(appPrep.workingBody, appPrep.footnotes, -1);
+              if (state.glossaryTerms.length > 0) {
+                appBodyHtml = decorateGlossaryTermsHtml(appBodyHtml, state.glossaryTerms);
+              }
+              return `
+                <div class="reader-continuous-divider">
+                  <span>Continued &middot; Chapter ${escapeHtml(String(appCh.index))}</span>
+                  <button type="button" class="reader-btn" data-jump-chapter="${escapeHtml(String(appCh.index))}" style="padding:3px 8px; font-size:0.76rem;">Focus Ch. ${escapeHtml(String(appCh.index))}</button>
+                </div>
+                <article class="reader-prose" data-continuous-chapter="${escapeHtml(String(appCh.index))}">
+                  <h1 class="reader-chapter-title">${escapeHtml(appParsed.heading)}</h1>
+                  ${appBodyHtml}
+                </article>
+              `;
+            })
+            .join("")
+        : "";
+
+      const lastShownIdx = state.appendedChapters.length > 0
+        ? Number(state.appendedChapters[state.appendedChapters.length - 1].index)
+        : Number(ch.index);
+      const lastPos = state.chapters.findIndex((c) => Number(c.index) === lastShownIdx);
+      const nextContinuous = lastPos >= 0 && lastPos < state.chapters.length - 1 ? state.chapters[lastPos + 1] : null;
+
       return `
-        <div class="reader-stage reader-theme-${state.theme}"${rtlAttr} style="--reader-font-size: ${state.fontSize}px;">
+        <div class="reader-stage reader-theme-${state.theme}"${rtlAttr} style="${stageStyle}">
           <div class="reader-progress-track" aria-hidden="true">
             <div class="reader-progress-fill" id="reader-progress-fill"></div>
           </div>
@@ -1488,9 +2104,21 @@ export async function render(container, params = {}) {
             <div class="reader-source-subtitle">${metaLine}</div>
             <h1 class="reader-chapter-title${activeTtsIdx === 0 ? " reader-tts-active" : ""}" data-tts-para="0">${escapeHtml(heading)}</h1>
             ${illustrationsHtml}
-            ${renderReadingBodyHtml(workingBody, footnotes, activeTtsIdx)}
+            ${bodyHtml}
           </article>
           ${renderFootnotesSection(footnotes, state.activeFnId)}
+          ${appendedHtml}
+          ${
+            state.continuousScroll && nextContinuous
+              ? `
+                <div style="display:flex; justify-content:center; margin:20px auto 0; max-width:var(--reader-max-width, 720px);">
+                  <button type="button" class="reader-btn" id="reader-continuous-more-btn">
+                    Continue Reading: Chapter ${escapeHtml(String(nextContinuous.index))} ↓
+                  </button>
+                </div>
+              `
+              : ""
+          }
           <div class="reader-bottom-nav">
             <button type="button" class="reader-btn" id="reader-bottom-prev-btn" ${!prev ? "disabled" : ""}>← Previous Chapter</button>
             <span style="font-size:0.84rem; color:var(--reader-muted);">Ch ${escapeHtml(String(ch.index))} (${pos >= 0 ? pos + 1 : "?"} of ${list.length})</span>
@@ -1501,9 +2129,13 @@ export async function render(container, params = {}) {
     }
 
     if (state.viewMode === "bilingual") {
+      let bilingualHtml = renderBilingualHtml(ch, footnotes, rtl);
+      if (state.glossaryTerms.length > 0) {
+        bilingualHtml = decorateGlossaryTermsHtml(bilingualHtml, state.glossaryTerms);
+      }
       return `
-        <div class="reader-stage reader-theme-${state.theme}" style="--reader-font-size: ${state.fontSize}px;">
-          ${renderBilingualHtml(ch, footnotes, rtl)}
+        <div class="reader-stage reader-theme-${state.theme}" style="${stageStyle}">
+          ${bilingualHtml}
           ${renderFootnotesSection(footnotes, state.activeFnId)}
         </div>
       `;
@@ -1513,7 +2145,7 @@ export async function render(container, params = {}) {
     const ratioColor = ratioClassColor(ratio, ch.hanzi_count);
 
     return `
-      <div class="reader-stage reader-theme-${state.theme}" style="--reader-font-size: ${state.fontSize}px;">
+      <div class="reader-stage reader-theme-${state.theme}" style="${stageStyle}">
         <div class="reader-edit-grid">
           <div class="reader-edit-pane">
             <div style="display:flex; justify-content:space-between; align-items:center;">
@@ -1560,6 +2192,9 @@ export async function render(container, params = {}) {
 
     const filteredChapters = getFilteredChapters();
     const { prev, next } = getNeighbors();
+    const isCurrentBookmarked = (state.library?.bookmarks || []).some(
+      (b) => Number(b.chapter_index) === Number(state.currentIndex)
+    );
 
     let workingBody = "";
     let footnotes = [];
@@ -1611,39 +2246,29 @@ export async function render(container, params = {}) {
               <option value="light" ${state.theme === "light" ? "selected" : ""}>Light</option>
             </select>
 
-            <label class="reader-font-wrap" title="Font Size">
+            <label class="reader-font-wrap" title="Font Size (+ / -)">
               <span>Size</span>
               <input id="reader-font-slider" type="range" min="14" max="24" step="1" value="${state.fontSize}" />
               <span id="reader-font-value">${state.fontSize}px</span>
             </label>
+
+            <button type="button" id="reader-typo-btn" class="reader-btn" title="Typography, line height, width &amp; continuous scroll">
+              Aa
+            </button>
           </div>
 
           <div class="reader-toolbar-spacer"></div>
 
           <div class="reader-toolbar-group">
             ${collab.renderCollabPillHtml()}
-            <button type="button" id="reader-focus-btn" class="reader-btn ${state.focusMode ? "reader-btn-primary" : ""}" title="Hide or show the side inspector panel">
+            <button type="button" id="reader-focus-btn" class="reader-btn ${state.focusMode ? "reader-btn-primary" : ""}" title="Toggle Focus Mode (F)">
               ${state.focusMode ? "Show Inspector" : "Focus Mode"}
             </button>
-            <button type="button" id="reader-tts-toggle" class="reader-btn ${state.ttsOpen ? "reader-btn-primary" : ""}" ${!state.slug || state.noTranslation ? "disabled" : ""} title="Toggle Audiobook Read-Aloud Bar">
+            <button type="button" id="reader-tts-toggle" class="reader-btn ${state.ttsOpen ? "reader-btn-primary" : ""}" ${!state.slug || state.noTranslation ? "disabled" : ""} title="Toggle Read-Aloud Bar (Space)">
               🔊 Read Aloud
             </button>
-            <button type="button" id="reader-history-btn" class="reader-btn" ${!state.currentChapter ? "disabled" : ""} title="View Chapter Revision History &amp; Restore">
-              History (v${escapeHtml(String(state.chapterVersion))})
-            </button>
-            <button type="button" id="reader-comments-btn" class="reader-btn" ${!state.currentChapter ? "disabled" : ""} title="Open Chapter Comments">
-              Comments
-            </button>
-            ${
-              state.illustrations.length > 0
-                ? `<button type="button" id="reader-illustrations-btn" class="reader-btn" title="View Book Illustrations">🖼 Illustrations (${state.illustrations.length})</button>`
-                : ""
-            }
-            <button type="button" id="reader-bookmark-btn" class="reader-btn" ${!state.currentChapter ? "disabled" : ""} title="Bookmark Current Chapter">
-              ${(state.library?.bookmarks || []).some((b) => Number(b.chapter_index) === Number(state.currentIndex)) ? "★ Bookmarked" : "Bookmark Chapter"}
-            </button>
-            <button type="button" id="reader-highlight-btn" class="reader-btn" ${!state.currentChapter ? "disabled" : ""} title="Save selected prose or manual quote + note">
-              Save Highlight
+            <button type="button" id="reader-bookmark-btn" class="reader-btn ${isCurrentBookmarked ? "reader-btn-primary" : ""}" ${!state.currentChapter ? "disabled" : ""} title="${isCurrentBookmarked ? "Remove bookmark (B)" : "Bookmark current chapter (B)"}">
+              ${isCurrentBookmarked ? "★ Bookmarked" : "Bookmark Chapter"}
             </button>
             <button type="button" id="reader-ai-btn" class="reader-btn" ${!state.currentChapter ? "disabled" : ""} title="AI Retranslate / Heal / Polish">
               AI Actions
@@ -1651,19 +2276,86 @@ export async function render(container, params = {}) {
             <button type="button" id="reader-inspect-prompt-btn" class="reader-btn" ${!state.currentChapter ? "disabled" : ""} title="Inspect rendered system &amp; chapter prompt (zero API cost)">
               Inspect Prompt
             </button>
-            <button type="button" id="reader-replace-btn" class="reader-btn" ${!state.slug || state.noTranslation ? "disabled" : ""} title="Find & Replace Across Book">
-              Find &amp; Replace Across Book
-            </button>
-            <button type="button" id="reader-export-btn" class="reader-btn" ${!state.slug || state.noTranslation || state.exporting ? "disabled" : ""}>
-              ${state.exporting ? "Exporting..." : "Re-Export EPUB"}
-            </button>
-            <button type="button" id="reader-audiobook-btn" class="reader-btn" ${!state.slug || state.noTranslation ? "disabled" : ""} title="Export Neural Audiobook (M4B / MP3 ZIP)">
-              🎧 Export Audiobook
-            </button>
-            <a class="reader-btn" href="#/audit/${encodeURIComponent(state.slug || "")}">View Audit</a>
+
+            <div class="reader-tools-wrap" id="reader-tools-wrap">
+              <button
+                type="button"
+                id="reader-tools-menu-btn"
+                class="reader-btn ${state.toolsMenuOpen ? "reader-btn-primary" : ""}"
+                aria-haspopup="menu"
+                aria-expanded="${state.toolsMenuOpen ? "true" : "false"}"
+                title="More reader tools, AI Critic, exports &amp; offline save"
+              >
+                Tools &amp; Export ▾
+              </button>
+              <div class="reader-tools-dropdown ${state.toolsMenuOpen ? "open" : ""}" id="reader-tools-dropdown" role="menu">
+                <div class="reader-tools-section-label">Editorial &amp; AI</div>
+                <button type="button" id="reader-judge-btn" class="reader-tools-item" role="menuitem" ${!state.currentChapter ? "disabled" : ""}>
+                  <span>⚖ AI Literary Critic (Judge)</span>
+                </button>
+                <button type="button" id="reader-highlight-btn" class="reader-tools-item" role="menuitem" ${!state.currentChapter ? "disabled" : ""}>
+                  <span>✎ Save Highlight</span>
+                </button>
+                <button type="button" id="reader-history-btn" class="reader-tools-item" role="menuitem" ${!state.currentChapter ? "disabled" : ""}>
+                  <span>↺ History (v${escapeHtml(String(state.chapterVersion))})</span>
+                </button>
+                <button type="button" id="reader-comments-btn" class="reader-tools-item" role="menuitem" ${!state.currentChapter ? "disabled" : ""}>
+                  <span>💬 Comments</span>
+                </button>
+                ${
+                  state.illustrations.length > 0
+                    ? `<button type="button" id="reader-illustrations-btn" class="reader-tools-item" role="menuitem"><span>🖼 Illustrations (${state.illustrations.length})</span></button>`
+                    : ""
+                }
+                <button type="button" id="reader-replace-btn" class="reader-tools-item" role="menuitem" ${!state.slug || state.noTranslation ? "disabled" : ""}>
+                  <span>⌕ Find &amp; Replace Across Book</span>
+                </button>
+                <a class="reader-tools-item" role="menuitem" href="#/audit/${encodeURIComponent(state.slug || "")}">
+                  <span>✓ View QA Audit</span>
+                </a>
+                <div class="reader-tools-divider"></div>
+                <div class="reader-tools-section-label">Export &amp; Offline</div>
+                <button type="button" id="reader-export-btn" class="reader-tools-item" role="menuitem" ${!state.slug || state.noTranslation || state.exporting ? "disabled" : ""}>
+                  <span>${state.exporting ? "Exporting..." : "📘 Re-Export EPUB & HTML"}</span>
+                </button>
+                <button type="button" id="reader-bilingual-epub-btn" class="reader-tools-item" role="menuitem" ${!state.slug || state.noTranslation ? "disabled" : ""}>
+                  <span>🌐 Export Bilingual EPUB</span>
+                </button>
+                <button type="button" id="reader-readalong-epub-btn" class="reader-tools-item" role="menuitem" ${!state.slug || state.noTranslation ? "disabled" : ""}>
+                  <span>🎵 Export Read-Along EPUB (SMIL)</span>
+                </button>
+                <button type="button" id="reader-anki-btn" class="reader-tools-item" role="menuitem" ${!state.slug || state.noTranslation ? "disabled" : ""}>
+                  <span>🃏 Export Anki Deck (.tsv)</span>
+                </button>
+                <button type="button" id="reader-audiobook-btn" class="reader-tools-item" role="menuitem" ${!state.slug || state.noTranslation ? "disabled" : ""}>
+                  <span>🎧 Export Neural Audiobook</span>
+                </button>
+                <button type="button" id="reader-offline-btn" class="reader-tools-item" role="menuitem" ${!state.slug || state.noTranslation || state.offlineSaving ? "disabled" : ""}>
+                  <span>${
+                    state.offlineSaving
+                      ? "Saving Offline..."
+                      : state.isOfflineCached
+                      ? "✓ Saved Offline (Click to Remove)"
+                      : "⬇ Download Book for Offline"
+                  }</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 
+        ${
+          state.readingFromOffline
+            ? `
+              <div class="reader-offline-banner" role="status">
+                <span><strong>Offline Mode:</strong> Reading cached copy from this device.</span>
+                <button type="button" class="reader-btn" id="reader-offline-retry-btn" style="padding:3px 9px; font-size:0.78rem;">Reconnect</button>
+              </div>
+            `
+            : ""
+        }
+
+        ${renderReadAlongBarHtml()}
         ${tts.renderTtsBar()}
         <div id="reader-update-banner-slot">${collab.renderUpdateBannerHtml()}</div>
 
@@ -1705,6 +2397,18 @@ export async function render(container, params = {}) {
     bindEvents();
   }
 
+  function closeToolsDropdown() {
+    if (!state.toolsMenuOpen) return;
+    state.toolsMenuOpen = false;
+    const dd = container.querySelector("#reader-tools-dropdown");
+    const btn = container.querySelector("#reader-tools-menu-btn");
+    if (dd) dd.classList.remove("open");
+    if (btn) {
+      btn.classList.remove("reader-btn-primary");
+      btn.setAttribute("aria-expanded", "false");
+    }
+  }
+
   function bindEvents() {
     const filterSel = container.querySelector("#reader-filter-select");
     filterSel?.addEventListener("change", (e) => {
@@ -1721,7 +2425,7 @@ export async function render(container, params = {}) {
       if (e.key === "Enter") {
         const matches = getFilteredChapters();
         if (matches.length > 0) {
-          loadChapterDetail(matches[0].index);
+          loadChapterDetail(matches[0].index, true, { resetScroll: true });
         }
       }
     });
@@ -1733,28 +2437,50 @@ export async function render(container, params = {}) {
 
     container.querySelector("#reader-prev-btn")?.addEventListener("click", () => {
       const { prev } = getNeighbors();
-      if (prev) loadChapterDetail(prev.index);
+      if (prev) loadChapterDetail(prev.index, true, { resetScroll: true });
     });
 
     container.querySelector("#reader-next-btn")?.addEventListener("click", () => {
       const { next } = getNeighbors();
-      if (next) loadChapterDetail(next.index);
+      if (next) loadChapterDetail(next.index, true, { resetScroll: true });
     });
 
     container.querySelector("#reader-bottom-prev-btn")?.addEventListener("click", () => {
       const { prev } = getNeighbors();
-      if (prev) loadChapterDetail(prev.index);
+      if (prev) loadChapterDetail(prev.index, true, { resetScroll: true });
     });
 
     container.querySelector("#reader-bottom-next-btn")?.addEventListener("click", () => {
       const { next } = getNeighbors();
-      if (next) loadChapterDetail(next.index);
+      if (next) loadChapterDetail(next.index, true, { resetScroll: true });
+    });
+
+    container.querySelector("#reader-continuous-more-btn")?.addEventListener("click", () => {
+      loadNextContinuousChapter();
+    });
+
+    container.querySelector("#reader-offline-retry-btn")?.addEventListener("click", () => {
+      loadBookChapters().then(() => {
+        if (!state.disposed) renderUI();
+      });
     });
 
     container.querySelector("#reader-focus-btn")?.addEventListener("click", () => {
       state.focusMode = !state.focusMode;
       setStoredSetting(STORAGE_FOCUS_KEY, state.focusMode ? "1" : "0");
       renderUI();
+    });
+
+    container.querySelector("#reader-typo-btn")?.addEventListener("click", openTypographyModal);
+
+    const toolsBtn = container.querySelector("#reader-tools-menu-btn");
+    const toolsDd = container.querySelector("#reader-tools-dropdown");
+    toolsBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.toolsMenuOpen = !state.toolsMenuOpen;
+      toolsDd?.classList.toggle("open", state.toolsMenuOpen);
+      toolsBtn.classList.toggle("reader-btn-primary", state.toolsMenuOpen);
+      toolsBtn.setAttribute("aria-expanded", state.toolsMenuOpen ? "true" : "false");
     });
 
     container.querySelectorAll("[data-mode]").forEach((btn) => {
@@ -1788,11 +2514,130 @@ export async function render(container, params = {}) {
       setStoredSetting(STORAGE_FONT_SIZE_KEY, size);
       const valLabel = container.querySelector("#reader-font-value");
       if (valLabel) valLabel.textContent = `${size}px`;
-      const stage = container.querySelector(".reader-stage");
-      if (stage) stage.style.setProperty("--reader-font-size", `${size}px`);
+      applyTypographyCssVars();
     });
 
-    container.querySelector("#reader-export-btn")?.addEventListener("click", handleReExport);
+    container.querySelector("#reader-export-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
+      handleReExport();
+    });
+
+    container.querySelector("#reader-bilingual-epub-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
+      if (!state.slug) return;
+      const slugEnc = encodeURIComponent(state.slug);
+      triggerDownloadUrl(
+        `/api/books/${slugEnc}/export/bilingual-epub?mode=interleaved&ruby=1&tooltips=1`,
+        `${state.slug}_bilingual.epub`
+      );
+      showToast?.("Downloading Bilingual EPUB...", "success");
+    });
+
+    container.querySelector("#reader-readalong-epub-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
+      if (!state.slug) return;
+      const slugEnc = encodeURIComponent(state.slug);
+      triggerDownloadUrl(
+        `/api/books/${slugEnc}/export/read-along-epub`,
+        `${state.slug}_read_along.epub`
+      );
+      showToast?.("Downloading Read-Along EPUB (SMIL)...", "success");
+    });
+
+    container.querySelector("#reader-anki-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
+      if (!state.slug) return;
+      const slugEnc = encodeURIComponent(state.slug);
+      triggerDownloadUrl(`/api/books/${slugEnc}/export/anki`, `${state.slug}_anki.tsv`);
+      showToast?.("Downloading Anki Flashcards (.tsv)...", "success");
+    });
+
+    container.querySelector("#reader-offline-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
+      handleToggleOfflineBook();
+    });
+
+    container.querySelector("#reader-judge-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
+      openJudgeModal();
+    });
+
+    // v1.5 Spoiler-Safe Story Bible Lore Chips
+    container.querySelectorAll(".lore-term-chip").forEach((chip) => {
+      chip.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const idx = Number(chip.getAttribute("data-lore-term-idx"));
+        const termObj = Number.isFinite(idx) ? state.glossaryTerms[idx] : null;
+        if (termObj) {
+          openLoreTermCardModal(termObj, state.currentIndex || 1);
+        }
+      });
+    });
+
+    // v1.5 Live Read-Along Audio Bar wiring
+    const ralAudio = container.querySelector("#reader-readalong-audio");
+    const ralRateSel = container.querySelector("#reader-readalong-rate");
+    const ralAutoChk = container.querySelector("#reader-readalong-autoscroll");
+    const ralStatusEl = container.querySelector("#reader-readalong-status");
+    if (ralAudio && state.readAlong?.segments?.length) {
+      ralAudio.playbackRate = state.readAlongRate;
+      const segs = state.readAlong.segments;
+
+      const syncReadAlongHighlight = (activeIdx) => {
+        if (activeIdx === state.readAlongActiveIdx) return;
+        state.readAlongActiveIdx = activeIdx;
+        container.querySelectorAll(".reader-ral-seg").forEach((el) => {
+          const elIdx = Number(el.getAttribute("data-ral-idx"));
+          const isMatch = activeIdx >= 0 && elIdx === activeIdx;
+          el.classList.toggle("reader-ral-active", isMatch);
+          if (isMatch && state.readAlongAutoScroll) {
+            el.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+        });
+        if (ralStatusEl) {
+          ralStatusEl.textContent =
+            activeIdx >= 0
+              ? `Line ${activeIdx + 1} / ${segs.length}`
+              : `${segs.length} synced lines — click any sentence to seek`;
+        }
+      };
+
+      ralAudio.addEventListener("timeupdate", () => {
+        const t = ralAudio.currentTime;
+        const foundIdx = segs.findIndex((s) => t >= Number(s.start_sec || 0) && t <= Number(s.end_sec || 0));
+        syncReadAlongHighlight(foundIdx);
+      });
+
+      ralRateSel?.addEventListener("change", (e) => {
+        const r = Number(e.target.value) || 1.0;
+        state.readAlongRate = r;
+        ralAudio.playbackRate = r;
+      });
+
+      ralAutoChk?.addEventListener("change", (e) => {
+        state.readAlongAutoScroll = Boolean(e.target.checked);
+      });
+
+      container.querySelectorAll(".reader-ral-seg").forEach((segEl) => {
+        const seekToSeg = () => {
+          const start = Number(segEl.getAttribute("data-ral-start") || 0);
+          const idx = Number(segEl.getAttribute("data-ral-idx") || -1);
+          ralAudio.currentTime = Math.max(0, start);
+          syncReadAlongHighlight(idx);
+          ralAudio.play().catch(() => {});
+        };
+        segEl.addEventListener("click", (e) => {
+          if (e.target.closest?.(".lore-term-chip")) return;
+          seekToSeg();
+        });
+        segEl.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            seekToSeg();
+          }
+        });
+      });
+    }
 
     // v4.0 TTS bar controls
     container.querySelector("#reader-tts-toggle")?.addEventListener("click", () => {
@@ -1862,6 +2707,7 @@ export async function render(container, params = {}) {
     container.querySelector("#reader-inspector-bm-btn")?.addEventListener("click", handleBookmarkChapter);
 
     const triggerHighlightModal = () => {
+      closeToolsDropdown();
       const liveSel = window.getSelection?.()?.toString().trim() || "";
       const prefill = liveSel || state.lastSelectedText || "";
       openHighlightModal(prefill);
@@ -1880,7 +2726,7 @@ export async function render(container, params = {}) {
     container.querySelectorAll("[data-jump-chapter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number(btn.getAttribute("data-jump-chapter"));
-        if (Number.isFinite(idx)) loadChapterDetail(idx);
+        if (Number.isFinite(idx)) loadChapterDetail(idx, true, { resetScroll: true });
       });
     });
     container.querySelectorAll("[data-del-bookmark]").forEach((btn) => {
@@ -1893,10 +2739,19 @@ export async function render(container, params = {}) {
     container.querySelector("#reader-ai-btn")?.addEventListener("click", openAiWorkbenchModal);
     container.querySelector("#reader-inspect-prompt-btn")?.addEventListener("click", selection.openInspectPromptModal);
     container.querySelector("#reader-inspector-ai-btn")?.addEventListener("click", openAiWorkbenchModal);
-    container.querySelector("#reader-history-btn")?.addEventListener("click", collab.openRevisionHistoryModal);
+    container.querySelector("#reader-history-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
+      collab.openRevisionHistoryModal();
+    });
     container.querySelector("#reader-edit-history-btn")?.addEventListener("click", collab.openRevisionHistoryModal);
-    container.querySelector("#reader-comments-btn")?.addEventListener("click", collab.openCommentsModal);
-    container.querySelector("#reader-illustrations-btn")?.addEventListener("click", openIllustrationsModal);
+    container.querySelector("#reader-comments-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
+      collab.openCommentsModal();
+    });
+    container.querySelector("#reader-illustrations-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
+      openIllustrationsModal();
+    });
     container.querySelector("#reader-reload-latest-btn")?.addEventListener("click", () => {
       state.remoteChapterUpdate = null;
       loadChapterDetail(state.currentIndex, false, { forceReload: true });
@@ -1905,8 +2760,12 @@ export async function render(container, params = {}) {
       state.remoteChapterUpdate = null;
       collab.updateRemoteBannerDom();
     });
-    container.querySelector("#reader-replace-btn")?.addEventListener("click", openBookReplaceModal);
+    container.querySelector("#reader-replace-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
+      openBookReplaceModal();
+    });
     container.querySelector("#reader-audiobook-btn")?.addEventListener("click", () => {
+      closeToolsDropdown();
       if (state.slug) openAudiobookModal(state.slug, state.bookTitle || state.slug);
     });
 
@@ -1957,29 +2816,99 @@ export async function render(container, params = {}) {
     container.querySelector("#reader-edit-save")?.addEventListener("click", handleSaveEdit);
   }
 
-  function onKeyDown(e) {
-    if (e.key === "Escape" && selection.getActiveSelection()) {
-      selection.hideSelectionPopover();
+  function onDocClickForDropdown(e) {
+    if (!state.toolsMenuOpen) return;
+    const wrap = container.querySelector("#reader-tools-wrap");
+    if (wrap && !wrap.contains(e.target)) {
+      closeToolsDropdown();
     }
-    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  }
+
+  function onKeyDown(e) {
+    if (e.key === "Escape") {
+      if (state.toolsMenuOpen) closeToolsDropdown();
+      if (selection.getActiveSelection()) selection.hideSelectionPopover();
+    }
+
     const modalRoot = document.getElementById("modal-root");
     if (modalRoot && !modalRoot.classList.contains("hidden")) return;
+
+    // Ctrl+S / Cmd+S saves immediately in Edit Mode (even while focused in textarea)
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
+      if (state.viewMode === "edit" && state.currentChapter && !state.crdtReadonly) {
+        e.preventDefault();
+        handleSaveEdit();
+      }
+      return;
+    }
+
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     const active = document.activeElement;
     const tag = active?.tagName ? active.tagName.toUpperCase() : "";
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active?.isContentEditable) {
       return;
     }
-    if (e.key === "ArrowLeft") {
+
+    if (e.key === "ArrowLeft" && !e.shiftKey) {
       const { prev } = getNeighbors();
       if (prev) {
         e.preventDefault();
-        loadChapterDetail(prev.index);
+        loadChapterDetail(prev.index, true, { resetScroll: true });
       }
-    } else if (e.key === "ArrowRight") {
+    } else if (e.key === "ArrowRight" && !e.shiftKey) {
       const { next } = getNeighbors();
       if (next) {
         e.preventDefault();
-        loadChapterDetail(next.index);
+        loadChapterDetail(next.index, true, { resetScroll: true });
+      }
+    } else if ((e.key === "f" || e.key === "F") && !e.shiftKey) {
+      e.preventDefault();
+      state.focusMode = !state.focusMode;
+      setStoredSetting(STORAGE_FOCUS_KEY, state.focusMode ? "1" : "0");
+      renderUI();
+    } else if ((e.key === "b" || e.key === "B") && !e.shiftKey) {
+      if (state.currentChapter) {
+        e.preventDefault();
+        handleBookmarkChapter();
+      }
+    } else if (e.key === " " && tag !== "BUTTON" && tag !== "A") {
+      if (state.slug && !state.noTranslation) {
+        e.preventDefault();
+        const ralAudio = container.querySelector("#reader-readalong-audio");
+        if (ralAudio) {
+          if (ralAudio.paused) ralAudio.play().catch(() => {});
+          else ralAudio.pause();
+        } else if (state.ttsSupported) {
+          if (!state.ttsOpen) {
+            state.ttsOpen = true;
+            renderUI();
+          }
+          tts.toggleTtsPlayPause();
+        }
+      }
+    } else if (e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      const nextSize = Math.min(24, state.fontSize + 1);
+      if (nextSize !== state.fontSize) {
+        state.fontSize = nextSize;
+        setStoredSetting(STORAGE_FONT_SIZE_KEY, nextSize);
+        const slider = container.querySelector("#reader-font-slider");
+        const valEl = container.querySelector("#reader-font-value");
+        if (slider) slider.value = String(nextSize);
+        if (valEl) valEl.textContent = `${nextSize}px`;
+        applyTypographyCssVars();
+      }
+    } else if (e.key === "-" || e.key === "_") {
+      e.preventDefault();
+      const nextSize = Math.max(14, state.fontSize - 1);
+      if (nextSize !== state.fontSize) {
+        state.fontSize = nextSize;
+        setStoredSetting(STORAGE_FONT_SIZE_KEY, nextSize);
+        const slider = container.querySelector("#reader-font-slider");
+        const valEl = container.querySelector("#reader-font-value");
+        if (slider) slider.value = String(nextSize);
+        if (valEl) valEl.textContent = `${nextSize}px`;
+        applyTypographyCssVars();
       }
     }
   }
@@ -1987,20 +2916,43 @@ export async function render(container, params = {}) {
   function updateReadProgressBar() {
     const fill = container.querySelector("#reader-progress-fill");
     const stage = container.querySelector(".reader-stage");
-    if (!fill || !stage) return;
+    if (!stage) return;
     const rect = stage.getBoundingClientRect();
     const totalScrollable = Math.max(1, stage.offsetHeight - window.innerHeight * 0.65);
     const scrolled = Math.max(0, -rect.top + window.innerHeight * 0.15);
-    const pct = Math.min(100, Math.max(0, Math.round((scrolled / totalScrollable) * 100)));
-    fill.style.width = `${pct}%`;
+    const ratio = Math.min(1, Math.max(0, scrolled / totalScrollable));
+    const pct = Math.round(ratio * 100);
+    if (fill) fill.style.width = `${pct}%`;
+
+    // Debounced intra-chapter scroll position persistence
+    if (state.slug && state.currentIndex !== null && state.viewMode !== "edit" && state.appendedChapters.length === 0) {
+      if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
+      const saveSlug = state.slug;
+      const saveIdx = state.currentIndex;
+      scrollSaveTimer = setTimeout(() => {
+        scrollSaveTimer = null;
+        if (!state.disposed && state.slug === saveSlug && Number(state.currentIndex) === Number(saveIdx)) {
+          writeScrollRatio(saveSlug, saveIdx, ratio);
+        }
+      }, 200);
+    }
+
+    // Continuous scroll: auto-append next chapter near bottom of stage
+    if (
+      state.continuousScroll &&
+      state.viewMode === "reading" &&
+      !state.loadingNextContinuous &&
+      rect.bottom - window.innerHeight < 260
+    ) {
+      loadNextContinuousChapter();
+    }
   }
-
-
 
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("scroll", updateReadProgressBar, { passive: true });
   document.addEventListener("selectionchange", selection.onDocSelectionChange);
   document.addEventListener("mousedown", selection.onDocMouseDown);
+  document.addEventListener("click", onDocClickForDropdown);
 
   container.innerHTML = `<div class="reader-stage reader-theme-${state.theme}"><p>Loading LoreLock Reader...</p></div>`;
   collab.start();
@@ -2041,7 +2993,13 @@ export async function render(container, params = {}) {
   return () => {
     state.disposed = true;
     clearPrefetchTimer();
+    if (scrollSaveTimer) {
+      clearTimeout(scrollSaveTimer);
+      scrollSaveTimer = null;
+    }
     chapterDetailCache.clear();
+    glossaryTooltipCache.clear();
+    readAlongCache.clear();
     collab.dispose();
     tts.dispose();
     selection.dispose();
@@ -2049,5 +3007,6 @@ export async function render(container, params = {}) {
     window.removeEventListener("scroll", updateReadProgressBar);
     document.removeEventListener("selectionchange", selection.onDocSelectionChange);
     document.removeEventListener("mousedown", selection.onDocMouseDown);
+    document.removeEventListener("click", onDocClickForDropdown);
   };
 }

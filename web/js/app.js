@@ -863,6 +863,10 @@ async function bootstrap() {
 
   await renderCurrentRoute();
   schedulePolling();
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
 }
 
 bootstrap();

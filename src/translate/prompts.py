@@ -559,11 +559,57 @@ def match_bible_entries(
             if _is_strict_entry(entry):
                 _add_glossary_pair(zh, str(entry.get("en", "")))
 
+    matched_char_keys: set[str] = set()
+    for char in matched_characters:
+        for tok in (
+            char.get("zh", ""),
+            char.get("en", ""),
+            *(char.get("aliases") or []),
+        ):
+            tok_key = _term_match_key(str(tok or ""))
+            if tok_key:
+                matched_char_keys.add(tok_key)
+
+    matched_relationships: list[dict[str, Any]] = []
+    seen_rel_keys: set[tuple[str, str, str, str, str]] = set()
+    for raw_rel in bible.get("relationships") or []:
+        rel = raw_rel.model_dump() if hasattr(raw_rel, "model_dump") else raw_rel
+        if not isinstance(rel, dict):
+            continue
+        src = str(rel.get("source") or "").strip()
+        tgt = str(rel.get("target") or "").strip()
+        if not src or not tgt:
+            continue
+        src_key = _term_match_key(src)
+        tgt_key = _term_match_key(tgt)
+        src_present = bool(
+            (src_key and src_key in matched_char_keys)
+            or _term_matches_normalized_blob(src, norm_blob, norm_blob_lower)
+        )
+        tgt_present = bool(
+            (tgt_key and tgt_key in matched_char_keys)
+            or _term_matches_normalized_blob(tgt, norm_blob, norm_blob_lower)
+        )
+        if not (src_present and tgt_present):
+            continue
+        dedup = (
+            src_key,
+            tgt_key,
+            str(rel.get("relation") or "").strip().lower(),
+            str(rel.get("address_form") or "").strip().lower(),
+            str(rel.get("register") or "").strip().lower(),
+        )
+        if dedup in seen_rel_keys:
+            continue
+        seen_rel_keys.add(dedup)
+        matched_relationships.append(rel)
+
     return {
         "characters": matched_characters,
         "hierarchies": matched_hierarchies,
         "lore_entries": matched_lore,
         "required_glossary": required_glossary,
+        "matched_relationships": matched_relationships,
     }
 
 def build_chapter_context(
@@ -641,6 +687,7 @@ def build_chapter_context(
         "prev_recap": prev_recap,
         "next_chapter_preview": cleaned_preview,
         "characters": matched["characters"],
+        "matched_relationships": matched["matched_relationships"],
         "hierarchies": matched["hierarchies"],
         "lore_entries": matched["lore_entries"],
         "required_glossary": matched["required_glossary"],
@@ -836,6 +883,54 @@ def build_translation_prompt(
             )
         sections.append("")
 
+    matched_rels = context.get("matched_relationships") or context.get("relationships") or []
+    if matched_rels:
+        char_display: dict[str, str] = {}
+        for char in context.get("characters") or []:
+            c_zh = str(char.get("zh") or "").strip()
+            c_en = qa_utils.normalize_brackets(str(char.get("en") or "")).strip()
+            disp = (
+                f"{c_zh} ({c_en})"
+                if (c_zh and c_en and c_zh.lower() != c_en.lower())
+                else (c_en or c_zh)
+            )
+            if not disp:
+                continue
+            for token in (c_zh, c_en, *(char.get("aliases") or [])):
+                tok_key = _term_match_key(str(token or ""))
+                if tok_key and tok_key not in char_display:
+                    char_display[tok_key] = disp
+
+        rel_lines: list[str] = []
+        for raw_rel in matched_rels:
+            rel = raw_rel.model_dump() if hasattr(raw_rel, "model_dump") else raw_rel
+            if not isinstance(rel, dict):
+                continue
+            raw_src = str(rel.get("source") or "").strip()
+            raw_tgt = str(rel.get("target") or "").strip()
+            if not raw_src or not raw_tgt:
+                continue
+            src_disp = char_display.get(_term_match_key(raw_src), raw_src)
+            tgt_disp = char_display.get(_term_match_key(raw_tgt), raw_tgt)
+            parts = [f"- {src_disp} -> {tgt_disp}"]
+            relation = str(rel.get("relation") or "").strip()
+            if relation:
+                parts.append(f"relation: {relation}")
+            address_form = str(rel.get("address_form") or "").strip()
+            if address_form:
+                parts.append(f"address_form: {address_form}")
+            register = str(rel.get("register") or "").strip()
+            if register:
+                parts.append(f"register: {register}")
+            rel_lines.append(" | ".join(parts))
+
+        if rel_lines:
+            sections.append(
+                "=== CHARACTER RELATIONSHIPS & SPEECH REGISTERS (enforce speaker -> addressee forms of address): ==="
+            )
+            sections.extend(rel_lines)
+            sections.append("")
+
     if context["hierarchies"]:
         sections.append("=== LOCKED HIERARCHY LADDERS (LOWEST TO HIGHEST) ===")
         for ladder in context["hierarchies"]:
@@ -948,6 +1043,7 @@ def build_chapter_prompt_preview(
     total_chars = len(system_instruction) + len(user_prompt)
     stats = {
         "characters": len(context["characters"]),
+        "matched_relationships": len(context.get("matched_relationships") or []),
         "hierarchies": len(context["hierarchies"]),
         "lore_entries": len(context["lore_entries"]),
         "required_glossary": len(context["required_glossary"]),

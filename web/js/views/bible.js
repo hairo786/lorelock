@@ -539,6 +539,89 @@ function ensureStyles() {
       white-space: pre-wrap;
       overflow-wrap: anywhere;
     }
+    .bb-graph-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(260px, 0.85fr);
+      gap: 14px;
+      align-items: start;
+    }
+    .bb-graph-svg-wrap {
+      background: var(--bg-input, #0f1117);
+      border: 1px solid var(--border-subtle, #2a2f3b);
+      border-radius: 10px;
+      padding: 10px;
+      overflow: hidden;
+    }
+    .bb-graph-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+      user-select: none;
+    }
+    .bb-graph-node {
+      cursor: pointer;
+    }
+    .bb-graph-node:hover circle {
+      filter: brightness(1.18);
+    }
+    .bb-graph-inspector {
+      background: var(--bg-input, #0f1117);
+      border: 1px solid var(--border-subtle, #2a2f3b);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .bb-timeline-list {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-left: 18px;
+      border-left: 2px solid var(--border-subtle, #2a2f3b);
+      margin-left: 6px;
+    }
+    .bb-timeline-item {
+      position: relative;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg-input, #0f1117);
+      border: 1px solid var(--border-subtle, #2a2f3b);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .bb-timeline-item::before {
+      content: '';
+      position: absolute;
+      left: -25px;
+      top: 14px;
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--accent, #6366f1);
+      border: 2px solid var(--bg-surface, #171a21);
+    }
+    .bb-series-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: 12px;
+    }
+    .bb-series-card {
+      background: var(--bg-input, #0f1117);
+      border: 1px solid var(--border-subtle, #2a2f3b);
+      border-radius: 8px;
+      padding: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    @media (max-width: 880px) {
+      .bb-graph-layout {
+        grid-template-columns: 1fr;
+      }
+    }
     @media (max-width: 680px) {
       .bb-recap-row {
         grid-template-columns: 1fr;
@@ -876,6 +959,27 @@ export async function render(container, params = {}) {
     recapSaving: new Set(),
     lastRenames: new Map(), // zh -> { oldEn, newEn }
     lastRename: null,
+    // v1.5 Relationship Graph & Timeline
+    graphLoaded: false,
+    graphLoading: false,
+    graphError: '',
+    graphData: { nodes: [], edges: [], timeline: [] },
+    selectedGraphNodeId: '',
+    timelineSearch: '',
+    // v1.5 Pronunciation Lexicon & Series Universe
+    pronLoaded: false,
+    pronLoading: false,
+    pronSaving: false,
+    pronSeeding: false,
+    pronDirty: false,
+    pronEntries: [],
+    seriesLoaded: false,
+    seriesLoading: false,
+    seriesBusy: false,
+    seriesList: [],
+    newSeriesName: '',
+    newSeriesDesc: '',
+    newSeriesIncludeBook: true,
   };
 
   function bookDisplayName(book) {
@@ -945,6 +1049,14 @@ export async function render(container, params = {}) {
       state.charPage = 1;
       state.lorePage = 1;
       state.recapPage = 1;
+      state.graphLoaded = false;
+      state.graphError = '';
+      state.graphData = { nodes: [], edges: [], timeline: [] };
+      state.selectedGraphNodeId = '';
+      state.pronLoaded = false;
+      state.pronDirty = false;
+      state.pronEntries = [];
+      state.seriesLoaded = false;
     } catch (err) {
       if (isDestroyed) return;
       state.error = err?.message || 'Failed to load Story Bible';
@@ -1130,6 +1242,8 @@ export async function render(container, params = {}) {
       { id: 'hierarchies', label: 'Hierarchies', count: b.hierarchies.length },
       { id: 'lore', label: 'Lore Glossary', count: b.lore_entries.length },
       { id: 'recaps', label: 'Chapter Recaps', count: b.chapter_recaps.length },
+      { id: 'graph', label: 'Graph & Timeline', count: null },
+      { id: 'pronunciation', label: 'Pronunciation & Series', count: null },
     ];
     return `
       <div class="bb-tabs" role="tablist">
@@ -1625,6 +1739,597 @@ export async function render(container, params = {}) {
     `;
   }
 
+  function normalizeGraphPayload(raw) {
+    const rawNodes = Array.isArray(raw?.nodes) ? raw.nodes : [];
+    const rawEdges = Array.isArray(raw?.edges) ? raw.edges : [];
+    const rawTimeline = Array.isArray(raw?.timeline) ? raw.timeline : [];
+
+    const nodes = rawNodes.length > 0
+      ? rawNodes.map((n, idx) => ({
+          id: safeStr(n?.id || n?.en || n?.name || n?.zh || `node_${idx}`).trim(),
+          label: safeStr(n?.label || n?.en || n?.name || n?.id || `Char ${idx + 1}`).trim(),
+          source: safeStr(n?.source || n?.zh || '').trim(),
+          gender: safeStr(n?.gender || 'unknown').trim().toLowerCase(),
+          role: safeStr(n?.role || '').trim(),
+          speech_style: safeStr(n?.speech_style || '').trim(),
+          address_notes: safeStr(n?.address_notes || '').trim(),
+          pronunciation: safeStr(n?.pronunciation || '').trim(),
+          first_appearance_chapter: n?.first_appearance_chapter ?? null,
+        }))
+      : (state.bible?.characters || []).map((c, idx) => ({
+          id: safeStr(c.en || c.zh || `char_${idx}`).trim(),
+          label: safeStr(c.en || c.zh || `Char ${idx + 1}`).trim(),
+          source: safeStr(c.zh || '').trim(),
+          gender: safeStr(c.gender || 'unknown').trim().toLowerCase(),
+          role: safeStr(c.role || '').trim(),
+          speech_style: safeStr(c.speech_style || '').trim(),
+          address_notes: safeStr(c.address_notes || '').trim(),
+          pronunciation: '',
+          first_appearance_chapter: null,
+        }));
+
+    const edges = rawEdges
+      .map((e, idx) => ({
+        id: safeStr(e?.id || `edge_${idx}`),
+        source: safeStr(e?.source || e?.from || e?.from_id || '').trim(),
+        target: safeStr(e?.target || e?.to || e?.to_id || '').trim(),
+        relation: safeStr(e?.relation || e?.type || e?.label || 'related').trim(),
+        address_form: safeStr(e?.address_form || e?.register || e?.notes || '').trim(),
+        since_chapter: e?.since_chapter ?? e?.chapter ?? null,
+      }))
+      .filter((e) => e.source && e.target);
+
+    const timeline = rawTimeline.length > 0
+      ? rawTimeline
+          .map((t, idx) => ({
+            chapter: Number(t?.chapter ?? t?.index ?? idx + 1),
+            title: safeStr(t?.title || '').trim(),
+            recap: safeStr(t?.recap || t?.summary || t?.note || '').trim(),
+            events: Array.isArray(t?.events)
+              ? t.events
+              : Array.isArray(t?.milestones)
+              ? t.milestones
+              : [],
+          }))
+          .sort((a, b) => a.chapter - b.chapter)
+      : (state.bible?.chapter_recaps || []).map((r) => ({
+          chapter: Number(r.index),
+          title: '',
+          recap: safeStr(r.recap).trim(),
+          events: [],
+        }));
+
+    return { nodes, edges, timeline };
+  }
+
+  async function loadGraphData(force = false) {
+    if (!state.slug || (state.graphLoaded && !force) || state.graphLoading) return;
+    state.graphLoading = true;
+    state.graphError = '';
+    paint();
+    try {
+      const res = await apiGet(`/api/books/${encodeURIComponent(state.slug)}/bible/graph`);
+      if (isDestroyed) return;
+      state.graphData = normalizeGraphPayload(res);
+      state.graphLoaded = true;
+    } catch {
+      if (isDestroyed) return;
+      state.graphData = normalizeGraphPayload(null);
+      state.graphLoaded = true;
+    } finally {
+      if (!isDestroyed) {
+        state.graphLoading = false;
+        paint();
+      }
+    }
+  }
+
+  async function loadPronunciationAndSeries(force = false) {
+    if (!state.slug) return;
+    const needPron = !state.pronLoaded || force;
+    const needSeries = !state.seriesLoaded || force;
+    if (!needPron && !needSeries) return;
+
+    if (needPron) state.pronLoading = true;
+    if (needSeries) state.seriesLoading = true;
+    paint();
+
+    const tasks = [];
+    if (needPron) {
+      tasks.push(
+        apiGet(`/api/books/${encodeURIComponent(state.slug)}/pronunciation`)
+          .then((res) => {
+            if (isDestroyed) return;
+            const raw = Array.isArray(res?.entries) ? res.entries : [];
+            state.pronEntries = raw.map((e) => ({
+              term: safeStr(e?.term).trim(),
+              phonetic: safeStr(e?.phonetic).trim(),
+              ipa: safeStr(e?.ipa).trim(),
+              source: safeStr(e?.source).trim(),
+              notes: safeStr(e?.notes).trim(),
+              enabled: e?.enabled !== false,
+            }));
+            state.pronLoaded = true;
+            state.pronDirty = false;
+          })
+          .catch(() => {
+            if (!isDestroyed) {
+              state.pronEntries = [];
+              state.pronLoaded = true;
+              state.pronDirty = false;
+            }
+          })
+          .finally(() => {
+            state.pronLoading = false;
+          })
+      );
+    }
+    if (needSeries) {
+      tasks.push(
+        apiGet('/api/series')
+          .then((res) => {
+            if (isDestroyed) return;
+            state.seriesList = Array.isArray(res?.series) ? res.series : [];
+            state.seriesLoaded = true;
+          })
+          .catch(() => {
+            if (!isDestroyed) {
+              state.seriesList = [];
+              state.seriesLoaded = true;
+            }
+          })
+          .finally(() => {
+            state.seriesLoading = false;
+          })
+      );
+    }
+
+    await Promise.allSettled(tasks);
+    if (!isDestroyed) paint();
+  }
+
+  function renderGraphTab() {
+    if (state.graphLoading && !state.graphLoaded) {
+      return `<div class="bb-empty">Loading relationship graph &amp; timeline...</div>`;
+    }
+    const { nodes, edges, timeline } = state.graphData || { nodes: [], edges: [], timeline: [] };
+    const W = 760;
+    const H = 440;
+    const cx = W / 2;
+    const cy = H / 2;
+    const visibleNodes = nodes.slice(0, 32);
+
+    // Compute deterministic circular layout (highest-degree node near center when >= 5 nodes & edges exist)
+    const degreeById = new Map();
+    for (const n of visibleNodes) degreeById.set(n.id, 0);
+    for (const e of edges) {
+      if (degreeById.has(e.source)) degreeById.set(e.source, degreeById.get(e.source) + 1);
+      if (degreeById.has(e.target)) degreeById.set(e.target, degreeById.get(e.target) + 1);
+    }
+
+    const posById = new Map();
+    if (visibleNodes.length === 1) {
+      posById.set(visibleNodes[0].id, { x: cx, y: cy });
+    } else if (visibleNodes.length > 1) {
+      let hubNode = null;
+      if (visibleNodes.length >= 5 && edges.length > 0) {
+        let bestDeg = 0;
+        for (const n of visibleNodes) {
+          const d = degreeById.get(n.id) || 0;
+          if (d > bestDeg) {
+            bestDeg = d;
+            hubNode = n;
+          }
+        }
+      }
+      const ringNodes = hubNode ? visibleNodes.filter((n) => n.id !== hubNode.id) : visibleNodes;
+      if (hubNode) posById.set(hubNode.id, { x: cx, y: cy });
+      const radiusX = Math.min(285, Math.max(130, 125 + ringNodes.length * 10));
+      const radiusY = Math.min(165, Math.max(105, 95 + ringNodes.length * 5));
+      ringNodes.forEach((n, idx) => {
+        const angle = (2 * Math.PI * idx) / ringNodes.length - Math.PI / 2;
+        posById.set(n.id, {
+          x: Math.round(cx + radiusX * Math.cos(angle)),
+          y: Math.round(cy + radiusY * Math.sin(angle)),
+        });
+      });
+    }
+
+    const selectedId = state.selectedGraphNodeId || '';
+    const selectedNode = visibleNodes.find((n) => n.id === selectedId) || null;
+    const connectedEdges = selectedNode
+      ? edges.filter((e) => e.source === selectedNode.id || e.target === selectedNode.id)
+      : [];
+    const connectedIds = new Set();
+    if (selectedNode) {
+      connectedIds.add(selectedNode.id);
+      for (const e of connectedEdges) {
+        connectedIds.add(e.source);
+        connectedIds.add(e.target);
+      }
+    }
+
+    const genderFill = (g) => {
+      if (g === 'male') return '#3b82f6';
+      if (g === 'female') return '#ec4899';
+      if (g === 'neutral') return '#14b8a6';
+      return '#d4a853';
+    };
+
+    const svgEdgesHtml = edges
+      .map((e) => {
+        const p1 = posById.get(e.source);
+        const p2 = posById.get(e.target);
+        if (!p1 || !p2) return '';
+        const isHighlighted = !selectedNode || e.source === selectedNode.id || e.target === selectedNode.id;
+        const opacity = selectedNode ? (isHighlighted ? 0.95 : 0.14) : 0.55;
+        const stroke = isHighlighted && selectedNode ? '#d4a853' : '#64748b';
+        const strokeWidth = isHighlighted && selectedNode ? 2.4 : 1.5;
+        const mx = Math.round((p1.x + p2.x) / 2);
+        const my = Math.round((p1.y + p2.y) / 2);
+        const labelHtml =
+          isHighlighted && (selectedNode || edges.length <= 14) && e.relation
+            ? `<text x="${mx}" y="${my - 5}" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="system-ui, sans-serif">${escapeHtml(
+                e.relation.length > 22 ? `${e.relation.slice(0, 21)}…` : e.relation
+              )}</text>`
+            : '';
+        return `
+          <g opacity="${opacity}">
+            <line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${stroke}" stroke-width="${strokeWidth}" />
+            ${labelHtml}
+          </g>
+        `;
+      })
+      .join('');
+
+    const svgNodesHtml = visibleNodes
+      .map((n) => {
+        const p = posById.get(n.id);
+        if (!p) return '';
+        const isSelected = selectedNode && selectedNode.id === n.id;
+        const isDimmed = selectedNode && !connectedIds.has(n.id);
+        const r = isSelected ? 23 : 19;
+        const color = genderFill(n.gender);
+        const initials = (n.label || '?')
+          .split(/\s+/)
+          .map((w) => w[0] || '')
+          .join('')
+          .slice(0, 2)
+          .toUpperCase();
+        const shortName = n.label.length > 18 ? `${n.label.slice(0, 17)}…` : n.label;
+        return `
+          <g class="bb-graph-node" data-bb-graph-node="${escapeHtml(n.id)}" opacity="${isDimmed ? '0.28' : '1'}" tabindex="0" role="button" aria-label="${escapeHtml(n.label)}">
+            <circle cx="${p.x}" cy="${p.y}" r="${r}" fill="#171c26" stroke="${isSelected ? '#f8fafc' : color}" stroke-width="${isSelected ? 3.5 : 2.2}" />
+            <text x="${p.x}" y="${p.y + 4}" text-anchor="middle" fill="#f1f5f9" font-size="11" font-weight="700" font-family="system-ui, sans-serif">${escapeHtml(initials)}</text>
+            <text x="${p.x}" y="${p.y + r + 14}" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="${isSelected ? '700' : '500'}" font-family="system-ui, sans-serif">${escapeHtml(shortName)}</text>
+          </g>
+        `;
+      })
+      .join('');
+
+    const nodeNameById = new Map(visibleNodes.map((n) => [n.id, n.label]));
+
+    const inspectorHtml = selectedNode
+      ? `
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+          <div>
+            <div class="bb-en" style="font-size:1.05rem;">${escapeHtml(selectedNode.label)}</div>
+            ${selectedNode.source ? `<div class="bb-meta-line">${escapeHtml(selectedNode.source)}</div>` : ''}
+          </div>
+          <button type="button" class="bb-btn bb-btn-sm" id="bb-graph-clear-sel">Clear</button>
+        </div>
+        <div class="bb-chips">
+          <span class="bb-chip">${escapeHtml(selectedNode.gender || 'unknown')}</span>
+          ${selectedNode.first_appearance_chapter ? `<span class="bb-chip">First seen: Ch. ${escapeHtml(String(selectedNode.first_appearance_chapter))}</span>` : ''}
+          ${selectedNode.pronunciation ? `<span class="bb-chip">Pron: ${escapeHtml(selectedNode.pronunciation)}</span>` : ''}
+        </div>
+        ${selectedNode.role ? `<div class="bb-meta-line"><strong>Role:</strong> ${escapeHtml(selectedNode.role)}</div>` : ''}
+        ${selectedNode.speech_style ? `<div class="bb-meta-line"><strong>Speech:</strong> ${escapeHtml(selectedNode.speech_style)}</div>` : ''}
+        ${selectedNode.address_notes ? `<div class="bb-meta-line"><strong>Address:</strong> ${escapeHtml(selectedNode.address_notes)}</div>` : ''}
+        <div style="border-top:1px solid var(--border-subtle, #2a2f3b); padding-top:8px;">
+          <div class="bb-label" style="margin-bottom:6px;">Connected Relationships (${connectedEdges.length})</div>
+          ${
+            connectedEdges.length === 0
+              ? `<div class="bb-meta-line">No explicit relationship edges recorded for this character yet.</div>`
+              : `<div style="display:flex; flex-direction:column; gap:6px;">
+                  ${connectedEdges
+                    .map((e) => {
+                      const isOutgoing = e.source === selectedNode.id;
+                      const otherId = isOutgoing ? e.target : e.source;
+                      const otherName = nodeNameById.get(otherId) || otherId;
+                      return `
+                        <div style="padding:6px 8px; border-radius:6px; background:var(--bg-elevated, #1c202a); font-size:0.8rem;">
+                          <div>
+                            <strong>${escapeHtml(otherName)}</strong>
+                            <span class="bb-chip" style="margin-left:6px; font-size:0.72rem;">${escapeHtml(e.relation)}</span>
+                          </div>
+                          ${e.address_form ? `<div class="bb-meta-line" style="margin-top:2px;">Address / Register: ${escapeHtml(e.address_form)}</div>` : ''}
+                          ${e.since_chapter ? `<div class="bb-meta-line">Since Ch. ${escapeHtml(String(e.since_chapter))}</div>` : ''}
+                        </div>
+                      `;
+                    })
+                    .join('')}
+                </div>`
+          }
+        </div>
+      `
+      : `
+        <div style="font-weight:600; font-size:0.95rem;">Character Relationship Inspector</div>
+        <p class="bb-meta-line" style="margin:0;">
+          Click any character node in the SVG graph to highlight their connections, address forms, and speech registers.
+        </p>
+        <div class="bb-chips">
+          <span class="bb-chip">${escapeHtml(formatNumber(nodes.length))} characters</span>
+          <span class="bb-chip">${escapeHtml(formatNumber(edges.length))} links</span>
+          <span class="bb-chip">${escapeHtml(formatNumber(timeline.length))} timeline beats</span>
+        </div>
+      `;
+
+    const tq = state.timelineSearch.trim().toLowerCase();
+    const filteredTimeline = timeline.filter((t) => {
+      if (!tq) return true;
+      const evText = (t.events || [])
+        .map((ev) => (typeof ev === 'string' ? ev : `${ev?.character || ''} ${ev?.note || ev?.text || ''}`))
+        .join(' ')
+        .toLowerCase();
+      return (
+        String(t.chapter).includes(tq) ||
+        t.title.toLowerCase().includes(tq) ||
+        t.recap.toLowerCase().includes(tq) ||
+        evText.includes(tq)
+      );
+    });
+
+    return `
+      <div class="bb-form-grid">
+        <div class="bb-toolbar" style="margin-bottom:0;">
+          <div class="bb-toolbar-left">
+            <strong>Character Relationship Graph</strong>
+            <span class="bb-meta-line">(${escapeHtml(formatNumber(visibleNodes.length))} shown · ${escapeHtml(formatNumber(edges.length))} relationships)</span>
+          </div>
+          <div class="bb-toolbar-right">
+            <button type="button" class="bb-btn bb-btn-sm" id="bb-graph-refresh-btn">Refresh Graph</button>
+          </div>
+        </div>
+
+        ${
+          visibleNodes.length === 0
+            ? `<div class="bb-empty">No characters in the Story Bible yet to plot.</div>`
+            : `
+              <div class="bb-graph-layout">
+                <div class="bb-graph-svg-wrap">
+                  <svg class="bb-graph-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Character Relationship Graph">
+                    <circle cx="${cx}" cy="${cy}" r="155" fill="none" stroke="rgba(148,163,184,0.10)" stroke-dasharray="4 6" />
+                    ${svgEdgesHtml}
+                    ${svgNodesHtml}
+                  </svg>
+                </div>
+                <div class="bb-graph-inspector">${inspectorHtml}</div>
+              </div>
+            `
+        }
+
+        <div style="border-top:1px solid var(--border-subtle, #2a2f3b); padding-top:16px; display:flex; flex-direction:column; gap:12px;">
+          <div class="bb-toolbar" style="margin-bottom:0;">
+            <div class="bb-toolbar-left">
+              <strong>Chronological Arc Timeline</strong>
+              <input
+                id="bb-timeline-search"
+                class="bb-input"
+                type="search"
+                placeholder="Filter chapters, characters, milestones..."
+                value="${escapeHtml(state.timelineSearch)}"
+                style="min-width:240px;"
+              />
+              <span class="bb-meta-line">${escapeHtml(formatNumber(filteredTimeline.length))} chapters</span>
+            </div>
+          </div>
+
+          ${
+            filteredTimeline.length === 0
+              ? `<div class="bb-empty">No timeline entries match the current filter.</div>`
+              : `
+                <div class="bb-timeline-list">
+                  ${filteredTimeline
+                    .slice(0, 120)
+                    .map(
+                      (item) => `
+                        <div class="bb-timeline-item">
+                          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                            <div>
+                              <strong style="color:var(--accent-light, #818cf8);">Chapter ${escapeHtml(String(item.chapter))}</strong>
+                              ${item.title ? `<span style="margin-left:6px; font-weight:600;">${escapeHtml(item.title)}</span>` : ''}
+                            </div>
+                            <a href="#/reader/${encodeURIComponent(state.slug)}/${encodeURIComponent(String(item.chapter))}" class="bb-btn bb-btn-sm">Read Ch. ${escapeHtml(String(item.chapter))} &rarr;</a>
+                          </div>
+                          ${item.recap ? `<div class="bb-meta-line" style="color:var(--text-primary, #d5dbe7);">${escapeHtml(item.recap)}</div>` : ''}
+                          ${
+                            item.events && item.events.length > 0
+                              ? `<div class="bb-chips" style="margin-top:2px;">
+                                  ${item.events
+                                    .map((ev) => {
+                                      const txt =
+                                        typeof ev === 'string'
+                                          ? ev
+                                          : [ev?.character || ev?.entity, ev?.note || ev?.text || ev?.label]
+                                              .filter(Boolean)
+                                              .join(': ');
+                                      return `<span class="bb-chip">${escapeHtml(txt)}</span>`;
+                                    })
+                                    .join('')}
+                                </div>`
+                              : ''
+                          }
+                        </div>
+                      `
+                    )
+                    .join('')}
+                </div>
+              `
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPronunciationAndSeriesTab() {
+    const pronRowsHtml = state.pronEntries.length
+      ? `
+        <div class="bb-table-wrap">
+          <table class="bb-table">
+            <thead>
+              <tr>
+                <th style="width:52px;">On</th>
+                <th>Term</th>
+                <th>Phonetic Respelling (TTS)</th>
+                <th>IPA (Optional)</th>
+                <th>Source</th>
+                <th>Notes</th>
+                <th style="width:76px;">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${state.pronEntries
+                .map(
+                  (row, idx) => `
+                    <tr data-pron-row="${idx}">
+                      <td style="text-align:center;">
+                        <input type="checkbox" data-pron-field="enabled" data-pron-idx="${idx}" ${row.enabled !== false ? 'checked' : ''} aria-label="Enable pronunciation rule" />
+                      </td>
+                      <td>
+                        <input type="text" class="bb-input bb-input-full" data-pron-field="term" data-pron-idx="${idx}" value="${escapeHtml(row.term)}" placeholder="e.g. Lin Xiao" />
+                      </td>
+                      <td>
+                        <input type="text" class="bb-input bb-input-full" data-pron-field="phonetic" data-pron-idx="${idx}" value="${escapeHtml(row.phonetic)}" placeholder="e.g. Lin Sh-yow" />
+                      </td>
+                      <td>
+                        <input type="text" class="bb-input bb-input-full" data-pron-field="ipa" data-pron-idx="${idx}" value="${escapeHtml(row.ipa)}" placeholder="/ɕjɑʊ/" />
+                      </td>
+                      <td>
+                        <input type="text" class="bb-input bb-input-full" data-pron-field="source" data-pron-idx="${idx}" value="${escapeHtml(row.source)}" placeholder="林霄" />
+                      </td>
+                      <td>
+                        <input type="text" class="bb-input bb-input-full" data-pron-field="notes" data-pron-idx="${idx}" value="${escapeHtml(row.notes)}" placeholder="Role / context" />
+                      </td>
+                      <td>
+                        <button type="button" class="bb-btn bb-btn-sm bb-btn-danger" data-pron-del="${idx}" title="Remove entry">&times;</button>
+                      </td>
+                    </tr>
+                  `
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      `
+      : `<div class="bb-empty">No pronunciation overrides yet. Click <strong>Auto-Seed from Story Bible</strong> to generate phonetic guides for Pinyin &amp; cultivation terms.</div>`;
+
+    const seriesCardsHtml = state.seriesList.length
+      ? `
+        <div class="bb-series-grid">
+          ${state.seriesList
+            .map((s) => {
+              const sId = safeStr(s.id);
+              const linkedBooks = Array.isArray(s.books) ? s.books : [];
+              const isLinked = linkedBooks.includes(state.slug);
+              return `
+                <div class="bb-series-card">
+                  <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+                    <div>
+                      <div style="font-weight:700; font-size:0.98rem;">${escapeHtml(s.name || sId)}</div>
+                      <div class="bb-meta-line">ID: <code>${escapeHtml(sId)}</code></div>
+                    </div>
+                    ${isLinked ? `<span class="bb-qa-badge bb-qa-ok">Linked</span>` : ''}
+                  </div>
+                  ${s.description ? `<div class="bb-meta-line">${escapeHtml(s.description)}</div>` : ''}
+                  <div class="bb-chips">
+                    <span class="bb-chip">${escapeHtml(formatNumber(s.character_count || 0))} chars</span>
+                    <span class="bb-chip">${escapeHtml(formatNumber(s.lore_count || 0))} lore</span>
+                    <span class="bb-chip">${escapeHtml(formatNumber(s.tm_count || 0))} TM entries</span>
+                  </div>
+                  <div class="bb-meta-line">
+                    <strong>Books:</strong>
+                    ${
+                      linkedBooks.length
+                        ? linkedBooks.map((b) => `<code>${escapeHtml(b)}</code>`).join(', ')
+                        : 'None linked yet'
+                    }
+                  </div>
+                  <div class="bb-controls" style="margin-top:auto; padding-top:4px;">
+                    <button type="button" class="bb-btn bb-btn-sm bb-btn-primary" data-series-sync="${escapeHtml(sId)}" ${state.seriesBusy ? 'disabled' : ''} title="Push this book's Story Bible terms into the Series TM">
+                      Sync Book &rarr; Series
+                    </button>
+                    <button type="button" class="bb-btn bb-btn-sm" data-series-apply="${escapeHtml(sId)}" ${state.seriesBusy ? 'disabled' : ''} title="Import Series TM terms into this book's Story Bible">
+                      Apply Series &rarr; Book
+                    </button>
+                    <button type="button" class="bb-btn bb-btn-sm bb-btn-danger" data-series-del="${escapeHtml(sId)}" data-series-name="${escapeHtml(s.name || sId)}" ${state.seriesBusy ? 'disabled' : ''}>
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      `
+      : `<div class="bb-empty">No Series Universes created yet. Create one below to share characters, realms, and terms across multi-book sequels.</div>`;
+
+    return `
+      <div class="bb-form-grid" style="gap:24px;">
+        <!-- Section 1: TTS Pronunciation Lexicon -->
+        <section style="display:flex; flex-direction:column; gap:12px;">
+          <div class="bb-toolbar" style="margin-bottom:0;">
+            <div class="bb-toolbar-left">
+              <strong>TTS Pronunciation Lexicon</strong>
+              <span class="bb-meta-line">Phonetic overrides applied automatically during audiobook synthesis (e.g. Xiao &rarr; Sh-yow, Qi &rarr; Chee).</span>
+              ${state.pronDirty ? `<span class="bb-qa-badge bb-qa-warn">Unsaved</span>` : ''}
+            </div>
+            <div class="bb-toolbar-right">
+              <button type="button" class="bb-btn" id="bb-pron-seed-btn" ${state.pronSeeding || state.pronLoading ? 'disabled' : ''}>
+                ${state.pronSeeding ? 'Seeding...' : 'Auto-Seed from Story Bible'}
+              </button>
+              <button type="button" class="bb-btn" id="bb-pron-add-btn">+ Add Entry</button>
+              <button type="button" class="bb-btn bb-btn-primary" id="bb-pron-save-btn" ${state.pronSaving || state.pronLoading ? 'disabled' : ''}>
+                ${state.pronSaving ? 'Saving...' : 'Save Lexicon'}
+              </button>
+            </div>
+          </div>
+          ${state.pronLoading && !state.pronLoaded ? `<div class="bb-empty">Loading pronunciation lexicon...</div>` : pronRowsHtml}
+        </section>
+
+        <!-- Section 2: Series Universe (Translation Memory) -->
+        <section style="border-top:1px solid var(--border-subtle, #2a2f3b); padding-top:18px; display:flex; flex-direction:column; gap:14px;">
+          <div>
+            <strong>Series Universe (Shared Translation Memory)</strong>
+            <div class="bb-meta-line" style="margin-top:2px;">
+              Keep character names, cultivation ladders, and world lore locked consistently across sequels or spin-offs.
+            </div>
+          </div>
+
+          <form id="bb-series-create-form" style="display:grid; grid-template-columns:minmax(180px, 1fr) minmax(200px, 1.4fr) auto auto; gap:8px; align-items:end; padding:12px; border-radius:8px; background:var(--bg-input, #0f1117); border:1px solid var(--border-subtle, #2a2f3b);">
+            <div class="bb-field">
+              <label class="bb-label" for="bb-series-name">New Series Name *</label>
+              <input id="bb-series-name" class="bb-input bb-input-full" required value="${escapeHtml(state.newSeriesName)}" placeholder="e.g. Azure Spire Chronicles" />
+            </div>
+            <div class="bb-field">
+              <label class="bb-label" for="bb-series-desc">Description (optional)</label>
+              <input id="bb-series-desc" class="bb-input bb-input-full" value="${escapeHtml(state.newSeriesDesc)}" placeholder="Shared trilogy glossary &amp; terms" />
+            </div>
+            <label class="bb-btn bb-btn-sm" style="gap:6px; height:34px;">
+              <input type="checkbox" id="bb-series-include-book" ${state.newSeriesIncludeBook ? 'checked' : ''} />
+              <span>Link active book</span>
+            </label>
+            <button type="submit" class="bb-btn bb-btn-primary" style="height:34px;" ${state.seriesBusy ? 'disabled' : ''}>
+              + Create Series
+            </button>
+          </form>
+
+          ${state.seriesLoading && !state.seriesLoaded ? `<div class="bb-empty">Loading series universes...</div>` : seriesCardsHtml}
+        </section>
+      </div>
+    `;
+  }
+
   function renderMainContent() {
     if (state.loading) {
       return `<div class="bb-card"><div class="bb-empty">Loading Story Bible...</div></div>`;
@@ -1667,6 +2372,8 @@ export async function render(container, params = {}) {
     else if (state.activeTab === 'hierarchies') tabBody = renderHierarchiesTab();
     else if (state.activeTab === 'lore') tabBody = renderLoreTab();
     else if (state.activeTab === 'recaps') tabBody = renderRecapsTab();
+    else if (state.activeTab === 'graph') tabBody = renderGraphTab();
+    else if (state.activeTab === 'pronunciation') tabBody = renderPronunciationAndSeriesTab();
 
     return `
       <div class="bb-card">
@@ -2423,6 +3130,11 @@ export async function render(container, params = {}) {
         if (nextTab && nextTab !== state.activeTab) {
           state.activeTab = nextTab;
           paint();
+          if (nextTab === 'graph' && !state.graphLoaded) {
+            loadGraphData();
+          } else if (nextTab === 'pronunciation' && (!state.pronLoaded || !state.seriesLoaded)) {
+            loadPronunciationAndSeries();
+          }
         }
       });
     });
@@ -2729,6 +3441,241 @@ export async function render(container, params = {}) {
         btn.addEventListener('click', () => {
           state.recapPage = Math.max(1, Number(btn.getAttribute('data-bb-recap-page')));
           paint();
+        });
+      });
+    }
+
+    // Tab 6: Relationship Graph & Timeline
+    if (state.activeTab === 'graph') {
+      container.querySelector('#bb-graph-refresh-btn')?.addEventListener('click', () => {
+        loadGraphData(true);
+      });
+      container.querySelector('#bb-graph-clear-sel')?.addEventListener('click', () => {
+        state.selectedGraphNodeId = '';
+        paint();
+      });
+      container.querySelectorAll('[data-bb-graph-node]').forEach((nodeEl) => {
+        const selectNode = () => {
+          const id = nodeEl.getAttribute('data-bb-graph-node') || '';
+          state.selectedGraphNodeId = state.selectedGraphNodeId === id ? '' : id;
+          paint();
+        };
+        nodeEl.addEventListener('click', selectNode);
+        nodeEl.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            selectNode();
+          }
+        });
+      });
+      container.querySelector('#bb-timeline-search')?.addEventListener('input', (e) => {
+        state.timelineSearch = e.target.value;
+        paint();
+      });
+    }
+
+    // Tab 7: Pronunciation Lexicon & Series Universe
+    if (state.activeTab === 'pronunciation') {
+      container.querySelectorAll('[data-pron-field]').forEach((el) => {
+        const eventName = el.type === 'checkbox' ? 'change' : 'input';
+        el.addEventListener(eventName, (e) => {
+          const idx = Number(el.getAttribute('data-pron-idx'));
+          const field = el.getAttribute('data-pron-field');
+          if (!state.pronEntries[idx] || !field) return;
+          state.pronEntries[idx][field] = el.type === 'checkbox' ? Boolean(e.target.checked) : e.target.value;
+          state.pronDirty = true;
+        });
+      });
+
+      container.querySelectorAll('[data-pron-del]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.getAttribute('data-pron-del'));
+          if (Number.isFinite(idx)) {
+            state.pronEntries.splice(idx, 1);
+            state.pronDirty = true;
+            paint();
+          }
+        });
+      });
+
+      container.querySelector('#bb-pron-add-btn')?.addEventListener('click', () => {
+        state.pronEntries.push({
+          term: '',
+          phonetic: '',
+          ipa: '',
+          source: '',
+          notes: '',
+          enabled: true,
+        });
+        state.pronDirty = true;
+        paint();
+      });
+
+      container.querySelector('#bb-pron-seed-btn')?.addEventListener('click', async () => {
+        if (!state.slug || state.pronSeeding) return;
+        state.pronSeeding = true;
+        paint();
+        try {
+          const res = await apiPost(`/api/books/${encodeURIComponent(state.slug)}/pronunciation/seed`);
+          if (isDestroyed) return;
+          const entries = Array.isArray(res?.entries) ? res.entries : [];
+          state.pronEntries = entries.map((e) => ({
+            term: safeStr(e?.term).trim(),
+            phonetic: safeStr(e?.phonetic).trim(),
+            ipa: safeStr(e?.ipa).trim(),
+            source: safeStr(e?.source).trim(),
+            notes: safeStr(e?.notes).trim(),
+            enabled: e?.enabled !== false,
+          }));
+          state.pronLoaded = true;
+          state.pronDirty = false;
+          showToast(`Auto-seeded ${state.pronEntries.length} pronunciation entry(ies) from Story Bible.`, 'success');
+        } catch (err) {
+          showToast(err?.message || 'Auto-seed failed.', 'error');
+        } finally {
+          if (!isDestroyed) {
+            state.pronSeeding = false;
+            paint();
+          }
+        }
+      });
+
+      container.querySelector('#bb-pron-save-btn')?.addEventListener('click', async () => {
+        if (!state.slug || state.pronSaving) return;
+        const cleaned = state.pronEntries
+          .map((e) => ({
+            term: safeStr(e.term).trim(),
+            phonetic: safeStr(e.phonetic).trim(),
+            ipa: safeStr(e.ipa).trim(),
+            source: safeStr(e.source).trim(),
+            notes: safeStr(e.notes).trim(),
+            enabled: e.enabled !== false,
+          }))
+          .filter((e) => e.term);
+        state.pronSaving = true;
+        paint();
+        try {
+          const res = await apiPut(`/api/books/${encodeURIComponent(state.slug)}/pronunciation`, {
+            entries: cleaned,
+          });
+          if (isDestroyed) return;
+          if (Array.isArray(res?.entries)) {
+            state.pronEntries = res.entries;
+          } else {
+            state.pronEntries = cleaned;
+          }
+          state.pronDirty = false;
+          showToast(`Saved ${state.pronEntries.length} pronunciation rule(s).`, 'success');
+        } catch (err) {
+          showToast(err?.message || 'Failed to save pronunciation lexicon.', 'error');
+        } finally {
+          if (!isDestroyed) {
+            state.pronSaving = false;
+            paint();
+          }
+        }
+      });
+
+      container.querySelector('#bb-series-name')?.addEventListener('input', (e) => {
+        state.newSeriesName = e.target.value;
+      });
+      container.querySelector('#bb-series-desc')?.addEventListener('input', (e) => {
+        state.newSeriesDesc = e.target.value;
+      });
+      container.querySelector('#bb-series-include-book')?.addEventListener('change', (e) => {
+        state.newSeriesIncludeBook = Boolean(e.target.checked);
+      });
+
+      container.querySelector('#bb-series-create-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const name = safeStr(state.newSeriesName).trim();
+        if (!name || state.seriesBusy) {
+          showToast('Enter a Series name first.', 'warning');
+          return;
+        }
+        state.seriesBusy = true;
+        paint();
+        try {
+          const payload = {
+            name,
+            description: safeStr(state.newSeriesDesc).trim(),
+            books: state.newSeriesIncludeBook && state.slug ? [state.slug] : [],
+          };
+          await apiPost('/api/series', payload);
+          state.newSeriesName = '';
+          state.newSeriesDesc = '';
+          showToast(`Created series "${name}".`, 'success');
+          state.seriesLoaded = false;
+          await loadPronunciationAndSeries(true);
+        } catch (err) {
+          showToast(err?.message || 'Failed to create series.', 'error');
+        } finally {
+          if (!isDestroyed) {
+            state.seriesBusy = false;
+            paint();
+          }
+        }
+      });
+
+      container.querySelectorAll('[data-series-sync]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const seriesId = btn.getAttribute('data-series-sync');
+          if (!seriesId || !state.slug || state.seriesBusy) return;
+          state.seriesBusy = true;
+          paint();
+          try {
+            await apiPost(`/api/series/${encodeURIComponent(seriesId)}/sync/${encodeURIComponent(state.slug)}`);
+            showToast(`Synced "${state.slug}" Story Bible into series "${seriesId}".`, 'success');
+            await loadPronunciationAndSeries(true);
+          } catch (err) {
+            showToast(err?.message || 'Series sync failed.', 'error');
+          } finally {
+            if (!isDestroyed) {
+              state.seriesBusy = false;
+              paint();
+            }
+          }
+        });
+      });
+
+      container.querySelectorAll('[data-series-apply]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const seriesId = btn.getAttribute('data-series-apply');
+          if (!seriesId || !state.slug || state.seriesBusy) return;
+          state.seriesBusy = true;
+          paint();
+          try {
+            await apiPost(`/api/series/${encodeURIComponent(seriesId)}/apply/${encodeURIComponent(state.slug)}`, {
+              overwrite: false,
+            });
+            showToast(`Applied series "${seriesId}" terms to "${state.slug}".`, 'success');
+            await loadBible(state.slug);
+          } catch (err) {
+            showToast(err?.message || 'Failed to apply series terms.', 'error');
+          } finally {
+            if (!isDestroyed) {
+              state.seriesBusy = false;
+              paint();
+            }
+          }
+        });
+      });
+
+      container.querySelectorAll('[data-series-del]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const seriesId = btn.getAttribute('data-series-del');
+          const seriesName = btn.getAttribute('data-series-name') || seriesId;
+          if (!seriesId) return;
+          openConfirmModal(
+            'Delete Series Universe',
+            `Delete series "${seriesName}" (${seriesId})? Individual books and their Story Bibles will NOT be affected.`,
+            'Delete',
+            async () => {
+              await apiDelete(`/api/series/${encodeURIComponent(seriesId)}`);
+              showToast(`Deleted series "${seriesName}".`, 'success');
+              await loadPronunciationAndSeries(true);
+            }
+          );
         });
       });
     }

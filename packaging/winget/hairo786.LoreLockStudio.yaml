@@ -1,0 +1,27 @@
+# Winget package manifest template for LoreLock Studio
+# Submit to https://github.com/microsoft/winget-pkgs after publishing a signed GitHub Release.
+PackageIdentifier: hairo786.LoreLockStudio
+PackageVersion: 1.5.0
+PackageLocale: en-US
+Publisher: LoreLock Studio
+PublisherUrl: https://github.com/hairo786/lorelock
+PackageName: LoreLock Studio
+PackageUrl: https://github.com/hairo786/lorelock
+License: PolyForm-Noncommercial-1.0.0
+LicenseUrl: https://github.com/hairo786/lorelock/blob/main/LICENSE
+ShortDescription: Local-first novel translation workstation, Story Bible editor, bilingual reader, and neural audiobook studio.
+Tags:
+  - translation
+  - epub
+  - novel
+  - audiobook
+  - ai
+  - story-bible
+InstallerType: inno
+Scope: user
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/hairo786/lorelock/releases/download/v1.5.0/LoreLockStudio-v1.5.0-Setup.exe
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+ManifestType: singleton
+ManifestVersion: 1.9.0

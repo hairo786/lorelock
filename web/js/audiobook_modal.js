@@ -21,9 +21,28 @@ const FALLBACK_BACKENDS = [
   "silent",
   "piper",
   "kokoro",
+  "qwen3_tts",
   "elevenlabs",
   "openai_compat",
 ];
+
+const QWEN3_TTS_DEFAULT_SPEC = {
+  id: "qwen3_tts",
+  label: "Qwen3-TTS Local Voice Design",
+  offline: true,
+  free: true,
+  available: true,
+  default_voice: "narrator_calm",
+  voices: [
+    "narrator_calm",
+    "narrator_dramatic",
+    "male_heroic",
+    "female_warm",
+    "elder_sage",
+    "youth_spirited",
+  ],
+  note: "Local Qwen3-TTS Voice Design server (set QWEN3_TTS_BASE_URL or install qwen-tts for custom voice cloning/design).",
+};
 
 function formatBytes(bytes) {
   const n = Number(bytes || 0);
@@ -56,9 +75,13 @@ export async function openAudiobookModal(slug, title = "") {
     // fallback defaults
   }
 
-  const backendsMap = backendsInfo?.backends || {};
-  const backendKeys = Object.keys(backendsMap).length
-    ? Object.keys(backendsMap)
+  const rawBackendsMap = backendsInfo?.backends || {};
+  const backendsMap = {
+    ...rawBackendsMap,
+    ...(rawBackendsMap.qwen3_tts ? {} : { qwen3_tts: QWEN3_TTS_DEFAULT_SPEC }),
+  };
+  const backendKeys = Object.keys(rawBackendsMap).length
+    ? [...Object.keys(rawBackendsMap), ...(rawBackendsMap.qwen3_tts ? [] : ["qwen3_tts"])]
     : FALLBACK_BACKENDS;
 
   let selectedBackend = backendKeys.find((k) => backendsMap[k]?.available && k !== "silent") || backendKeys[0] || "edge";
@@ -241,6 +264,7 @@ export async function openAudiobookModal(slug, title = "") {
                     <option value="anthropic" selected>Anthropic (Claude Haiku 5.5)</option>
                     <option value="gemini">Gemini (3.8 Flash)</option>
                     <option value="deepseek">DeepSeek (Flash)</option>
+                    <option value="openai">OpenAI (GPT-5 Mini)</option>
                     <option value="local">Local OpenAI-Compatible</option>
                   </select>
                 </div>

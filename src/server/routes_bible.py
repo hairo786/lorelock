@@ -480,3 +480,144 @@ class BibleRoutesMixin:
         )
         send_json(handler, 200, result)
 
+    def _handle_bible_glossary_tooltips(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        q = parse_query_params(handler.path)
+        raw_ch = get_query_param(q, "chapter", "1") or "1"
+        try:
+            chapter_idx = max(1, int(raw_ch))
+        except ValueError:
+            chapter_idx = 1
+        bible_path = resolve_contained_path(self.store.work_book_dir(slug), "story_bible.json")
+        if not bible_path.is_file():
+            send_json(handler, 200, {"slug": slug, "chapter": chapter_idx, "terms": []})
+            return
+        bible = json.loads(bible_path.read_text(encoding="utf-8"))
+        chapters_data = None
+        chapters_path = resolve_contained_path(self.store.work_book_dir(slug), "chapters.json")
+        if chapters_path.is_file():
+            try:
+                loaded_ch = json.loads(chapters_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_ch, list):
+                    chapters_data = loaded_ch
+            except (OSError, json.JSONDecodeError):
+                chapters_data = None
+        sb_mod = self._import_module("02_story_bible")
+        if hasattr(sb_mod, "build_spoiler_safe_tooltips"):
+            result = sb_mod.build_spoiler_safe_tooltips(
+                bible, chapter_idx, chapters=chapters_data
+            )
+        else:
+            result = {"chapter": chapter_idx, "terms": []}
+        send_json(handler, 200, {"slug": slug, **result})
+
+    def _handle_bible_graph(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        bible_path = resolve_contained_path(self.store.work_book_dir(slug), "story_bible.json")
+        if not bible_path.is_file():
+            send_json(handler, 200, {"slug": slug, "nodes": [], "edges": [], "timeline": []})
+            return
+        bible = json.loads(bible_path.read_text(encoding="utf-8"))
+        sb_mod = self._import_module("02_story_bible")
+        if hasattr(sb_mod, "build_relationship_graph"):
+            result = sb_mod.build_relationship_graph(bible)
+        else:
+            result = {"nodes": [], "edges": [], "timeline": []}
+        send_json(handler, 200, {"slug": slug, **result})
+
+    def _handle_pronunciation_get(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        pron_mod = self._import_module("pronunciation")
+        data = pron_mod.load_pronunciation_lexicon(self.store.work_book_dir(slug))
+        send_json(handler, 200, {"slug": slug, **data})
+
+    def _handle_pronunciation_put(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        payload = read_json_body(handler)
+        if not isinstance(payload, dict):
+            raise ValueError("Pronunciation payload must be a JSON object.")
+        pron_mod = self._import_module("pronunciation")
+        saved = pron_mod.save_pronunciation_lexicon(self.store.work_book_dir(slug), payload)
+        send_json(handler, 200, {"slug": slug, "saved": True, **saved})
+
+    def _handle_pronunciation_seed(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        read_json_body(handler, allow_empty=True)
+        book_dir = self.store.work_book_dir(slug)
+        bible_path = resolve_contained_path(book_dir, "story_bible.json")
+        bible = json.loads(bible_path.read_text(encoding="utf-8")) if bible_path.is_file() else {}
+        pron_mod = self._import_module("pronunciation")
+        existing = pron_mod.load_pronunciation_lexicon(book_dir)
+        seeded = pron_mod.auto_seed_pronunciation_from_bible(bible, existing=existing)
+        saved = pron_mod.save_pronunciation_lexicon(book_dir, seeded)
+        send_json(handler, 200, {"slug": slug, "seeded": True, **saved})
+
+    def _handle_series_list(
+        self, handler: BaseHTTPRequestHandler, _params: dict[str, str]
+    ) -> None:
+        tm_mod = self._import_module("series_tm")
+        items = tm_mod.list_series(self.store.work_dir)
+        send_json(handler, 200, {"series": items, "count": len(items)})
+
+    def _handle_series_upsert(
+        self, handler: BaseHTTPRequestHandler, _params: dict[str, str]
+    ) -> None:
+        payload = read_json_body(handler)
+        if not isinstance(payload, dict):
+            raise ValueError("Series payload must be a JSON object.")
+        books = payload.get("books")
+        if isinstance(books, list):
+            for b in books:
+                if str(b or "").strip():
+                    self._assert_book_access(handler, str(b).strip())
+        tm_mod = self._import_module("series_tm")
+        saved = tm_mod.upsert_series(
+            self.store.work_dir,
+            series_id=payload.get("id") or payload.get("series_id"),
+            name=str(payload.get("name") or ""),
+            description=str(payload.get("description") or ""),
+            books=[str(b) for b in books] if isinstance(books, list) else None,
+            translation_memory=payload.get("translation_memory")
+            if isinstance(payload.get("translation_memory"), list)
+            else None,
+        )
+        send_json(handler, 200, {"series": saved})
+
+    def _handle_series_delete(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        tm_mod = self._import_module("series_tm")
+        res = tm_mod.delete_series(self.store.work_dir, params["series_id"])
+        send_json(handler, 200, res)
+
+    def _handle_series_sync(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        read_json_body(handler, allow_empty=True)
+        tm_mod = self._import_module("series_tm")
+        res = tm_mod.sync_book_to_series(self.store.work_dir, params["series_id"], slug)
+        send_json(handler, 200, res)
+
+    def _handle_series_apply(
+        self, handler: BaseHTTPRequestHandler, params: dict[str, str]
+    ) -> None:
+        slug = self._assert_book_access(handler, params["slug"])
+        payload = read_json_body(handler, allow_empty=True)
+        overwrite = bool(payload.get("overwrite", False)) if isinstance(payload, dict) else False
+        tm_mod = self._import_module("series_tm")
+        res = tm_mod.apply_series_to_book(
+            self.store.work_dir, params["series_id"], slug, overwrite=overwrite
+        )
+        send_json(handler, 200, res)
+

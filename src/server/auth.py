@@ -306,6 +306,8 @@ def required_role_for_request(method: str, raw_path: str) -> str | None:
         "/api/calques",
         "/api/profiles",
         "/api/watcher",
+        "/api/demo/",
+        "/api/series",
     )
     if any(path == p or path.startswith(p) for p in editor_prefixes):
         return "editor"

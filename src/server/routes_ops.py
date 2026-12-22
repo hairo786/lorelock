@@ -1080,3 +1080,16 @@ class OpsRoutesMixin:
         t.daemon = True
         t.start()
 
+    def _handle_demo_install(
+        self, handler: BaseHTTPRequestHandler, _params: dict[str, str]
+    ) -> None:
+        read_json_body(handler, allow_empty=True)
+        target_ws = self._resolve_write_workspace(handler)
+        demo_mod = self._import_module("demo_book")
+        result = demo_mod.install_demo_book(self.root_dir, workspace_id=target_ws)
+        try:
+            self.db.sync_single_book(str(result["slug"]), self.root_dir)
+        except Exception:
+            pass
+        send_json(handler, 201, result)
+

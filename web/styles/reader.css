@@ -171,11 +171,11 @@
   border-color: var(--reader-border);
 }
 .reader-prose {
-  max-width: 70ch;
+  max-width: var(--reader-max-width, 720px);
   margin: 0 auto;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: var(--reader-font-family, Georgia, "Times New Roman", serif);
   font-size: var(--reader-font-size, 18px);
-  line-height: 1.72;
+  line-height: var(--reader-line-height, 1.75);
 }
 .reader-chapter-title {
   font-size: 1.48em;
@@ -228,7 +228,7 @@
   text-decoration: underline;
 }
 .reader-footnotes-card {
-  max-width: 70ch;
+  max-width: var(--reader-max-width, 720px);
   margin: 2rem auto 0;
   padding: 16px 18px;
   background: var(--reader-note-bg);
@@ -809,7 +809,7 @@
   margin: 28px auto 0;
   padding-top: 18px;
   border-top: 1px solid var(--reader-border);
-  max-width: 70ch;
+  max-width: var(--reader-max-width, 720px);
   font-family: system-ui, -apple-system, sans-serif;
 }
 .reader-comment-item.resolved {
@@ -878,4 +878,264 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin: 0;
+}
+
+/* ========== v1.5 Spoiler-Safe Story Bible Lore Chips & Cards ========== */
+.lore-term-chip {
+  display: inline;
+  background: transparent;
+  border: 0;
+  border-bottom: 1.5px dotted var(--accent-gold, #d4a853);
+  padding: 0 1px;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border-radius: 2px;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.lore-term-chip:hover,
+.lore-term-chip:focus-visible {
+  background: rgba(212, 168, 83, 0.18);
+  border-bottom-style: solid;
+  outline: none;
+}
+.lore-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+.lore-card-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lore-card-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  background: var(--bg-elevated, #222938);
+  border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
+  color: var(--text-secondary, #a4aec0);
+}
+.lore-card-pill-cat {
+  background: rgba(92, 156, 230, 0.16);
+  border-color: rgba(92, 156, 230, 0.4);
+  color: var(--accent-blue, #5c9ce6);
+  text-transform: capitalize;
+}
+.lore-card-pill-safe {
+  background: rgba(63, 185, 122, 0.15);
+  border-color: rgba(63, 185, 122, 0.4);
+  color: var(--status-pass, #3fb97a);
+}
+.lore-card-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--bg-input, #11151d);
+  border: 1px solid var(--border-subtle, rgba(232, 236, 244, 0.1));
+  font-size: 0.85rem;
+}
+.lore-card-label-inline {
+  color: var(--text-muted, #8b949e);
+  margin-right: 4px;
+}
+.lore-card-source {
+  font-size: 1rem;
+  color: var(--text-primary, #e8ecf4);
+}
+.lore-card-pron {
+  color: var(--accent-gold, #d4a853);
+  font-weight: 600;
+}
+.lore-card-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.lore-card-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted, #8b949e);
+}
+.lore-card-summary {
+  margin: 0;
+  color: var(--text-primary, #e8ecf4);
+}
+.lore-card-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-primary, #e8ecf4);
+  font-size: 0.86rem;
+}
+.lore-card-muted {
+  color: var(--text-muted, #8b949e);
+}
+
+/* ========== v1.5 Reader Tools Dropdown ========== */
+.reader-tools-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.reader-tools-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 240px;
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--bg-surface, #171c26);
+  border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.22));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  z-index: 45;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+.reader-tools-dropdown.open {
+  display: flex;
+}
+.reader-tools-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary, #e8ecf4);
+  font-size: 0.84rem;
+  font-weight: 500;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+.reader-tools-item:hover:not(:disabled) {
+  background: var(--bg-hover, #2a3346);
+}
+.reader-tools-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.reader-tools-divider {
+  height: 1px;
+  background: var(--border-subtle, rgba(232, 236, 244, 0.1));
+  margin: 4px 6px;
+}
+.reader-tools-section-label {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted, #8b949e);
+  padding: 4px 10px 2px;
+}
+
+/* ========== v1.5 Live Read-Along Audio Bar & Highlights ========== */
+.reader-readalong-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg-surface, #171c26);
+  border: 1px solid rgba(212, 168, 83, 0.42);
+  border-radius: 10px;
+  font-size: 0.84rem;
+}
+.reader-readalong-bar audio {
+  flex: 1 1 260px;
+  height: 36px;
+  min-width: 220px;
+}
+.reader-ral-seg {
+  cursor: pointer;
+  border-radius: 3px;
+  transition: background-color 0.15s ease;
+}
+.reader-ral-seg:hover {
+  background: rgba(92, 156, 230, 0.12);
+}
+.reader-ral-seg.reader-ral-active {
+  background: rgba(212, 168, 83, 0.28);
+  box-shadow: 0 0 0 2px rgba(212, 168, 83, 0.25);
+}
+
+/* ========== v1.5 Continuous Scroll & Offline Notice ========== */
+.reader-continuous-divider {
+  margin: 2.5rem auto 1.6rem;
+  padding: 10px 14px;
+  max-width: var(--reader-max-width, 720px);
+  border-top: 2px solid var(--reader-border);
+  border-bottom: 1px solid var(--reader-border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 0.82rem;
+  color: var(--reader-muted);
+}
+.reader-offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgba(212, 168, 83, 0.14);
+  border: 1px solid rgba(212, 168, 83, 0.4);
+  font-size: 0.84rem;
+}
+
+/* ========== v1.5 AI Literary Critic (Judge) Modal ========== */
+.reader-judge-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+}
+.reader-judge-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-input, #11151d);
+  border: 1px solid var(--border-subtle, rgba(232, 236, 244, 0.12));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.reader-judge-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  overflow: hidden;
+}
+.reader-judge-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-gold, #d4a853);
+}
+.reader-judge-suggestion {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-input, #11151d);
+  border: 1px solid var(--border-strong, rgba(232, 236, 244, 0.16));
+  font-size: 0.83rem;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
 }

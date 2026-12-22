@@ -17,6 +17,7 @@ const PROVIDER_DEFAULT_MODELS = {
   anthropic: "claude-haiku-5-5",
   gemini: "gemini-3.8-flash",
   deepseek: "deepseek-flash",
+  openai: "gpt-5-mini",
   openrouter: "google/gemini-3.8-flash",
 };
 
@@ -24,8 +25,17 @@ const PROVIDER_ANCHOR_MODELS = {
   anthropic: "claude-sonnet-5-5",
   gemini: "gemini-3.8-flash",
   deepseek: "deepseek-flash",
+  openai: "gpt-5",
   openrouter: "google/gemini-3.8-flash",
 };
+
+const PIPELINE_PROVIDER_OPTIONS = [
+  { id: "anthropic", label: "Anthropic Claude" },
+  { id: "gemini", label: "Google Gemini" },
+  { id: "deepseek", label: "DeepSeek" },
+  { id: "openai", label: "OpenAI — GPT-5 / GPT-4o" },
+  { id: "openrouter", label: "OpenRouter (All Models)" },
+];
 
 const QUALITY_MODES = [
   {
@@ -1001,10 +1011,10 @@ export async function render(container, params = {}) {
                   <div>
                     <label for="cfg-provider">AI Provider</label>
                     <select id="cfg-provider" class="select">
-                      ${["anthropic", "gemini", "deepseek", "openrouter"]
+                      ${PIPELINE_PROVIDER_OPTIONS
                         .map(
                           (p) =>
-                            `<option value="${p}" ${config.provider === p ? "selected" : ""}>${p}</option>`
+                            `<option value="${p.id}" ${config.provider === p.id ? "selected" : ""}>${escapeHtml(p.label)}</option>`
                         )
                         .join("")}
                     </select>
@@ -1088,7 +1098,7 @@ export async function render(container, params = {}) {
                         <span>Subtext &amp; Pun Scout</span>
                       </label>
                       <select id="cfg-scout-provider" class="select" aria-label="Scout Provider">
-                        ${["deepseek", "gemini", "anthropic", "openrouter"]
+                        ${["deepseek", "gemini", "anthropic", "openai", "openrouter"]
                           .map(
                             (p) =>
                               `<option value="${p}" ${
@@ -1105,7 +1115,7 @@ export async function render(container, params = {}) {
                         <span>Literary Verse Polish</span>
                       </label>
                       <select id="cfg-escalation-provider" class="select" aria-label="Escalation Provider">
-                        ${["anthropic", "gemini", "deepseek", "openrouter"]
+                        ${["anthropic", "gemini", "deepseek", "openai", "openrouter"]
                           .map(
                             (p) =>
                               `<option value="${p}" ${

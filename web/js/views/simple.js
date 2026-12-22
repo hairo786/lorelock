@@ -24,6 +24,17 @@ import {
   streamJob,
 } from "../api.js";
 import { store } from "../state.js";
+import {
+  getOfflineBook,
+  getOfflineChapter,
+  isBookOffline,
+  removeOfflineBook,
+  saveBookOffline,
+} from "../offline_store.js";
+import {
+  decorateGlossaryTermsHtml,
+  openLoreTermCardModal,
+} from "./reader/format.js";
 
 const SUPPORTED_EXTENSIONS = ".txt,.epub,.md,.zip,.docx,.html,.htm,.mhtml,.pdf,.cbz";
 const FONT_SIZE_KEY = "lorelock.simple.readerFontSize";
@@ -56,9 +67,21 @@ const SIMPLE_PROVIDERS = [
     ],
   },
   {
+    id: "openai",
+    name: "OpenAI — GPT-5 / GPT-4o",
+    hint: "High-fluency prose with GPT-5 Mini, GPT-5, or GPT-4o.",
+    models: [
+      { id: "gpt-5-mini", label: "GPT-5 Mini — Fast & Balanced" },
+      { id: "gpt-5", label: "GPT-5 — Flagship Literary" },
+      { id: "gpt-5-nano", label: "GPT-5 Nano — Ultra-Low Cost" },
+      { id: "gpt-4o", label: "GPT-4o — Classic Flagship" },
+      { id: "gpt-4o-mini", label: "GPT-4o Mini — Budget" },
+    ],
+  },
+  {
     id: "openrouter",
     name: "OpenRouter (1 Key for All Models)",
-    hint: "Use one API key for Gemini, Claude, and DeepSeek models.",
+    hint: "Use one API key for Gemini, Claude, DeepSeek, and OpenAI models.",
     models: [
       { id: "google/gemini-3.8-flash", label: "Gemini 3.8 Flash — Fast & Balanced" },
       { id: "anthropic/claude-haiku-5.5", label: "Claude Haiku 5.5 — Fast & Affordable" },
@@ -117,6 +140,7 @@ function normalizeProviders(res) {
     gemini: { configured: false, masked: "" },
     anthropic: { configured: false, masked: "" },
     deepseek: { configured: false, masked: "" },
+    openai: { configured: false, masked: "" },
     openrouter: { configured: false, masked: "" },
   };
   let defaultProvider = "gemini";
@@ -479,6 +503,7 @@ export async function openSimpleApiKeysModal(onSaved = null) {
       gemini: { configured: false, masked: "" },
       anthropic: { configured: false, masked: "" },
       deepseek: { configured: false, masked: "" },
+      openai: { configured: false, masked: "" },
       openrouter: { configured: false, masked: "" },
     },
     defaultProvider: "gemini",
@@ -907,7 +932,7 @@ export async function render(container, params = {}) {
   };
 
   if (params?.slug) {
-    await renderBookWorkspace(container, params.slug, params.subtab || "");
+    await renderBookWorkspace(container, params.slug, params.subtab || "", params);
   } else {
     await renderHome(container);
   }
@@ -923,6 +948,7 @@ export async function render(container, params = {}) {
         gemini: { configured: false, masked: "" },
         anthropic: { configured: false, masked: "" },
         deepseek: { configured: false, masked: "" },
+        openai: { configured: false, masked: "" },
         openrouter: { configured: false, masked: "" },
       },
       defaultProvider: "gemini",
@@ -935,6 +961,8 @@ export async function render(container, params = {}) {
     let pasteText = "";
     let pasteLang = "auto";
     let importing = false;
+    let installingDemo = false;
+    let showGuide = false;
     let searchQuery = "";
     let statusFilter = "all";
     let sortBy = "title";
@@ -956,13 +984,12 @@ export async function render(container, params = {}) {
     let homeFocusFlushTimer = null;
 
     const buildStatusPillHtml = (b, isTranslating) => {
-      const slugEnc = encodeURIComponent(b.slug);
       return isTranslating
         ? `<span class="sm-status-pill is-busy">Translating…</span>`
         : b.needsRepair
-        ? `<a href="#/audit/${slugEnc}" class="sm-status-pill" style="background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.4); text-decoration:none;" title="Inspect or repair issues">Needs Repair${
+        ? `<button type="button" class="sm-status-pill is-repair" data-card-repair="${escapeHtml(b.slug)}" title="Launch 1-Click Repair right inside Simple Mode">Needs Repair${
             b.criticalIssues > 0 ? ` (${formatNumber(b.criticalIssues)})` : ""
-          } ↗</a>`
+          } — 1-Click Fix</button>`
         : b.hasTranslated
         ? `<span class="sm-status-pill is-done">Translated${
             b.chaptersCount ? ` · ${formatNumber(b.chaptersCount)} ch` : ""
@@ -1007,6 +1034,14 @@ export async function render(container, params = {}) {
         const nextHtml = buildStatusPillHtml(book, activeBySlug.has(bSlug));
         if (slot.innerHTML !== nextHtml) {
           slot.innerHTML = nextHtml;
+          slot.querySelectorAll("[data-card-repair]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const targetSlug = btn.getAttribute("data-card-repair");
+              if (!targetSlug) return;
+              store.setSelectedSlug(targetSlug);
+              window.location.hash = `#/simple/book/${encodeURIComponent(targetSlug)}/translate?repair=1`;
+            });
+          });
         }
       });
     };
@@ -1055,12 +1090,24 @@ export async function render(container, params = {}) {
           );
         });
 
+      const showOnboardingChecklist = needsKey || books.length === 0 || showGuide;
+
       host.innerHTML = `
         <div class="sm-stack">
           <div class="sm-hero">
             <div>
               <h1 class="sm-hero-title">Translate &amp; Read Your Books</h1>
               <p class="sm-hero-sub">Drop in a novel file, translate it with your AI key, and read or export to EPUB.</p>
+            </div>
+            <div class="sm-hero-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="sm-install-demo-btn" ${installingDemo ? "disabled" : ""}>
+                ${installingDemo ? "Installing Sample…" : "✨ Try Sample Book (No API Key Needed)"}
+              </button>
+              ${
+                !needsKey && books.length > 0
+                  ? `<button type="button" class="btn btn-ghost btn-sm" id="sm-toggle-guide-btn">${showGuide ? "Hide Quick Guide" : "Quick Start Guide"}</button>`
+                  : ""
+              }
             </div>
           </div>
 
@@ -1069,11 +1116,59 @@ export async function render(container, params = {}) {
               ? `
                 <div class="sm-banner" id="sm-setup-banner">
                   <div class="sm-banner-text">
-                    <span class="sm-banner-title">Step 1: Add an AI API key to start translating</span>
-                    <span class="sm-banner-desc">Works with Google Gemini, Anthropic Claude, DeepSeek, or OpenRouter (1 key).</span>
+                    <span class="sm-banner-title">Step 1: Add an AI API key to start translating (or try the sample book first!)</span>
+                    <span class="sm-banner-desc">Works with OpenRouter (1 key), Google Gemini, DeepSeek, OpenAI (GPT-5/4o), or Anthropic Claude.</span>
                   </div>
                   <button type="button" class="btn btn-primary btn-sm" id="sm-banner-key-btn">Set Up API Key</button>
                 </div>
+              `
+              : ""
+          }
+
+          ${
+            showOnboardingChecklist
+              ? `
+                <section class="sm-onboarding-card" id="sm-onboarding-card">
+                  <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <strong style="font-size:14.5px;">Quick Start — 3 Easy Steps</strong>
+                    <span class="text-muted" style="font-size:12px;">Typical cost: ~$0.05–$0.80 per 100 chapters depending on model</span>
+                  </div>
+                  <div class="sm-onboarding-steps">
+                    <div class="sm-onboarding-step">
+                      <div class="sm-onboarding-step-head">
+                        <span class="sm-onboarding-num">1</span>
+                        <span>Get 1 AI Key (or Try the Sample)</span>
+                      </div>
+                      <p class="text-secondary" style="margin:0; font-size:12.5px;">
+                        Pick any provider below — keys stay encrypted locally on your PC:
+                      </p>
+                      <div class="sm-provider-links">
+                        <a class="sm-provider-link" href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer" title="~$0.10–$0.80 per 100 ch">OpenRouter ↗</a>
+                        <a class="sm-provider-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" title="Free tier / ~$0.15 per 100 ch">Google AI Studio ↗</a>
+                        <a class="sm-provider-link" href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer" title="~$0.05–$0.15 per 100 ch">DeepSeek ↗</a>
+                        <a class="sm-provider-link" href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer" title="~$0.20–$1.00 per 100 ch">OpenAI ↗</a>
+                      </div>
+                    </div>
+                    <div class="sm-onboarding-step">
+                      <div class="sm-onboarding-step-head">
+                        <span class="sm-onboarding-num">2</span>
+                        <span>Drop a Novel File or Paste Text</span>
+                      </div>
+                      <p class="text-secondary" style="margin:0; font-size:12.5px;">
+                        Upload <code>.epub</code>, <code>.txt</code>, <code>.pdf</code>, <code>.docx</code>, or <code>.zip</code>. LoreLock splits chapters and learns every character name automatically.
+                      </p>
+                    </div>
+                    <div class="sm-onboarding-step">
+                      <div class="sm-onboarding-step-head">
+                        <span class="sm-onboarding-num">3</span>
+                        <span>Read, Save Offline &amp; Export</span>
+                      </div>
+                      <p class="text-secondary" style="margin:0; font-size:12.5px;">
+                        Click highlighted names for spoiler-safe Story Bible cards, save books for offline phone reading, or export Bilingual EPUB &amp; Anki flashcards.
+                      </p>
+                    </div>
+                  </div>
+                </section>
               `
               : ""
           }
@@ -1259,7 +1354,16 @@ export async function render(container, params = {}) {
                             <div class="sm-book-footer">
                               <div class="sm-book-primary-actions">
                                 ${
-                                  b.hasTranslated
+                                  b.needsRepair
+                                    ? `
+                                      <button type="button" class="btn btn-primary btn-sm sm-btn-grow" data-card-repair="${escapeHtml(b.slug)}">1-Click Repair</button>
+                                      ${
+                                        b.hasTranslated
+                                          ? `<a class="btn btn-secondary btn-sm" href="#/simple/book/${slugEnc}/read">Read</a>`
+                                          : ""
+                                      }
+                                    `
+                                    : b.hasTranslated
                                     ? `
                                       <a class="btn btn-primary btn-sm sm-btn-grow" href="#/simple/book/${slugEnc}/read">${
                                         savedCh > 1 ? `Continue · Ch ${formatNumber(savedCh)}` : "Read"
@@ -1320,6 +1424,40 @@ export async function render(container, params = {}) {
         openSimpleApiKeysModal((next) => {
           provData = next;
           paint();
+        });
+      });
+
+      host.querySelector("#sm-toggle-guide-btn")?.addEventListener("click", () => {
+        showGuide = !showGuide;
+        paint();
+      });
+
+      host.querySelector("#sm-install-demo-btn")?.addEventListener("click", async () => {
+        if (installingDemo) return;
+        installingDemo = true;
+        paint();
+        try {
+          const res = await apiPost("/api/demo/install");
+          const demoSlug = String(res?.slug || "demo_azure_spire");
+          store.setSelectedSlug(demoSlug);
+          await store.refreshDashboard().catch(() => {});
+          showToast(`Installed "${res?.title || "Sample Book"}" — opening Reader!`, "success");
+          if (!disposed) {
+            window.location.hash = `#/simple/book/${encodeURIComponent(demoSlug)}/read`;
+          }
+        } catch (err) {
+          showToast(err?.message || "Could not install sample book.", "error");
+          installingDemo = false;
+          if (!disposed) paint();
+        }
+      });
+
+      host.querySelectorAll("[data-card-repair]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const targetSlug = btn.getAttribute("data-card-repair");
+          if (!targetSlug) return;
+          store.setSelectedSlug(targetSlug);
+          window.location.hash = `#/simple/book/${encodeURIComponent(targetSlug)}/translate?repair=1`;
         });
       });
 
@@ -1593,7 +1731,7 @@ export async function render(container, params = {}) {
   // =========================================================================
   // BOOK WORKSPACE: Translate & Export | Read | Names & Glossary
   // =========================================================================
-  async function renderBookWorkspace(host, slug, requestedSubtab) {
+  async function renderBookWorkspace(host, slug, requestedSubtab, routeParams = {}) {
     host.innerHTML = `<div class="card" style="padding:24px; text-align:center;">Loading book…</div>`;
 
     let bookDetail = null;
@@ -1602,6 +1740,7 @@ export async function render(container, params = {}) {
         gemini: { configured: false, masked: "" },
         anthropic: { configured: false, masked: "" },
         deepseek: { configured: false, masked: "" },
+        openai: { configured: false, masked: "" },
         openrouter: { configured: false, masked: "" },
       },
       defaultProvider: "gemini",
@@ -1704,14 +1843,16 @@ export async function render(container, params = {}) {
     } else if (activeTab === "glossary") {
       await renderGlossaryTab(bodyEl, slug, bookDetail, provData);
     } else {
-      await renderTranslateTab(bodyEl, slug, bookDetail, provData);
+      await renderTranslateTab(bodyEl, slug, bookDetail, provData, {
+        autoRepair: String(routeParams?.repair || "") === "1",
+      });
     }
   }
 
   // =========================================================================
   // SUBTAB 1: Translate & Export
   // =========================================================================
-  async function renderTranslateTab(bodyEl, slug, bookDetail, provData) {
+  async function renderTranslateTab(bodyEl, slug, bookDetail, provData, opts = {}) {
     let selectedProvider = provData.defaultProvider || "gemini";
     let selectedModel =
       SIMPLE_PROVIDERS.find((p) => p.id === selectedProvider)?.models[0]?.id || "gemini-3.8-flash";
@@ -1737,6 +1878,12 @@ export async function render(container, params = {}) {
         bookDetail.artifacts?.has_translated ||
         String(bookDetail.status || "").toUpperCase() === "COMPLETED" ||
         Number(bookDetail.english_words || 0) > 0
+    );
+    const bookNeedsRepair = Boolean(
+      String(bookDetail?.status || "").toUpperCase() === "FAILED" ||
+        String(bookDetail?.audit?.status || "").toUpperCase() === "FAIL" ||
+        Number(bookDetail?.audit?.critical_issues || 0) > 0 ||
+        Number(bookDetail?.flagged_count || 0) > 0
     );
 
     const existingJob = (store.getState().jobs || []).find(
@@ -2103,6 +2250,22 @@ export async function render(container, params = {}) {
               }
             </button>
 
+            ${
+              bookHasTranslated || bookNeedsRepair || opts?.autoRepair
+                ? `
+                  <button
+                    type="button"
+                    class="btn ${bookNeedsRepair || opts?.autoRepair ? "btn-primary" : "btn-secondary"} btn-sm"
+                    id="sm-start-repair-btn"
+                    style="width:100%; justify-content:center;"
+                    ${isRunning ? "disabled" : ""}
+                  >
+                    🔧 1-Click Repair Flagged Chapters
+                  </button>
+                `
+                : ""
+            }
+
             <div id="sm-progress-wrap"></div>
 
             ${
@@ -2119,6 +2282,8 @@ export async function render(container, params = {}) {
                     <div class="sm-download-row">
                       <button type="button" class="btn btn-secondary btn-sm" id="sm-change-cover-btn">Change Cover / First Page</button>
                       <button type="button" class="btn btn-secondary btn-sm" data-sm-dl="epub">Download EPUB</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="sm-dl-bilingual-epub">Bilingual EPUB</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="sm-dl-anki">Anki Flashcards (.tsv)</button>
                       <button type="button" class="btn btn-secondary btn-sm" data-sm-dl="html">Download HTML</button>
                       <button type="button" class="btn btn-secondary btn-sm" data-sm-dl="bilingual_html">Bilingual HTML</button>
                     </div>
@@ -2219,6 +2384,47 @@ export async function render(container, params = {}) {
         }
       });
 
+      const launchRepairJob = async () => {
+        if (!provData.providers[selectedProvider]?.configured) {
+          showToast(`Please add your ${selectedProvider} API key first.`, "warning");
+          openSimpleApiKeysModal((next) => {
+            provData = next;
+            paint();
+          });
+          return;
+        }
+        try {
+          jobLogs = [];
+          currentStep = 3;
+          const repairPayload = {
+            type: "repair",
+            slug,
+            provider: selectedProvider,
+            model: selectedModel,
+            target_lang: targetLang,
+            repair_critical: true,
+            workers: 4,
+          };
+          const parsedCap = Number(maxCostUsd);
+          if (maxCostUsd && Number.isFinite(parsedCap) && parsedCap > 0) {
+            repairPayload.max_cost = parsedCap;
+          }
+          const res = await apiPost("/api/jobs", repairPayload);
+          const jobId = res?.id || res?.job_id || res?.job?.id;
+          if (!jobId) {
+            showToast("Repair job started.", "success");
+            return;
+          }
+          attachToJob(jobId);
+        } catch (err) {
+          currentStep = 0;
+          showToast(err?.message || "Could not start repair job.", "error");
+          paint();
+        }
+      };
+
+      bodyEl.querySelector("#sm-start-repair-btn")?.addEventListener("click", launchRepairJob);
+
       bodyEl.querySelector("#sm-open-book-folder-btn")?.addEventListener("click", () => {
         openLocalFolder({ slug });
       });
@@ -2229,6 +2435,22 @@ export async function render(container, params = {}) {
           en_title: bookDetail?.en_title || meta.en_title || slug,
           author: bookDetail?.author || meta.author || "Unknown",
         });
+      });
+
+      bodyEl.querySelector("#sm-dl-bilingual-epub")?.addEventListener("click", () => {
+        triggerFileDownload(
+          `/api/books/${encodeURIComponent(slug)}/export/bilingual-epub?mode=interleaved&ruby=1&tooltips=1`,
+          `${slug}_bilingual.epub`
+        );
+        showToast("Downloading Bilingual EPUB…", "success");
+      });
+
+      bodyEl.querySelector("#sm-dl-anki")?.addEventListener("click", () => {
+        triggerFileDownload(
+          `/api/books/${encodeURIComponent(slug)}/export/anki`,
+          `${slug}_anki.tsv`
+        );
+        showToast("Downloading Anki Flashcards (.tsv)…", "success");
       });
 
       bodyEl.querySelectorAll("[data-sm-dl]").forEach((btn) => {
@@ -2244,6 +2466,17 @@ export async function render(container, params = {}) {
     loadBoilerplate();
     if (existingJob?.id) {
       attachToJob(existingJob.id);
+    } else if (opts?.autoRepair) {
+      // Clear query param cleanly so reloads do not auto-retrigger
+      const cleanHash = `#/simple/book/${encodeURIComponent(slug)}/translate`;
+      if (window.location.hash !== cleanHash) {
+        window.history.replaceState(null, "", cleanHash);
+      }
+      if (provData.providers[selectedProvider]?.configured) {
+        bodyEl.querySelector("#sm-start-repair-btn")?.click();
+      } else {
+        showToast("Add an AI API key to run 1-Click Repair.", "info");
+      }
     }
   }
 
@@ -2255,6 +2488,14 @@ export async function render(container, params = {}) {
 
     let chapters = [];
     let totalChapters = 0;
+    let readingFromOffline = false;
+    let isOfflineCached = await isBookOffline(slug).catch(() => false);
+    let offlineSaving = false;
+    const chapterCache = new Map();
+    const SIMPLE_CACHE_MAX = 15;
+    const tooltipCache = new Map();
+    let glossaryTerms = [];
+
     try {
       const pageSize = 2000;
       const firstPage = await apiGet(`/api/books/${encodeURIComponent(slug)}/chapters?page=1&page_size=${pageSize}`);
@@ -2293,7 +2534,18 @@ export async function render(container, params = {}) {
           .catch(() => {});
       }
     } catch {
-      chapters = [];
+      const offlineBook = await getOfflineBook(slug).catch(() => null);
+      if (offlineBook && Array.isArray(offlineBook.chapters) && offlineBook.chapters.length > 0) {
+        chapters = offlineBook.chapters;
+        totalChapters = chapters.length;
+        readingFromOffline = true;
+        isOfflineCached = true;
+        for (const ch of chapters) {
+          chapterCache.set(Number(ch.index), ch);
+        }
+      } else {
+        chapters = [];
+      }
     }
 
     if (disposed) return;
@@ -2309,10 +2561,57 @@ export async function render(container, params = {}) {
       return;
     }
 
+    let bookmarks = [];
+    const loadBookmarks = async () => {
+      try {
+        const libRes = await apiGet("/api/library");
+        if (disposed) return;
+        const entries = Array.isArray(libRes?.books)
+          ? libRes.books
+          : Array.isArray(libRes)
+          ? libRes
+          : libRes?.books && typeof libRes.books === "object"
+          ? Object.entries(libRes.books).map(([k, v]) => ({ slug: k, ...(v || {}) }))
+          : [];
+        const match = entries.find((e) => e?.slug === slug);
+        const rawBms = Array.isArray(match?.bookmarks) ? match.bookmarks : [];
+        bookmarks = rawBms.map((b, i) =>
+          typeof b === "number" || typeof b === "string"
+            ? { id: String(b), chapter_index: Number(b) }
+            : {
+                id: String(b?.id ?? b?.bookmark_id ?? b?.chapter_index ?? i),
+                chapter_index: Number(b?.chapter_index ?? b?.chapter ?? b?.index ?? 0),
+              }
+        );
+      } catch {
+        // ignore offline library error
+      }
+    };
+
     let currentIndex = Number(chapters[0].index);
     try {
       const hasMorePages = totalChapters > chapters.length;
       const savedLocal = Number(window.localStorage.getItem(`lorelock.simple.ch.${slug}`));
+      const libRes = await apiGet("/api/library").catch(() => null);
+      if (disposed) return;
+      const entries = Array.isArray(libRes?.books)
+        ? libRes.books
+        : Array.isArray(libRes)
+        ? libRes
+        : libRes?.books && typeof libRes.books === "object"
+        ? Object.entries(libRes.books).map(([k, v]) => ({ slug: k, ...(v || {}) }))
+        : [];
+      const match = entries.find((e) => e?.slug === slug);
+      const rawBms = Array.isArray(match?.bookmarks) ? match.bookmarks : [];
+      bookmarks = rawBms.map((b, i) =>
+        typeof b === "number" || typeof b === "string"
+          ? { id: String(b), chapter_index: Number(b) }
+          : {
+              id: String(b?.id ?? b?.bookmark_id ?? b?.chapter_index ?? i),
+              chapter_index: Number(b?.chapter_index ?? b?.chapter ?? b?.index ?? 0),
+            }
+      );
+
       if (
         Number.isFinite(savedLocal) &&
         savedLocal >= 1 &&
@@ -2320,9 +2619,6 @@ export async function render(container, params = {}) {
       ) {
         currentIndex = savedLocal;
       } else {
-        const libRes = await apiGet("/api/library").catch(() => null);
-        const entries = Array.isArray(libRes?.books) ? libRes.books : Array.isArray(libRes) ? libRes : [];
-        const match = entries.find((e) => e?.slug === slug);
         const libCh = Number(match?.current_chapter);
         if (
           Number.isFinite(libCh) &&
@@ -2337,15 +2633,74 @@ export async function render(container, params = {}) {
     }
     if (disposed) return;
 
+    const ttsSupported =
+      typeof window !== "undefined" &&
+      "speechSynthesis" in window &&
+      typeof window.SpeechSynthesisUtterance === "function";
+
     let sideBySide = false;
     let editMode = false;
     let fontSize = readReaderFontSize();
     let chapterData = null;
     let draftText = "";
     let saving = false;
+    let ttsSpeaking = false;
     let chapterReqSeq = 0;
-    const chapterCache = new Map();
-    const SIMPLE_CACHE_MAX = 15;
+
+    const stopSimpleTts = () => {
+      ttsSpeaking = false;
+      if (ttsSupported) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // ignore
+        }
+      }
+      const ttsBtn = bodyEl.querySelector("#sm-tts-btn");
+      if (ttsBtn) {
+        ttsBtn.textContent = "🔊 Read Aloud";
+        ttsBtn.classList.remove("btn-primary");
+        ttsBtn.classList.add("btn-secondary");
+      }
+    };
+
+    const toggleSimpleTts = () => {
+      if (!ttsSupported) return;
+      if (ttsSpeaking) {
+        stopSimpleTts();
+        return;
+      }
+      const rawText = String(chapterData?.translation || "")
+        .replace(/^#+\s*/gm, "")
+        .replace(/\*\*(.*?)\*\*/g, "$1")
+        .replace(/\*(.*?)\*/g, "$1")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!rawText) {
+        showToast("Nothing to read aloud in this chapter.", "info");
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new window.SpeechSynthesisUtterance(rawText);
+        utter.onend = () => {
+          if (!disposed) stopSimpleTts();
+        };
+        utter.onerror = () => {
+          if (!disposed) stopSimpleTts();
+        };
+        ttsSpeaking = true;
+        window.speechSynthesis.speak(utter);
+        const ttsBtn = bodyEl.querySelector("#sm-tts-btn");
+        if (ttsBtn) {
+          ttsBtn.textContent = "⏹ Stop Audio";
+          ttsBtn.classList.remove("btn-secondary");
+          ttsBtn.classList.add("btn-primary");
+        }
+      } catch {
+        stopSimpleTts();
+      }
+    };
 
     const isRtlTarget = () => {
       const rawLang =
@@ -2378,11 +2733,125 @@ export async function render(container, params = {}) {
         .catch(() => {});
     };
 
+    const loadTooltipsForChapter = async (targetIdx, reqSeq) => {
+      if (tooltipCache.has(targetIdx)) {
+        glossaryTerms = tooltipCache.get(targetIdx) || [];
+        return;
+      }
+      try {
+        const res = await apiGet(
+          `/api/books/${encodeURIComponent(slug)}/bible/glossary-tooltips?chapter=${encodeURIComponent(targetIdx)}`
+        );
+        if (disposed || reqSeq !== chapterReqSeq) return;
+        const terms = Array.isArray(res?.terms) ? res.terms : [];
+        tooltipCache.set(targetIdx, terms);
+        glossaryTerms = terms;
+        if (terms.length > 0 && !editMode) {
+          paint();
+        }
+      } catch {
+        if (!disposed && reqSeq === chapterReqSeq) {
+          glossaryTerms = [];
+        }
+      }
+    };
+
+    const getChapterNavBounds = () => {
+      let prevIdx = chapterData?.prev_index;
+      let nextIdx = chapterData?.next_index;
+      if ((prevIdx === undefined || prevIdx === null) && chapters.length > 0) {
+        const pos = chapters.findIndex((c) => Number(c.index) === Number(currentIndex));
+        if (pos > 0) prevIdx = Number(chapters[pos - 1].index);
+      }
+      if ((nextIdx === undefined || nextIdx === null) && chapters.length > 0) {
+        const pos = chapters.findIndex((c) => Number(c.index) === Number(currentIndex));
+        if (pos >= 0 && pos < chapters.length - 1) nextIdx = Number(chapters[pos + 1].index);
+      }
+      return { prevIdx, nextIdx };
+    };
+
+    const toggleBookmark = async () => {
+      const existing = bookmarks.find((b) => Number(b.chapter_index) === Number(currentIndex));
+      try {
+        if (existing && existing.id) {
+          await apiDelete(
+            `/api/library/${encodeURIComponent(slug)}/bookmarks/${encodeURIComponent(existing.id)}`
+          );
+          await loadBookmarks();
+          showToast(`Removed bookmark for Chapter ${currentIndex}.`, "info");
+        } else {
+          await apiPost(`/api/library/${encodeURIComponent(slug)}/bookmarks`, {
+            chapter_index: Number(currentIndex),
+            label: `Chapter ${currentIndex}`,
+          });
+          await loadBookmarks();
+          showToast(`Bookmarked Chapter ${currentIndex}.`, "success");
+        }
+        if (!disposed) paint();
+      } catch (err) {
+        showToast(err?.message || "Could not update bookmark.", "error");
+      }
+    };
+
+    const toggleOfflineSave = async () => {
+      if (offlineSaving) return;
+      if (isOfflineCached) {
+        const removed = await removeOfflineBook(slug);
+        if (removed) {
+          isOfflineCached = false;
+          showToast("Removed offline copy from this device.", "info");
+          if (!disposed) paint();
+        }
+        return;
+      }
+
+      offlineSaving = true;
+      paint();
+      showToast("Saving chapters for offline reading…", "info");
+      try {
+        const slugEnc = encodeURIComponent(slug);
+        const fullChapters = [];
+        const BATCH_SIZE = 6;
+        for (let i = 0; i < chapters.length; i += BATCH_SIZE) {
+          if (disposed) return;
+          const batch = chapters.slice(i, i + BATCH_SIZE);
+          const loaded = await Promise.all(
+            batch.map(async (c) => {
+              const idx = Number(c.index);
+              const cached = chapterCache.get(idx);
+              if (cached && cached.translation) return { ...c, ...cached };
+              try {
+                const fetched = await apiGet(`/api/books/${slugEnc}/chapters/${idx}`);
+                return { ...c, ...(fetched || {}) };
+              } catch {
+                return c;
+              }
+            })
+          );
+          fullChapters.push(...loaded);
+        }
+        const res = await saveBookOffline(slug, bookDetail || { slug }, fullChapters);
+        if (res?.ok) {
+          isOfflineCached = true;
+          showToast(`Saved ${formatNumber(res.chapters_saved)} chapter(s) offline.`, "success");
+        } else {
+          showToast("Offline storage is not available in this browser.", "warning");
+        }
+      } catch (err) {
+        showToast(err?.message || "Failed to save offline.", "error");
+      } finally {
+        offlineSaving = false;
+        if (!disposed) paint();
+      }
+    };
+
     const loadChapter = async (idx, { forceReload = false } = {}) => {
+      stopSimpleTts();
       const reqSeq = ++chapterReqSeq;
       const targetIdx = Number(idx);
       currentIndex = targetIdx;
       editMode = false;
+      glossaryTerms = tooltipCache.get(targetIdx) || [];
       try {
         window.localStorage.setItem(`lorelock.simple.ch.${slug}`, String(targetIdx));
       } catch {
@@ -2391,6 +2860,8 @@ export async function render(container, params = {}) {
       apiPut(`/api/library/${encodeURIComponent(slug)}`, { current_chapter: targetIdx }).catch(
         () => {}
       );
+
+      loadTooltipsForChapter(targetIdx, reqSeq);
 
       const cached = !forceReload ? chapterCache.get(targetIdx) : null;
       if (cached) {
@@ -2412,15 +2883,22 @@ export async function render(container, params = {}) {
         );
         if (disposed || reqSeq !== chapterReqSeq) return;
         chapterData = fetched;
+        readingFromOffline = false;
         if (chapterData) putChapterCache(targetIdx, chapterData);
       } catch (err) {
         if (disposed || reqSeq !== chapterReqSeq) return;
-        chapterData = {
-          index: targetIdx,
-          translation: "",
-          raw_text: "",
-          error: err?.message || "Could not load chapter.",
-        };
+        const offlineCh = await getOfflineChapter(slug, targetIdx).catch(() => null);
+        if (offlineCh) {
+          chapterData = offlineCh;
+          readingFromOffline = true;
+        } else {
+          chapterData = {
+            index: targetIdx,
+            translation: "",
+            raw_text: "",
+            error: err?.message || "Could not load chapter.",
+          };
+        }
       }
       if (!disposed && reqSeq === chapterReqSeq) {
         paint();
@@ -2430,20 +2908,29 @@ export async function render(container, params = {}) {
 
     const paint = () => {
       if (disposed) return;
-      const prevIdx = chapterData?.prev_index;
-      const nextIdx = chapterData?.next_index;
+      const { prevIdx, nextIdx } = getChapterNavBounds();
       const trText = String(chapterData?.translation || "");
       const rawText = String(chapterData?.raw_text || "");
       const rtl = isRtlTarget();
       const rtlAttrs = rtl ? ' dir="rtl" style="direction:rtl; text-align:right;"' : "";
+      const isBookmarked = bookmarks.some((b) => Number(b.chapter_index) === Number(currentIndex));
+      const renderedTranslationHtml =
+        glossaryTerms.length > 0
+          ? decorateGlossaryTermsHtml(renderParagraphsHtml(trText), glossaryTerms)
+          : renderParagraphsHtml(trText);
 
       bodyEl.innerHTML = `
         <div class="sm-stack" style="gap:14px;">
+          ${
+            readingFromOffline
+              ? `<div class="sm-offline-notice" role="status"><strong>Offline Mode:</strong> Reading locally cached chapters from this device.</div>`
+              : ""
+          }
           <div class="sm-reader-toolbar">
             <div class="sm-reader-nav">
               <button type="button" class="btn btn-secondary btn-sm" id="sm-ch-prev" ${
                 prevIdx === null || prevIdx === undefined ? "disabled" : ""
-              }>◀ Prev</button>
+              } title="Previous chapter (Left Arrow)">◀ Prev</button>
               <select id="sm-ch-select" class="select sm-reader-select" aria-label="Choose chapter">
                 ${chapters
                   .map((c) => {
@@ -2461,12 +2948,29 @@ export async function render(container, params = {}) {
               </select>
               <button type="button" class="btn btn-secondary btn-sm" id="sm-ch-next" ${
                 nextIdx === null || nextIdx === undefined ? "disabled" : ""
-              }>Next ▶</button>
+              } title="Next chapter (Right Arrow)">Next ▶</button>
             </div>
 
             <div class="sm-reader-tools">
               <button type="button" class="btn btn-secondary btn-sm" id="sm-font-dec" title="Smaller text">A-</button>
               <button type="button" class="btn btn-secondary btn-sm" id="sm-font-inc" title="Larger text">A+</button>
+              ${
+                ttsSupported
+                  ? `<button type="button" class="btn btn-sm ${ttsSpeaking ? "btn-primary" : "btn-secondary"}" id="sm-tts-btn" title="Listen to this chapter aloud">${
+                      ttsSpeaking ? "⏹ Stop Audio" : "🔊 Read Aloud"
+                    }</button>`
+                  : ""
+              }
+              <button type="button" class="btn btn-sm ${isBookmarked ? "btn-primary" : "btn-secondary"}" id="sm-bookmark-btn" title="${
+                isBookmarked ? "Remove bookmark" : "Bookmark this chapter"
+              }">
+                ${isBookmarked ? "★ Bookmarked" : "☆ Bookmark"}
+              </button>
+              <button type="button" class="btn btn-sm ${isOfflineCached ? "btn-primary" : "btn-secondary"}" id="sm-offline-btn" ${
+                offlineSaving ? "disabled" : ""
+              } title="Save or remove book for offline mobile reading">
+                ${offlineSaving ? "Saving…" : isOfflineCached ? "✓ Offline" : "⬇ Offline"}
+              </button>
               <button type="button" class="btn btn-sm ${sideBySide ? "btn-primary" : "btn-secondary"}" id="sm-split-toggle">
                 Side-by-Side
               </button>
@@ -2506,13 +3010,13 @@ export async function render(container, params = {}) {
                     </div>
                     <div class="sm-reader-pane"${rtlAttrs}>
                       <div class="sm-reader-pane-label">Translation</div>
-                      ${renderParagraphsHtml(trText)}
+                      ${renderedTranslationHtml}
                     </div>
                   </div>
                 `
                 : `
                   <article class="sm-reader-single"${rtlAttrs}>
-                    ${renderParagraphsHtml(trText)}
+                    ${renderedTranslationHtml}
                   </article>
                 `
             }
@@ -2541,6 +3045,19 @@ export async function render(container, params = {}) {
         paint();
       });
 
+      bodyEl.querySelector("#sm-tts-btn")?.addEventListener("click", toggleSimpleTts);
+      bodyEl.querySelector("#sm-bookmark-btn")?.addEventListener("click", toggleBookmark);
+      bodyEl.querySelector("#sm-offline-btn")?.addEventListener("click", toggleOfflineSave);
+
+      bodyEl.querySelectorAll(".lore-term-chip").forEach((chip) => {
+        chip.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const idx = Number(chip.getAttribute("data-lore-term-idx"));
+          const termObj = Number.isFinite(idx) ? glossaryTerms[idx] : null;
+          if (termObj) openLoreTermCardModal(termObj, currentIndex);
+        });
+      });
+
       bodyEl.querySelector("#sm-split-toggle")?.addEventListener("click", () => {
         sideBySide = !sideBySide;
         editMode = false;
@@ -2548,6 +3065,7 @@ export async function render(container, params = {}) {
       });
 
       bodyEl.querySelector("#sm-edit-toggle")?.addEventListener("click", () => {
+        stopSimpleTts();
         editMode = !editMode;
         if (editMode) draftText = trText;
         paint();
@@ -2582,6 +3100,33 @@ export async function render(container, params = {}) {
           if (!disposed) paint();
         }
       });
+    };
+
+    const onSimpleReadKeyDown = (e) => {
+      if (editMode || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const modalRoot = document.getElementById("modal-root");
+      if (modalRoot && !modalRoot.classList.contains("hidden")) return;
+      const active = document.activeElement;
+      const tag = active?.tagName ? active.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active?.isContentEditable) {
+        return;
+      }
+      const { prevIdx, nextIdx } = getChapterNavBounds();
+      if (e.key === "ArrowLeft" && prevIdx !== null && prevIdx !== undefined) {
+        e.preventDefault();
+        loadChapter(prevIdx);
+      } else if (e.key === "ArrowRight" && nextIdx !== null && nextIdx !== undefined) {
+        e.preventDefault();
+        loadChapter(nextIdx);
+      }
+    };
+
+    window.addEventListener("keydown", onSimpleReadKeyDown);
+    const prevCleanup = extraCleanup;
+    extraCleanup = () => {
+      stopSimpleTts();
+      window.removeEventListener("keydown", onSimpleReadKeyDown);
+      if (typeof prevCleanup === "function") prevCleanup();
     };
 
     await loadChapter(currentIndex);

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 1.4.0)"
+        description: "Release version without leading v (e.g. 1.5.0)"
         required: true
-        default: "1.4.0"
+        default: "1.5.0"
 
 permissions:
   contents: write
@@ -56,6 +56,32 @@ jobs:
         run: |
           $py = (Get-Command python).Source
           powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "${{ steps.meta.outputs.version }}" -PythonExe "$py"
+
+      - name: Sign binaries with Azure Trusted Signing (when configured)
+        if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
+        uses: azure/trusted-signing-action@v0.5.1
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+          files-folder: dist/LoreLockStudio
+          files-folder-filter: exe,dll
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Build Inno Setup Windows Installer (when ISCC available)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($iscc) {
+            & $iscc.Source "/DMyAppVersion=${{ steps.meta.outputs.version }}" scripts/LoreLockStudio.iss
+          } else {
+            Write-Host "Inno Setup (iscc) not present on runner; skipping optional Setup.exe."
+          }
 
       - name: Verify release artifacts
         shell: pwsh

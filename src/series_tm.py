@@ -1,0 +1,383 @@
+"""Series / Universe Shared Story Bible & Translation Memory (TM) across multi-book sequels."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from server.store import (
+    atomic_write_json,
+    resolve_contained_path,
+    validate_slug,
+)
+
+SERIES_DIRNAME = "_series"
+SERIES_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SERIES_LOCK = threading.RLock()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_series_id(series_id: str) -> str:
+    cleaned = str(series_id or "").strip().lower()
+    if not cleaned or not SERIES_ID_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid series_id {series_id!r}. Use lowercase letters, digits, '-' or '_'."
+        )
+    return cleaned
+
+
+def _series_dir(work_dir: Path) -> Path:
+    return resolve_contained_path(Path(work_dir).resolve(), SERIES_DIRNAME)
+
+
+def _series_path(work_dir: Path, series_id: str) -> Path:
+    valid = validate_series_id(series_id)
+    return resolve_contained_path(_series_dir(work_dir), f"{valid}.json")
+
+
+def _empty_series_doc(series_id: str, name: str = "", description: str = "") -> dict[str, Any]:
+    now = _utc_now_iso()
+    return {
+        "version": 1,
+        "id": series_id,
+        "name": (name or "").strip() or series_id,
+        "description": (description or "").strip(),
+        "books": [],
+        "shared_glossary": {
+            "characters": [],
+            "hierarchies": [],
+            "lore_entries": [],
+            "relationships": [],
+        },
+        "translation_memory": [],
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def list_series(work_dir: Path | str) -> list[dict[str, Any]]:
+    """List all Series / Universe TM definitions under `work/_series/`."""
+    sdir = _series_dir(Path(work_dir))
+    if not sdir.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    with _SERIES_LOCK:
+        for path in sorted(sdir.glob("*.json")):
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(doc, dict) or not doc.get("id"):
+                continue
+            sg = doc.get("shared_glossary") if isinstance(doc.get("shared_glossary"), dict) else {}
+            out.append(
+                {
+                    "id": str(doc["id"]),
+                    "name": str(doc.get("name") or doc["id"]),
+                    "description": str(doc.get("description") or ""),
+                    "books": [str(b) for b in (doc.get("books") or []) if str(b).strip()],
+                    "character_count": len(sg.get("characters") or []),
+                    "lore_count": len(sg.get("lore_entries") or []),
+                    "tm_count": len(doc.get("translation_memory") or []),
+                    "updated_at": str(doc.get("updated_at") or ""),
+                }
+            )
+    return out
+
+
+def get_series(work_dir: Path | str, series_id: str) -> dict[str, Any]:
+    """Load one Series TM document by ID."""
+    path = _series_path(Path(work_dir), series_id)
+    with _SERIES_LOCK:
+        if not path.is_file():
+            raise FileNotFoundError(f"Series {series_id!r} not found.")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError(f"Series file corrupted: {series_id!r}")
+        return doc
+
+
+def upsert_series(
+    work_dir: Path | str,
+    *,
+    series_id: str | None = None,
+    name: str = "",
+    description: str = "",
+    books: list[str] | None = None,
+    translation_memory: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Create or update a Series / Universe Translation Memory."""
+    wd = Path(work_dir).resolve()
+    seed = (series_id or "").strip().lower()
+    if not seed:
+        derived = re.sub(r"[^a-z0-9]+", "_", (name or "series").strip().lower()).strip("_")[:48]
+        seed = derived if derived and derived[0].isalnum() else "series_1"
+    valid_id = validate_series_id(seed)
+    path = _series_path(wd, valid_id)
+
+    with _SERIES_LOCK:
+        if path.is_file():
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                doc = _empty_series_doc(valid_id, name, description)
+        else:
+            doc = _empty_series_doc(valid_id, name, description)
+
+        if name and str(name).strip():
+            doc["name"] = str(name).strip()
+        if description is not None:
+            doc["description"] = str(description).strip()
+        if books is not None:
+            cleaned_books: list[str] = []
+            for raw_slug in books:
+                s = validate_slug(str(raw_slug).strip())
+                if s not in cleaned_books:
+                    cleaned_books.append(s)
+            doc["books"] = cleaned_books
+        if translation_memory is not None:
+            cleaned_tm: list[dict[str, str]] = []
+            seen_src: set[str] = set()
+            for item in translation_memory:
+                if not isinstance(item, dict):
+                    continue
+                src = str(item.get("source") or "").strip()
+                tgt = str(item.get("target") or "").strip()
+                if not src or not tgt or src in seen_src:
+                    continue
+                seen_src.add(src)
+                cleaned_tm.append(
+                    {
+                        "source": src,
+                        "target": tgt,
+                        "notes": str(item.get("notes") or "").strip(),
+                    }
+                )
+            doc["translation_memory"] = cleaned_tm
+
+        doc["updated_at"] = _utc_now_iso()
+        atomic_write_json(path, doc, backup=False)
+        return doc
+
+
+def delete_series(work_dir: Path | str, series_id: str) -> dict[str, str]:
+    """Delete a Series TM definition."""
+    path = _series_path(Path(work_dir), series_id)
+    with _SERIES_LOCK:
+        if not path.is_file():
+            raise FileNotFoundError(f"Series {series_id!r} not found.")
+        path.unlink()
+    return {"deleted": validate_series_id(series_id)}
+
+
+def sync_book_to_series(
+    work_dir: Path | str,
+    series_id: str,
+    slug: str,
+) -> dict[str, Any]:
+    """Merge a book's Story Bible characters, hierarchies, lore, and relationships into the Series TM."""
+    wd = Path(work_dir).resolve()
+    valid_slug = validate_slug(slug)
+    valid_series = validate_series_id(series_id)
+    bible_path = resolve_contained_path(wd, valid_slug, "story_bible.json")
+    if not bible_path.is_file():
+        raise FileNotFoundError(f"Story Bible not found for book {valid_slug!r}.")
+    bible = json.loads(bible_path.read_text(encoding="utf-8"))
+
+    with _SERIES_LOCK:
+        doc = get_series(wd, valid_series)
+        books = list(doc.get("books") or [])
+        if valid_slug not in books:
+            books.append(valid_slug)
+        doc["books"] = books
+
+        sg = doc.setdefault(
+            "shared_glossary",
+            {"characters": [], "hierarchies": [], "lore_entries": [], "relationships": []},
+        )
+
+        # Merge characters by `zh`
+        char_by_zh = {
+            str(c.get("zh") or ""): dict(c)
+            for c in (sg.get("characters") or [])
+            if isinstance(c, dict) and str(c.get("zh") or "").strip()
+        }
+        chars_added = 0
+        for ch in bible.get("characters") or []:
+            if not isinstance(ch, dict):
+                continue
+            zh = str(ch.get("zh") or "").strip()
+            if not zh:
+                continue
+            if zh not in char_by_zh:
+                char_by_zh[zh] = dict(ch)
+                chars_added += 1
+            else:
+                existing = char_by_zh[zh]
+                if existing.get("gender") in ("", "unknown", None) and ch.get("gender") not in ("", "unknown", None):
+                    existing["gender"] = ch["gender"]
+                merged_aliases = list(dict.fromkeys([*(existing.get("aliases") or []), *(ch.get("aliases") or [])]))
+                existing["aliases"] = merged_aliases
+                if not existing.get("pronunciation") and ch.get("pronunciation"):
+                    existing["pronunciation"] = ch["pronunciation"]
+        sg["characters"] = list(char_by_zh.values())
+
+        # Merge lore entries by `zh`
+        lore_by_zh = {
+            str(item.get("zh") or ""): dict(item)
+            for item in (sg.get("lore_entries") or [])
+            if isinstance(item, dict) and str(item.get("zh") or "").strip()
+        }
+        lore_added = 0
+        for item in bible.get("lore_entries") or []:
+            if not isinstance(item, dict):
+                continue
+            zh = str(item.get("zh") or "").strip()
+            if not zh:
+                continue
+            if zh not in lore_by_zh:
+                lore_by_zh[zh] = dict(item)
+                lore_added += 1
+        sg["lore_entries"] = list(lore_by_zh.values())
+
+        # Merge hierarchies by `name`
+        hier_by_name = {
+            str(h.get("name") or "").lower(): dict(h)
+            for h in (sg.get("hierarchies") or [])
+            if isinstance(h, dict) and str(h.get("name") or "").strip()
+        }
+        for h in bible.get("hierarchies") or []:
+            if not isinstance(h, dict):
+                continue
+            hname = str(h.get("name") or "").strip()
+            if hname and hname.lower() not in hier_by_name:
+                hier_by_name[hname.lower()] = dict(h)
+        sg["hierarchies"] = list(hier_by_name.values())
+
+        # Merge relationships by (source, target)
+        rel_by_pair = {
+            (str(r.get("source") or ""), str(r.get("target") or "")): dict(r)
+            for r in (sg.get("relationships") or [])
+            if isinstance(r, dict) and r.get("source") and r.get("target")
+        }
+        for r in bible.get("relationships") or []:
+            if not isinstance(r, dict) or not r.get("source") or not r.get("target"):
+                continue
+            pair = (str(r["source"]), str(r["target"]))
+            if pair not in rel_by_pair:
+                rel_by_pair[pair] = dict(r)
+        sg["relationships"] = list(rel_by_pair.values())
+
+        doc["updated_at"] = _utc_now_iso()
+        atomic_write_json(_series_path(wd, valid_series), doc, backup=False)
+
+    return {
+        "ok": True,
+        "series_id": valid_series,
+        "slug": valid_slug,
+        "characters_added": chars_added,
+        "lore_added": lore_added,
+        "total_characters": len(sg["characters"]),
+        "total_lore": len(sg["lore_entries"]),
+    }
+
+
+def apply_series_to_book(
+    work_dir: Path | str,
+    series_id: str,
+    slug: str,
+    *,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Seed/merge a Series Universe glossary & relationships into a sequel book's `story_bible.json`."""
+    wd = Path(work_dir).resolve()
+    valid_slug = validate_slug(slug)
+    valid_series = validate_series_id(series_id)
+    doc = get_series(wd, valid_series)
+    sg = doc.get("shared_glossary") if isinstance(doc.get("shared_glossary"), dict) else {}
+
+    book_dir = resolve_contained_path(wd, valid_slug)
+    book_dir.mkdir(parents=True, exist_ok=True)
+    bible_path = resolve_contained_path(book_dir, "story_bible.json")
+    if bible_path.is_file():
+        bible = json.loads(bible_path.read_text(encoding="utf-8"))
+    else:
+        bible = {
+            "schema_version": 2,
+            "world_profile": {},
+            "characters": [],
+            "hierarchies": [],
+            "lore_entries": [],
+            "relationships": [],
+            "chapter_recaps": [],
+        }
+
+    char_by_zh = {
+        str(c.get("zh") or ""): dict(c)
+        for c in (bible.get("characters") or [])
+        if isinstance(c, dict) and str(c.get("zh") or "").strip()
+    }
+    chars_applied = 0
+    for c in sg.get("characters") or []:
+        if not isinstance(c, dict) or not str(c.get("zh") or "").strip():
+            continue
+        zh = str(c["zh"]).strip()
+        if zh not in char_by_zh or overwrite:
+            char_by_zh[zh] = dict(c)
+            chars_applied += 1
+    bible["characters"] = list(char_by_zh.values())
+
+    lore_by_zh = {
+        str(item.get("zh") or ""): dict(item)
+        for item in (bible.get("lore_entries") or [])
+        if isinstance(item, dict) and str(item.get("zh") or "").strip()
+    }
+    lore_applied = 0
+    for item in sg.get("lore_entries") or []:
+        if not isinstance(item, dict) or not str(item.get("zh") or "").strip():
+            continue
+        zh = str(item["zh"]).strip()
+        if zh not in lore_by_zh or overwrite:
+            lore_by_zh[zh] = dict(item)
+            lore_applied += 1
+    bible["lore_entries"] = list(lore_by_zh.values())
+
+    hier_by_name = {
+        str(h.get("name") or "").lower(): dict(h)
+        for h in (bible.get("hierarchies") or [])
+        if isinstance(h, dict) and str(h.get("name") or "").strip()
+    }
+    for h in sg.get("hierarchies") or []:
+        if isinstance(h, dict) and str(h.get("name") or "").strip():
+            key = str(h["name"]).strip().lower()
+            if key not in hier_by_name or overwrite:
+                hier_by_name[key] = dict(h)
+    bible["hierarchies"] = list(hier_by_name.values())
+
+    rel_by_pair = {
+        (str(r.get("source") or ""), str(r.get("target") or "")): dict(r)
+        for r in (bible.get("relationships") or [])
+        if isinstance(r, dict) and r.get("source") and r.get("target")
+    }
+    for r in sg.get("relationships") or []:
+        if isinstance(r, dict) and r.get("source") and r.get("target"):
+            pair = (str(r["source"]), str(r["target"]))
+            if pair not in rel_by_pair or overwrite:
+                rel_by_pair[pair] = dict(r)
+    bible["relationships"] = list(rel_by_pair.values())
+
+    atomic_write_json(bible_path, bible, backup=bible_path.is_file())
+    return {
+        "ok": True,
+        "series_id": valid_series,
+        "slug": valid_slug,
+        "characters_applied": chars_applied,
+        "lore_applied": lore_applied,
+    }

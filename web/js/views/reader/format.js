@@ -1,7 +1,12 @@
-import { escapeHtml } from "../../api.js";
+import { escapeHtml, showModal } from "../../api.js";
 
 export const STORAGE_THEME_KEY = "lorelock.reader.theme";
 export const STORAGE_FONT_SIZE_KEY = "lorelock.reader.fontSize";
+export const STORAGE_FONT_FAMILY_KEY = "lorelock.reader.fontFamily";
+export const STORAGE_LINE_HEIGHT_KEY = "lorelock.reader.lineHeight";
+export const STORAGE_MAX_WIDTH_KEY = "lorelock.reader.maxWidth";
+export const STORAGE_CONTINUOUS_SCROLL_KEY = "lorelock.reader.continuousScroll";
+export const STORAGE_SCROLL_POS_PREFIX = "lorelock.reader.scroll.";
 export const STORAGE_MODE_KEY = "lorelock.reader.viewMode";
 export const STORAGE_TTS_VOICE_KEY = "lorelock.reader.ttsVoice";
 export const STORAGE_TTS_RATE_KEY = "lorelock.reader.ttsRate";
@@ -10,6 +15,50 @@ export const STORAGE_FOCUS_KEY = "lorelock.reader.focusMode";
 
 export const VALID_THEMES = new Set(["dark", "sepia", "light"]);
 export const VALID_MODES = new Set(["reading", "bilingual", "edit"]);
+export const VALID_FONT_FAMILIES = new Set(["serif", "sans", "dyslexic", "arabic"]);
+export const FONT_FAMILY_OPTIONS = [
+  { id: "serif", label: "Serif (Georgia)", css: 'Georgia, "Iowan Old Style", "Times New Roman", serif' },
+  { id: "sans", label: "Sans-Serif (System)", css: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' },
+  {
+    id: "dyslexic",
+    label: "OpenDyslexic / Readable",
+    css: '"OpenDyslexic", "Lexend", "Atkinson Hyperlegible", Verdana, sans-serif',
+  },
+  {
+    id: "arabic",
+    label: "Arabic Naskh (Amiri)",
+    css: '"Amiri", "Noto Naskh Arabic", "Traditional Arabic", Georgia, serif',
+  },
+];
+
+export function getFontFamilyCss(familyKey) {
+  const found = FONT_FAMILY_OPTIONS.find((opt) => opt.id === familyKey);
+  return found ? found.css : FONT_FAMILY_OPTIONS[0].css;
+}
+
+export function readScrollRatio(slug, idx) {
+  if (!slug || idx === null || idx === undefined) return 0;
+  try {
+    const raw = localStorage.getItem(`${STORAGE_SCROLL_POS_PREFIX}${slug}.${idx}`);
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0 && n <= 1) return n;
+  } catch {
+    // ignore storage errors
+  }
+  return 0;
+}
+
+export function writeScrollRatio(slug, idx, ratio) {
+  if (!slug || idx === null || idx === undefined) return;
+  const n = Number(ratio);
+  if (!Number.isFinite(n)) return;
+  const clamped = Math.max(0, Math.min(1, n));
+  try {
+    localStorage.setItem(`${STORAGE_SCROLL_POS_PREFIX}${slug}.${idx}`, clamped.toFixed(4));
+  } catch {
+    // ignore storage errors
+  }
+}
 export const RTL_LANGS = new Set(["ar", "he", "fa", "ur"]);
 export const WORD_RE = /[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:['’\-][\p{L}\p{N}][\p{L}\p{N}\p{M}]*)*/gu;
 export const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
@@ -469,4 +518,317 @@ export function renderContextChips(label, items) {
       </div>
     </div>
   `;
+}
+
+function escapeRegExp(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isWordBoundaryChar(ch) {
+  return Boolean(ch) && /[\p{L}\p{N}]/u.test(ch);
+}
+
+/**
+ * Safely annotate Story Bible glossary terms inside rendered HTML without touching
+ * HTML tags, attributes, entities, or interactive elements (<button>, <a>, <code>).
+ *
+ * @param {string} html
+ * @param {Array<object>} terms
+ * @returns {string}
+ */
+export function decorateGlossaryTermsHtml(html, terms) {
+  const input = String(html || "");
+  if (!input || !Array.isArray(terms) || terms.length === 0) return input;
+
+  const candidates = [];
+  const seenLower = new Set();
+  for (let i = 0; i < terms.length; i += 1) {
+    const item = terms[i];
+    if (!item || typeof item !== "object") continue;
+    const rawTerm = String(item.term || item.en || "").trim();
+    if (rawTerm.length < 2) continue;
+    const key = rawTerm.toLowerCase();
+    if (seenLower.has(key)) continue;
+    seenLower.add(key);
+    candidates.push({
+      idx: i,
+      raw: rawTerm,
+      escaped: escapeHtml(rawTerm),
+      category: String(item.category || "lore"),
+      exactCase: rawTerm.length <= 3 && /^[A-Za-z0-9_-]+$/.test(rawTerm),
+    });
+  }
+  if (candidates.length === 0) return input;
+
+  candidates.sort((a, b) => b.escaped.length - a.escaped.length);
+
+  // Build lookup by lowercase escaped text
+  const byLower = new Map();
+  const byExact = new Map();
+  for (const c of candidates) {
+    if (c.exactCase) byExact.set(c.escaped, c);
+    else byLower.set(c.escaped.toLowerCase(), c);
+  }
+
+  const patternParts = candidates.map((c) => {
+    const esc = escapeRegExp(c.escaped);
+    const left = isWordBoundaryChar(c.raw[0]) ? "(?<![\\p{L}\\p{N}])" : "";
+    const right = isWordBoundaryChar(c.raw[c.raw.length - 1]) ? "(?![\\p{L}\\p{N}])" : "";
+    return `${left}${esc}${right}`;
+  });
+
+  let matcher;
+  try {
+    matcher = new RegExp(`(${patternParts.join("|")})`, "giu");
+  } catch {
+    return input;
+  }
+
+  const SKIP_TAGS = new Set(["button", "a", "code", "pre", "script", "style", "textarea", "input", "select"]);
+  const tagStack = [];
+  const parts = input.split(/(<[^>]+>)/g);
+
+  for (let p = 0; p < parts.length; p += 1) {
+    const part = parts[p];
+    if (!part) continue;
+    if (part.startsWith("<") && part.endsWith(">")) {
+      const m = part.match(/^<\s*(\/?)\s*([a-zA-Z0-9-]+)/);
+      if (m) {
+        const isClosing = m[1] === "/";
+        const tagName = m[2].toLowerCase();
+        const isSelfClosing = part.endsWith("/>") || tagName === "br" || tagName === "hr" || tagName === "img";
+        if (SKIP_TAGS.has(tagName) && !isSelfClosing) {
+          if (isClosing) {
+            const lastIdx = tagStack.lastIndexOf(tagName);
+            if (lastIdx >= 0) tagStack.splice(lastIdx, 1);
+          } else {
+            tagStack.push(tagName);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (tagStack.length > 0) continue;
+
+    // Split around HTML entities so we never match inside &quot; / &#39; / &amp;
+    const segments = part.split(/(&[a-zA-Z0-9#]+;)/g);
+    for (let s = 0; s < segments.length; s += 1) {
+      const seg = segments[s];
+      if (!seg || (seg.startsWith("&") && seg.endsWith(";"))) continue;
+      matcher.lastIndex = 0;
+      segments[s] = seg.replace(matcher, (matched) => {
+        const entry = byExact.get(matched) || byLower.get(matched.toLowerCase());
+        if (!entry) return matched;
+        const cat = escapeHtml(entry.category);
+        return `<button type="button" class="lore-term-chip" data-lore-term-idx="${entry.idx}" data-lore-cat="${cat}" title="Story Bible (${cat}): ${escapeHtml(entry.raw)}">${matched}</button>`;
+      });
+    }
+    parts[p] = segments.join("");
+  }
+
+  return parts.join("");
+}
+
+/**
+ * Wrap matched read-along audio timing segments in clickable spans without disturbing HTML tags.
+ *
+ * @param {string} html
+ * @param {Array<{ id?: string, text?: string, start_sec?: number, end_sec?: number }>} segments
+ * @returns {string}
+ */
+export function decorateReadAlongSentencesHtml(html, segments) {
+  const input = String(html || "");
+  if (!input || !Array.isArray(segments) || segments.length === 0) return input;
+
+  const SKIP_TAGS = new Set(["button", "a", "code", "pre", "script", "style"]);
+  const parts = input.split(/(<[^>]+>)/g);
+  const usedSegments = new Set();
+
+  for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+    const seg = segments[segIdx];
+    const cleanText = String(seg?.text || "").trim();
+    if (cleanText.length < 4) continue;
+    const escapedSeg = escapeHtml(cleanText);
+    const startSec = Number(seg?.start_sec ?? 0);
+    const endSec = Number(seg?.end_sec ?? startSec);
+
+    const tagStack = [];
+    for (let p = 0; p < parts.length; p += 1) {
+      const part = parts[p];
+      if (!part) continue;
+      if (part.startsWith("<") && part.endsWith(">")) {
+        const m = part.match(/^<\s*(\/?)\s*([a-zA-Z0-9-]+)/);
+        if (m) {
+          const isClosing = m[1] === "/";
+          const tagName = m[2].toLowerCase();
+          const isSelfClosing = part.endsWith("/>") || tagName === "br" || tagName === "hr" || tagName === "img";
+          if (SKIP_TAGS.has(tagName) && !isSelfClosing) {
+            if (isClosing) {
+              const li = tagStack.lastIndexOf(tagName);
+              if (li >= 0) tagStack.splice(li, 1);
+            } else {
+              tagStack.push(tagName);
+            }
+          }
+        }
+        continue;
+      }
+      if (tagStack.length > 0) continue;
+      const pos = part.indexOf(escapedSeg);
+      if (pos >= 0 && !usedSegments.has(segIdx)) {
+        const before = part.slice(0, pos);
+        const match = part.slice(pos, pos + escapedSeg.length);
+        const after = part.slice(pos + escapedSeg.length);
+        parts[p] =
+          `${before}<span class="reader-ral-seg" data-ral-idx="${segIdx}" data-ral-start="${escapeHtml(String(startSec))}" data-ral-end="${escapeHtml(String(endSec))}" tabindex="0" role="button" title="Jump read-along audio here">${match}</span>${after}`;
+        usedSegments.add(segIdx);
+        break;
+      }
+    }
+  }
+
+  return parts.join("");
+}
+
+/**
+ * Open a sleek floating/modal Spoiler-Safe Story Bible Lore Card showing information
+ * known ONLY up to `currentChapter`.
+ *
+ * @param {object} termObj
+ * @param {number|string} currentChapter
+ */
+export function openLoreTermCardModal(termObj, currentChapter = 1) {
+  if (!termObj || typeof termObj !== "object") return;
+  const term = String(termObj.term || termObj.en || "Story Bible Term");
+  const source = String(termObj.source || termObj.zh || "").trim();
+  const category = String(termObj.category || "lore").trim();
+  const summary = String(termObj.summary || "").trim();
+  const gender = String(termObj.gender || "").trim();
+  const speechStyle = String(termObj.speech_style || "").trim();
+  const pronunciation = String(termObj.pronunciation || "").trim();
+  const firstCh = termObj.first_appearance_chapter;
+  const aliases = Array.isArray(termObj.aliases) ? termObj.aliases.filter(Boolean) : [];
+  const relationships = Array.isArray(termObj.relationships) ? termObj.relationships : [];
+  const evolution = Array.isArray(termObj.evolution) ? termObj.evolution : [];
+
+  const metaPills = [];
+  if (category) {
+    metaPills.push(`<span class="lore-card-pill lore-card-pill-cat">${escapeHtml(category)}</span>`);
+  }
+  if (gender && gender !== "unknown") {
+    metaPills.push(`<span class="lore-card-pill">${escapeHtml(gender)}</span>`);
+  }
+  if (firstCh !== null && firstCh !== undefined && Number(firstCh) > 0) {
+    metaPills.push(`<span class="lore-card-pill">First seen: Ch. ${escapeHtml(String(firstCh))}</span>`);
+  }
+  metaPills.push(
+    `<span class="lore-card-pill lore-card-pill-safe">Spoiler-Safe · Up to Ch. ${escapeHtml(String(currentChapter || 1))}</span>`
+  );
+
+  const relsHtml = relationships.length
+    ? `
+      <div class="lore-card-section">
+        <div class="lore-card-label">Known Relationships</div>
+        <ul class="lore-card-list">
+          ${relationships
+            .map((rel) => {
+              if (typeof rel === "string") return `<li>${escapeHtml(rel)}</li>`;
+              const target = String(rel?.target || rel?.to || rel?.other || rel?.character || "").trim();
+              const label = String(rel?.relation || rel?.type || rel?.label || "").trim();
+              const addr = String(rel?.address_form || rel?.register || "").trim();
+              const ch = rel?.since_chapter ?? rel?.chapter;
+              const bits = [
+                target ? `<strong>${escapeHtml(target)}</strong>` : "",
+                label ? `<span>${escapeHtml(label)}</span>` : "",
+                addr ? `<span class="lore-card-muted">(${escapeHtml(addr)})</span>` : "",
+                ch ? `<span class="lore-card-muted">· Ch. ${escapeHtml(String(ch))}</span>` : "",
+              ].filter(Boolean);
+              return `<li>${bits.join(" — ") || escapeHtml(JSON.stringify(rel))}</li>`;
+            })
+            .join("")}
+        </ul>
+      </div>
+    `
+    : "";
+
+  const evoHtml = evolution.length
+    ? `
+      <div class="lore-card-section">
+        <div class="lore-card-label">Story Arc Notes (Up to Ch. ${escapeHtml(String(currentChapter || 1))})</div>
+        <ul class="lore-card-list">
+          ${evolution
+            .map((ev) => {
+              if (typeof ev === "string") return `<li>${escapeHtml(ev)}</li>`;
+              const ch = ev?.chapter ?? ev?.index;
+              const note = String(ev?.note || ev?.summary || ev?.text || "").trim();
+              return `<li>${ch ? `<strong>Ch. ${escapeHtml(String(ch))}:</strong> ` : ""}${escapeHtml(note)}</li>`;
+            })
+            .join("")}
+        </ul>
+      </div>
+    `
+    : "";
+
+  showModal({
+    title: term,
+    bodyHtml: `
+      <div class="lore-card-body">
+        <div class="lore-card-pills">${metaPills.join("")}</div>
+
+        ${
+          source || pronunciation
+            ? `
+              <div class="lore-card-meta-bar">
+                ${source ? `<div><span class="lore-card-label-inline">Original:</span> <strong class="lore-card-source">${escapeHtml(source)}</strong></div>` : ""}
+                ${pronunciation ? `<div><span class="lore-card-label-inline">Pronunciation:</span> <code class="lore-card-pron">${escapeHtml(pronunciation)}</code></div>` : ""}
+              </div>
+            `
+            : ""
+        }
+
+        ${
+          summary
+            ? `
+              <div class="lore-card-section">
+                <div class="lore-card-label">Overview</div>
+                <p class="lore-card-summary">${escapeHtml(summary)}</p>
+              </div>
+            `
+            : ""
+        }
+
+        ${
+          speechStyle
+            ? `
+              <div class="lore-card-section">
+                <div class="lore-card-label">Speech &amp; Voice</div>
+                <p class="lore-card-summary">${escapeHtml(speechStyle)}</p>
+              </div>
+            `
+            : ""
+        }
+
+        ${
+          aliases.length
+            ? `
+              <div class="lore-card-section">
+                <div class="lore-card-label">Known Aliases</div>
+                <div class="lore-card-pills">
+                  ${aliases.map((a) => `<span class="lore-card-pill">${escapeHtml(String(a))}</span>`).join("")}
+                </div>
+              </div>
+            `
+            : ""
+        }
+
+        ${relsHtml}
+        ${evoHtml}
+
+        <div style="display:flex; justify-content:flex-end; margin-top:6px;">
+          <button type="button" class="btn btn-secondary btn-sm" data-modal-close="1">Close</button>
+        </div>
+      </div>
+    `,
+  });
 }
