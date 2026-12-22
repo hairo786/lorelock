@@ -37,8 +37,8 @@ async function requestJson(path, options = {}) {
   return data;
 }
 
-export function apiGet(path) {
-  return requestJson(path, { method: "GET" });
+export function apiGet(path, options = {}) {
+  return requestJson(path, { ...options, method: "GET" });
 }
 
 export function apiPost(path, body) {
@@ -133,12 +133,43 @@ export function showToast(message, type = "info") {
   window.setTimeout(dismiss, 4200);
 }
 
+const MODAL_FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "iframe",
+  "object",
+  "embed",
+  "[contenteditable='true']",
+  "[tabindex]:not([tabindex='-1'])",
+].join(", ");
+
+function getModalFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(MODAL_FOCUSABLE_SELECTOR)).filter((el) => {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.hasAttribute("disabled") || el.getAttribute("aria-hidden") === "true") return false;
+    if (el.closest(".hidden, [hidden], [inert]")) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    return true;
+  });
+}
+
 let activeKeyHandler = null;
 let activeModalOnClose = null;
+let modalTriggerEl = null;
+let modalIsOpen = false;
 
 export function closeModal() {
   const root = document.getElementById("modal-root");
   if (!root) return;
+  const wasOpen = modalIsOpen || !root.classList.contains("hidden");
+  modalIsOpen = false;
+
   root.classList.add("hidden");
   root.setAttribute("aria-hidden", "true");
   root.innerHTML = "";
@@ -146,6 +177,28 @@ export function closeModal() {
     document.removeEventListener("keydown", activeKeyHandler);
     activeKeyHandler = null;
   }
+
+  const appShell = document.getElementById("app-shell");
+  if (appShell) {
+    appShell.inert = false;
+    appShell.removeAttribute("aria-hidden");
+  }
+
+  const triggerToRestore = modalTriggerEl;
+  modalTriggerEl = null;
+  if (
+    wasOpen &&
+    triggerToRestore &&
+    triggerToRestore.isConnected &&
+    typeof triggerToRestore.focus === "function"
+  ) {
+    try {
+      triggerToRestore.focus();
+    } catch {
+      // ignore focus restoration errors
+    }
+  }
+
   const onClose = activeModalOnClose;
   activeModalOnClose = null;
   if (typeof onClose === "function") {
@@ -162,12 +215,14 @@ export function showModal({ title = "", bodyHtml = "", onMount = null, onClose =
   if (!root) return;
 
   closeModal();
+  modalTriggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  modalIsOpen = true;
   activeModalOnClose = typeof onClose === "function" ? onClose : null;
 
   const sizeClass = size === "lg" ? " modal-lg" : "";
   root.innerHTML = `
     <div class="modal-backdrop" data-modal-close="1"></div>
-    <div class="modal${sizeClass}" role="dialog" aria-modal="true" aria-labelledby="modal-title-text">
+    <div class="modal modal-card${sizeClass}" role="dialog" aria-modal="true" aria-labelledby="modal-title-text" tabindex="-1">
       <div class="modal-header">
         <h2 class="modal-title" id="modal-title-text">${escapeHtml(title)}</h2>
         <button type="button" class="btn btn-ghost btn-icon" data-modal-close="1" aria-label="Close modal">✕</button>
@@ -176,6 +231,12 @@ export function showModal({ title = "", bodyHtml = "", onMount = null, onClose =
       ${footerHtml ? `<div class="modal-footer">${footerHtml}</div>` : ""}
     </div>
   `;
+
+  const appShell = document.getElementById("app-shell");
+  if (appShell) {
+    appShell.inert = true;
+    appShell.setAttribute("aria-hidden", "true");
+  }
 
   root.classList.remove("hidden");
   root.setAttribute("aria-hidden", "false");
@@ -186,14 +247,56 @@ export function showModal({ title = "", bodyHtml = "", onMount = null, onClose =
 
   activeKeyHandler = (event) => {
     if (event.key === "Escape") {
+      event.preventDefault();
       closeModal();
+      return;
+    }
+    if (event.key === "Tab") {
+      const dialogEl = root.querySelector(".modal-card");
+      if (!dialogEl) return;
+      const focusables = getModalFocusableElements(dialogEl);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        if (dialogEl instanceof HTMLElement) dialogEl.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !dialogEl.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialogEl.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
     }
   };
   document.addEventListener("keydown", activeKeyHandler);
 
-  const modalEl = root.querySelector(".modal");
+  const modalEl = root.querySelector(".modal-card");
   if (typeof onMount === "function" && modalEl) {
     onMount(modalEl, closeModal);
+  }
+
+  if (modalEl instanceof HTMLElement && !modalEl.contains(document.activeElement)) {
+    const autoFocusEl = modalEl.querySelector("[autofocus]");
+    const bodyInputEl = modalEl.querySelector(
+      ".modal-body input:not([disabled]):not([type='hidden']), .modal-body select:not([disabled]), .modal-body textarea:not([disabled])"
+    );
+    const focusables = getModalFocusableElements(modalEl);
+    const initialTarget =
+      (autoFocusEl instanceof HTMLElement && focusables.includes(autoFocusEl) && autoFocusEl) ||
+      (bodyInputEl instanceof HTMLElement && focusables.includes(bodyInputEl) && bodyInputEl) ||
+      focusables[0] ||
+      modalEl;
+    try {
+      initialTarget.focus();
+    } catch {
+      // ignore initial focus errors
+    }
   }
 }
 

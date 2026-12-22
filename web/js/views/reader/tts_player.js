@@ -8,27 +8,96 @@ export function createTtsController({
   loadChapterDetail,
   showToast,
 }) {
+  let autoAssignedVoiceUri = "";
+  let lastTargetLang = "";
+
+  function getRawTargetLang() {
+    const chLang = state.currentChapter?.target_lang;
+    const detLang =
+      state.bookDetail?.target_lang ||
+      state.bookDetail?.meta?.target_lang ||
+      state.bookDetail?.translated_meta?.target_lang;
+    const bookObj = Array.isArray(state.books)
+      ? state.books.find((b) => b.slug === state.slug)
+      : null;
+    const listLang = bookObj?.target_lang || bookObj?.meta?.target_lang;
+    return String(chLang || detLang || listLang || "en")
+      .trim()
+      .toLowerCase()
+      .replace(/_/g, "-");
+  }
+
+  function getTargetLangPrefix() {
+    const raw = getRawTargetLang();
+    return raw.split("-")[0] || "en";
+  }
+
+  function voiceMatchesLang(voice, langCode) {
+    const vLang = String(voice?.lang || "")
+      .trim()
+      .toLowerCase()
+      .replace(/_/g, "-");
+    const target = String(langCode || "")
+      .trim()
+      .toLowerCase()
+      .replace(/_/g, "-");
+    if (!vLang || !target) return false;
+    return vLang === target || vLang.startsWith(`${target}-`);
+  }
+
+  function voiceRank(voice, rawTarget, targetPrefix) {
+    const vLang = String(voice?.lang || "")
+      .trim()
+      .toLowerCase()
+      .replace(/_/g, "-");
+    if (rawTarget && vLang === rawTarget) return 0;
+    if (voiceMatchesLang(voice, targetPrefix)) return 1;
+    if (targetPrefix !== "en" && voiceMatchesLang(voice, "en")) return 2;
+    return 3;
+  }
+
   function loadTtsVoices() {
     if (!state.ttsSupported) return;
+    const rawTarget = getRawTargetLang();
+    const targetPrefix = getTargetLangPrefix();
+    lastTargetLang = rawTarget;
     try {
       const voices = window.speechSynthesis.getVoices() || [];
       const sorted = [...voices].sort((a, b) => {
-        const aEn = String(a.lang || "").toLowerCase().startsWith("en") ? 0 : 1;
-        const bEn = String(b.lang || "").toLowerCase().startsWith("en") ? 0 : 1;
-        if (aEn !== bEn) return aEn - bEn;
+        const ra = voiceRank(a, rawTarget, targetPrefix);
+        const rb = voiceRank(b, rawTarget, targetPrefix);
+        if (ra !== rb) return ra - rb;
         return String(a.name || "").localeCompare(String(b.name || ""));
       });
       state.ttsVoices = sorted;
-      if (!state.ttsVoiceUri && sorted.length > 0) {
-        const defaultEn = sorted.find((v) => String(v.lang || "").toLowerCase().startsWith("en")) || sorted[0];
-        state.ttsVoiceUri = defaultEn.voiceURI || defaultEn.name || "";
+      const currentExists = Boolean(
+        state.ttsVoiceUri && sorted.some((v) => (v.voiceURI || v.name) === state.ttsVoiceUri)
+      );
+      const shouldAutoSelect =
+        !state.ttsVoiceUri || !currentExists || state.ttsVoiceUri === autoAssignedVoiceUri;
+      if (shouldAutoSelect && sorted.length > 0) {
+        const matched =
+          sorted.find((v) => voiceMatchesLang(v, rawTarget)) ||
+          sorted.find((v) => voiceMatchesLang(v, targetPrefix)) ||
+          sorted.find((v) => voiceMatchesLang(v, "en")) ||
+          sorted[0];
+        state.ttsVoiceUri = matched.voiceURI || matched.name || "";
+        autoAssignedVoiceUri = state.ttsVoiceUri;
       }
     } catch {
       state.ttsVoices = [];
     }
   }
 
+  function ensureVoicesForTargetLang() {
+    if (!state.ttsSupported) return;
+    if (getRawTargetLang() !== lastTargetLang || state.ttsVoices.length === 0) {
+      loadTtsVoices();
+    }
+  }
+
   function renderVoiceOptionsHtml() {
+    ensureVoicesForTargetLang();
     if (!state.ttsVoices.length) {
       return `<option value="">Default System Voice</option>`;
     }
@@ -148,12 +217,15 @@ export function createTtsController({
     state.ttsStatus = "playing";
     syncTtsDomHighlight();
 
+    ensureVoicesForTargetLang();
     const utt = new window.SpeechSynthesisUtterance(text);
     utt.rate = Math.max(0.8, Math.min(2.0, Number(state.ttsRate) || 1.0));
+    let selectedVoice = null;
     if (state.ttsVoiceUri && state.ttsVoices.length > 0) {
-      const voice = state.ttsVoices.find((v) => (v.voiceURI || v.name) === state.ttsVoiceUri);
-      if (voice) utt.voice = voice;
+      selectedVoice = state.ttsVoices.find((v) => (v.voiceURI || v.name) === state.ttsVoiceUri) || null;
+      if (selectedVoice) utt.voice = selectedVoice;
     }
+    utt.lang = selectedVoice?.lang || getRawTargetLang() || "en";
 
     utt.onend = () => {
       if (state.disposed || myGen !== state.ttsGen || state.ttsStatus !== "playing") return;

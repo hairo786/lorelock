@@ -21,7 +21,7 @@
   /* Ink & Text */
   --text-primary: #e8ecf4;
   --text-secondary: #a4aec0;
-  --text-muted: #707b90;
+  --text-muted: #8e9bb2;
   --text-inverse: #0f1218;
 
   /* Editorial Accents */
@@ -31,14 +31,17 @@
   --accent-blue: #5c9ce6;
   --accent-blue-dim: rgba(92, 156, 230, 0.15);
 
-  /* Semantic Status */
+  /* Semantic Status (WCAG AA >= 4.5:1 on surface, elevated & dim badges) */
   --status-pass: #3fb97a;
   --status-pass-dim: rgba(63, 185, 122, 0.15);
-  --status-fail: #e05d6f;
-  --status-fail-dim: rgba(224, 93, 111, 0.15);
+  --status-fail: #f07182;
+  --status-fail-dim: rgba(240, 113, 130, 0.15);
   --status-warn: #e5a93c;
   --status-warn-dim: rgba(229, 169, 60, 0.15);
   --status-muted-dim: rgba(164, 174, 192, 0.12);
+  --accent-ok: var(--status-pass);
+  --accent-warn: var(--status-warn);
+  --accent-err: var(--status-fail);
 
   /* Shadows */
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.32);
@@ -79,29 +82,32 @@ html[data-theme="light"] {
   --border-subtle: rgba(30, 36, 48, 0.09);
   --border-color: var(--border-subtle);
   --border-strong: rgba(30, 36, 48, 0.18);
-  --border-focus: rgba(182, 127, 29, 0.65);
+  --border-focus: rgba(138, 91, 10, 0.65);
 
   /* Ink & Text */
   --text-primary: #1e2430;
   --text-secondary: #4e586a;
-  --text-muted: #788296;
+  --text-muted: #576071;
   --text-inverse: #fffdf8;
 
-  /* Editorial Accents */
-  --accent-gold: #b67f1d;
-  --accent-gold-hover: #9e6b12;
-  --accent-gold-dim: rgba(182, 127, 29, 0.13);
-  --accent-blue: #2f6db8;
-  --accent-blue-dim: rgba(47, 109, 184, 0.12);
+  /* Editorial Accents (WCAG AA >= 4.5:1 on surface, elevated & inverse buttons) */
+  --accent-gold: #8a5b0a;
+  --accent-gold-hover: #734b08;
+  --accent-gold-dim: rgba(138, 91, 10, 0.12);
+  --accent-blue: #245ca3;
+  --accent-blue-dim: rgba(36, 92, 163, 0.12);
 
-  /* Semantic Status */
-  --status-pass: #238654;
-  --status-pass-dim: rgba(35, 134, 84, 0.13);
-  --status-fail: #c43b4d;
-  --status-fail-dim: rgba(196, 59, 77, 0.13);
-  --status-warn: #b57714;
-  --status-warn-dim: rgba(181, 119, 20, 0.14);
+  /* Semantic Status (WCAG AA >= 4.5:1 on surface, elevated & dim badges) */
+  --status-pass: #186b42;
+  --status-pass-dim: rgba(24, 107, 66, 0.12);
+  --status-fail: #b8293d;
+  --status-fail-dim: rgba(184, 41, 61, 0.12);
+  --status-warn: #8a5700;
+  --status-warn-dim: rgba(138, 87, 0, 0.12);
   --status-muted-dim: rgba(78, 88, 106, 0.1);
+  --accent-ok: var(--status-pass);
+  --accent-warn: var(--status-warn);
+  --accent-err: var(--status-fail);
 
   /* Shadows */
   --shadow-sm: 0 1px 3px rgba(30, 36, 48, 0.06);

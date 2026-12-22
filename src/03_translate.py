@@ -74,6 +74,7 @@ from translate.common import (  # noqa: F401
     MIN_LOOKAHEAD_PCT,
     MODEL,
     NARRATIVE_PARTICLES,
+    NON_CJK_SINGLE_SHOT_CHAR_LIMIT,
     NO_SILENT_LYRIC_OMISSION_RULE,
     OPERA_LYRIC_CUE_RE,
     OUTPUT_COST_PER_M,
@@ -83,6 +84,7 @@ from translate.common import (  # noqa: F401
     POETRY_CUE_RE,
     REFUSAL_PATTERNS,
     SCOUT_PROVIDERS,
+    SINGLE_SHOT_CHAR_LIMITS,
     SPLIT_RESCUE_TARGET_HANZI,
     SUBTEXT_SCOUT_SYSTEM_INSTRUCTION,
     SUCCEEDED_BATCH_STATES,
@@ -97,9 +99,12 @@ from translate.common import (  # noqa: F401
     _thread_local,
     detect_meta_chatter,
     detect_refusal,
+    get_single_shot_char_limit,
     normalize_chapter_header,
     sanitize_chapter_markdown,
 )
+
+_CACHE_PREFIX_PROVIDERS = ("anthropic", "deepseek", "openai", "openrouter")
 
 DEFAULT_CALQUES_PATH = Path(__file__).resolve().parent.parent / "calques.json"
 _word_inflections = qa_utils.word_inflections
@@ -307,13 +312,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=list(llm_client.PROVIDERS),
         default="gemini",
-        help='LLM provider backend: "gemini" (default), "deepseek", "local", or "anthropic".',
+        help='LLM provider backend: "gemini" (default), "deepseek", "local", "anthropic", "openrouter", or "openai".',
     )
     parser.add_argument(
         "--base-url",
         type=str,
         default=None,
-        help="Optional API base URL override for deepseek/local/anthropic providers.",
+        help="Optional API base URL override for deepseek/local/anthropic/openrouter/openai providers.",
     )
     parser.add_argument(
         "--workers",
@@ -505,7 +510,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt-cache",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable per-book ephemeral Story Bible prompt caching for Anthropic Pass 2 (default: True).",
+        help="Enable per-book static Story Bible prompt caching for Anthropic, DeepSeek, OpenAI, and OpenRouter Pass 2 (default: True).",
     )
     parser.add_argument(
         "--lookahead",
@@ -539,8 +544,8 @@ def call_gemini_with_backoff(
     model: str = MODEL,
     system_instruction: str = SYSTEM_INSTRUCTION,
     service_tier: str = "standard",
-) -> tuple[str, tuple[int, int, int]]:
-    """Invoke the configured Gemini model with exponential backoff + jitter on 429/503 errors."""
+) -> tuple[str, tuple[int, int, int, int, int]]:
+    """Invoke the configured Gemini model with exponential backoff + jitter on 429/5xx errors."""
     client = _get_thread_client(service_tier)
     config_kwargs: dict[str, Any] = {
         "system_instruction": system_instruction,
@@ -562,12 +567,8 @@ def call_gemini_with_backoff(
             if not text:
                 raise RuntimeError("Model returned an empty translation.")
 
-            usage = response.usage_metadata
-            tokens = (
-                (usage.prompt_token_count or 0) if usage else 0,
-                (usage.candidates_token_count or 0) if usage else 0,
-                (usage.thoughts_token_count or 0) if usage else 0,
-            )
+            usage = llm_client.extract_gemini_usage(response)
+            tokens = _usage_dict_to_tuple(usage)
             return text, tokens
         except Exception as exc:
             if attempt >= MAX_API_BACKOFF_ATTEMPTS or not _is_retryable_api_error(exc):
@@ -597,15 +598,34 @@ def _count_masked_raw_terms(
     raw_blob: str,
     required_glossary: list[tuple[str, str]],
 ) -> dict[str, int]:
-    """Count non-overlapping raw occurrences of locked Chinese terms using longest-match masking."""
+    """Count non-overlapping raw occurrences of locked terms using NFKC + longest-match masking."""
+    import unicodedata
+
     counts: dict[str, int] = {}
-    remaining = raw_blob
-    unique_zh = sorted({zh.strip() for zh, _ in required_glossary if zh.strip()}, key=lambda s: (-len(s), s))
+    remaining = unicodedata.normalize("NFKC", raw_blob or "")
+    unique_zh = sorted(
+        {zh.strip() for zh, _ in required_glossary if zh.strip()},
+        key=lambda s: (-len(_prompts._nfkc_clean(s)), s),
+    )
     for zh in unique_zh:
-        n = remaining.count(zh)
-        counts[zh] = n
-        if n > 0:
-            remaining = remaining.replace(zh, "\x00" * len(zh))
+        norm_zh = _prompts._nfkc_clean(zh)
+        if not norm_zh:
+            counts[zh] = 0
+            continue
+        if _prompts._is_boundary_script_term(norm_zh):
+            pat = _prompts._build_boundary_term_re(norm_zh)
+            matches = list(pat.finditer(remaining))
+            counts[zh] = len(matches)
+            if matches:
+                remaining = pat.sub(
+                    lambda m: "\x00" * (m.end() - m.start()),
+                    remaining,
+                )
+        else:
+            n = remaining.count(norm_zh)
+            counts[zh] = n
+            if n > 0:
+                remaining = remaining.replace(norm_zh, "\x00" * len(norm_zh))
     return counts
 
 def run_qa_checks(
@@ -617,6 +637,7 @@ def run_qa_checks(
     *,
     source_lang: str = "zh",
     target_lang: str = "en",
+    bible_target_lang: str | None = None,
 ) -> tuple[list[str], int, float]:
     """Run zero-cost Python QA checks and return (issues, word_count, ratio)."""
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
@@ -633,7 +654,16 @@ def run_qa_checks(
         target_lang=resolved_target,
     )
 
-    if resolved_target != "en":
+    resolved_bible_target = (
+        lang_profiles.normalize_target_lang(bible_target_lang)
+        if bible_target_lang and str(bible_target_lang).strip()
+        else None
+    )
+    enforce_glossary = resolved_target == "en" or (
+        resolved_bible_target is not None
+        and resolved_bible_target == resolved_target
+    )
+    if not enforce_glossary:
         return issues, word_count, ratio
 
     lower_out = qa_utils.normalize_brackets(translation).lower()
@@ -703,12 +733,12 @@ def _call_translation_model(
         if service_tier != "standard":
             extra_kwargs["service_tier"] = service_tier
         if not extra_kwargs:
-            text, (in_tok, out_tok, thought_tok) = call_gemini_with_backoff(
+            text, raw_toks = call_gemini_with_backoff(
                 prompt, thinking_level, model=model
             )
         else:
             try:
-                text, (in_tok, out_tok, thought_tok) = call_gemini_with_backoff(
+                text, raw_toks = call_gemini_with_backoff(
                     prompt,
                     thinking_level,
                     model=model,
@@ -717,21 +747,21 @@ def _call_translation_model(
             except TypeError:
                 if "system_instruction" in extra_kwargs:
                     try:
-                        text, (in_tok, out_tok, thought_tok) = call_gemini_with_backoff(
+                        text, raw_toks = call_gemini_with_backoff(
                             prompt,
                             thinking_level,
                             model=model,
                             system_instruction=system_instruction,
                         )
                     except TypeError:
-                        text, (in_tok, out_tok, thought_tok) = call_gemini_with_backoff(
+                        text, raw_toks = call_gemini_with_backoff(
                             prompt, thinking_level, model=model
                         )
                 else:
-                    text, (in_tok, out_tok, thought_tok) = call_gemini_with_backoff(
+                    text, raw_toks = call_gemini_with_backoff(
                         prompt, thinking_level, model=model
                     )
-        return text, (in_tok, out_tok, thought_tok, 0, 0)
+        return text, _unpack_tokens(raw_toks)
 
     if provider == "anthropic":
         ant_client = llm_client.get_anthropic_client(base_url=base_url)
@@ -761,13 +791,32 @@ def _call_translation_model(
         return text, _usage_dict_to_tuple(usage)
 
     client = llm_client.get_openai_client(provider, base_url=base_url)
-    text, usage = llm_client.call_openai_prose(
-        client,
-        provider=provider,
-        model=model,
-        system_instruction=system_instruction,
-        prompt=prompt,
-    )
+    if provider in _CACHE_PREFIX_PROVIDERS and cached_book_context and cached_book_context.strip():
+        try:
+            text, usage = llm_client.call_openai_prose(
+                client,
+                provider=provider,
+                model=model,
+                system_instruction=system_instruction,
+                prompt=prompt,
+                cached_context=cached_book_context,
+            )
+        except TypeError:
+            text, usage = llm_client.call_openai_prose(
+                client,
+                provider=provider,
+                model=model,
+                system_instruction=system_instruction,
+                prompt=prompt,
+            )
+    else:
+        text, usage = llm_client.call_openai_prose(
+            client,
+            provider=provider,
+            model=model,
+            system_instruction=system_instruction,
+            prompt=prompt,
+        )
     return text, _usage_dict_to_tuple(usage)
 
 def _split_long_chinese_segment(
@@ -966,7 +1015,7 @@ def _invoke_translation_model(
     cached_book_context: str | None = None,
 ) -> tuple[str, tuple[int, int, int, int, int]]:
     """Invoke _call_translation_model, passing optional cache/service_tier only when needed."""
-    if provider == "anthropic" and cached_book_context and cached_book_context.strip():
+    if provider in _CACHE_PREFIX_PROVIDERS and cached_book_context and cached_book_context.strip():
         try:
             return _call_translation_model(
                 prompt,
@@ -1019,6 +1068,7 @@ def translate_chapter_chunked(
     source_lang: str = "auto",
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
+    cached_book_context: str | None = None,
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
     chunk_workers: int = 1,
@@ -1031,6 +1081,7 @@ def translate_chapter_chunked(
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     target_profile = lang_profiles.get_target_language_profile(resolved_target)
     hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
+    single_shot_limit = get_single_shot_char_limit(resolved_lang)
     sys_primary = build_system_instruction(resolved_lang, resolved_target)
     sys_cont = build_continuation_system_instruction(resolved_lang, resolved_target)
     effective_pct = _normalize_lookahead_pct(lookahead_pct)
@@ -1040,6 +1091,11 @@ def translate_chapter_chunked(
         )
         if next_chapter_by_index is not None
         else context.get("next_chapter_preview")
+    )
+    chunk_cache_kw: dict[str, Any] = (
+        {"cached_book_context": cached_book_context}
+        if provider in _CACHE_PREFIX_PROVIDERS and cached_book_context and cached_book_context.strip()
+        else {}
     )
 
     chunks = split_chinese_into_chunks(
@@ -1065,6 +1121,7 @@ def translate_chapter_chunked(
             base_url=base_url,
             system_instruction=sys_primary,
             service_tier=service_tier,
+            **chunk_cache_kw,
         )
         sanitized = sanitize_chapter_markdown(
             raw,
@@ -1120,7 +1177,7 @@ def translate_chapter_chunked(
             if chunk_num < total_chunks and effective_pct > 0.0
             else (final_next_preview if chunk_num == total_chunks else None)
         )
-        if bible is not None and hanzi_count > MAX_SINGLE_SHOT_HANZI:
+        if bible is not None and hanzi_count > single_shot_limit:
             chunk_context = build_chapter_context(
                 chunk_chapter,
                 bible,
@@ -1178,6 +1235,7 @@ def translate_chapter_chunked(
                 base_url=base_url,
                 system_instruction=sys_inst,
                 service_tier=service_tier,
+                **chunk_cache_kw,
             )
             if detect_refusal(raw_chunk) or detect_meta_chatter(raw_chunk):
                 refused_in_text = True
@@ -1444,9 +1502,23 @@ def heal_chapter_from_initial(
         min_ratio_req = qa_utils.min_completeness_ratio_for_source(
             hanzi_count, source_lang=resolved_lang
         )
-        is_mega = hanzi_count > MAX_SINGLE_SHOT_HANZI
+        single_shot_limit = get_single_shot_char_limit(resolved_lang)
+        is_mega = hanzi_count > single_shot_limit
+        rescue_target = int(
+            round(SPLIT_RESCUE_TARGET_HANZI * (single_shot_limit / MAX_SINGLE_SHOT_HANZI))
+        )
         max_surgery_blocks = (
             SURGERY_MAX_BLOCKS_MEGA if is_mega else SURGERY_MAX_BLOCKS_NORMAL
+        )
+        heal_cache_kw: dict[str, Any] = (
+            {"cached_book_context": cached_book_context}
+            if provider in _CACHE_PREFIX_PROVIDERS and cached_book_context and cached_book_context.strip()
+            else {}
+        )
+        qa_bible_kw: dict[str, Any] = (
+            {"bible_target_lang": context["bible_target_lang"]}
+            if resolved_target != "en" and context.get("bible_target_lang")
+            else {}
         )
         for attempt in range(1, max_retries + 1):
             thinking_level = choose_retry_thinking_level(qa_feedback)
@@ -1478,7 +1550,7 @@ def heal_chapter_from_initial(
             )
             needs_split_rescue = (
                 has_refusal_or_meta
-                or (hanzi_count > MAX_SINGLE_SHOT_HANZI and not can_surgery_now)
+                or (hanzi_count > single_shot_limit and not can_surgery_now)
                 or (
                     hanzi_count >= qa_utils.TRUNCATED_ENDING_MIN_HANZI
                     and (
@@ -1515,7 +1587,7 @@ def heal_chapter_from_initial(
                         thinking_level=thinking_level,
                         provider=provider,
                         base_url=base_url,
-                        target_hanzi=SPLIT_RESCUE_TARGET_HANZI,
+                        target_hanzi=rescue_target,
                         min_chunks=2,
                         rescue_mode=True,
                         fallback_provider=fallback_provider,
@@ -1527,6 +1599,7 @@ def heal_chapter_from_initial(
                         calques=calques,
                         next_chapter_by_index=next_chapter_by_index,
                         lookahead_pct=effective_pct,
+                        **heal_cache_kw,
                     )
                     primary_tokens = _add_tokens(primary_tokens, toks)
                     fallback_meta = _merge_fallback_meta(fallback_meta, fb_delta)
@@ -1632,7 +1705,7 @@ def heal_chapter_from_initial(
                             thinking_level=thinking_level,
                             provider=provider,
                             base_url=base_url,
-                            target_hanzi=SPLIT_RESCUE_TARGET_HANZI,
+                            target_hanzi=rescue_target,
                             min_chunks=2,
                             rescue_mode=True,
                             fallback_provider=fallback_provider,
@@ -1643,6 +1716,7 @@ def heal_chapter_from_initial(
                             target_lang=resolved_target,
                             calques=calques,
                             next_chapter_by_index=next_chapter_by_index,
+                            **heal_cache_kw,
                         )
                         primary_tokens = _add_tokens(primary_tokens, toks)
                         fallback_meta = _merge_fallback_meta(fallback_meta, fb_delta)
@@ -1661,6 +1735,7 @@ def heal_chapter_from_initial(
                             base_url=base_url,
                             system_instruction=sys_primary,
                             service_tier=service_tier,
+                            **heal_cache_kw,
                         )
                         primary_tokens = _add_tokens(primary_tokens, toks)
             except llm_client.AnthropicRefusalError as exc:
@@ -1691,6 +1766,7 @@ def heal_chapter_from_initial(
                     raw_title=fallback_title,
                     source_lang=resolved_lang,
                     target_lang=resolved_target,
+                    **qa_bible_kw,
                 )
                 candidate = {
                     "translation": translation,
@@ -1772,9 +1848,23 @@ def translate_chapter(
     )
     sys_primary = build_system_instruction(resolved_lang, resolved_target)
     initial_fallback_meta: dict[str, Any] = {}
+    single_shot_limit = get_single_shot_char_limit(resolved_lang)
+    mega_target = int(
+        round(MEGA_CHUNK_TARGET_HANZI * (single_shot_limit / MAX_SINGLE_SHOT_HANZI))
+    )
+    ch_cache_kw: dict[str, Any] = (
+        {"cached_book_context": cached_book_context}
+        if provider in _CACHE_PREFIX_PROVIDERS and cached_book_context and cached_book_context.strip()
+        else {}
+    )
+    qa_bible_kw: dict[str, Any] = (
+        {"bible_target_lang": context["bible_target_lang"]}
+        if resolved_target != "en" and context.get("bible_target_lang")
+        else {}
+    )
 
     try:
-        if hanzi_count > MAX_SINGLE_SHOT_HANZI:
+        if hanzi_count > single_shot_limit:
             translation, initial_tokens, initial_fallback_meta = translate_chapter_chunked(
                 chapter=chapter,
                 context=context,
@@ -1782,7 +1872,7 @@ def translate_chapter(
                 thinking_level=types.ThinkingLevel.LOW,
                 provider=provider,
                 base_url=base_url,
-                target_hanzi=MEGA_CHUNK_TARGET_HANZI,
+                target_hanzi=mega_target,
                 min_chunks=2,
                 rescue_mode=False,
                 fallback_provider=fallback_provider,
@@ -1794,6 +1884,7 @@ def translate_chapter(
                 calques=calques,
                 next_chapter_by_index=next_chapter_by_index,
                 lookahead_pct=effective_pct,
+                **ch_cache_kw,
                 **({"chunk_workers": chunk_workers} if chunk_workers > 1 else {}),
             )
         else:
@@ -1808,11 +1899,7 @@ def translate_chapter(
                 base_url=base_url,
                 system_instruction=sys_primary,
                 service_tier=service_tier,
-                **(
-                    {"cached_book_context": cached_book_context}
-                    if provider == "anthropic" and cached_book_context
-                    else {}
-                ),
+                **ch_cache_kw,
             )
     except llm_client.AnthropicRefusalError as exc:
         initial_tokens = _usage_dict_to_tuple(exc.usage)
@@ -1839,6 +1926,7 @@ def translate_chapter(
             raw_title=raw_title,
             source_lang=resolved_lang,
             target_lang=resolved_target,
+            **qa_bible_kw,
         )
 
     heal_kwargs: dict[str, Any] = {}
@@ -1850,6 +1938,8 @@ def translate_chapter(
         heal_kwargs["target_lang"] = resolved_target
     if calques is not None:
         heal_kwargs["calques"] = calques
+    if ch_cache_kw:
+        heal_kwargs.update(ch_cache_kw)
     if next_chapter_by_index is not None:
         heal_kwargs["next_chapter_by_index"] = next_chapter_by_index
     if effective_pct != DEFAULT_LOOKAHEAD_PCT:
@@ -2213,6 +2303,90 @@ def main(argv: list[str] | None = None) -> int:
     budget_paused = False
     is_partial_run = (args.repair_critical or args.resume) and pre_existing_count > 0
 
+    scout_notes_by_index: dict[int, list[dict[str, Any]]] = {}
+    scout_usage: dict[str, Any] = {}
+    scout_per_chapter_cost: dict[int, float] = {}
+    scout_total_cost_usd = 0.0
+    if getattr(args, "subtext_scout", False) and pending_chapters:
+        scout_ckpt_path = args.out_json.parent / "subtext_notes.json"
+        scout_tier = effective_service_tier if args.scout_provider == "gemini" else "standard"
+        scout_call_kw: dict[str, Any] = {
+            "provider": args.scout_provider,
+            "model": getattr(args, "scout_model", None),
+            "base_url": getattr(args, "scout_base_url", None),
+            "workers": args.workers,
+            "resume": bool(args.resume),
+            "service_tier": scout_tier,
+            "usage_out": scout_usage,
+            **(
+                {"source_lang": resolved_source_lang}
+                if resolved_source_lang != "zh"
+                else {}
+            ),
+        }
+        try:
+            scout_notes_by_index = run_subtext_scout_pass(
+                pending_chapters,
+                scout_ckpt_path,
+                **scout_call_kw,
+            )
+        except TypeError:
+            scout_call_kw.pop("usage_out", None)
+            scout_notes_by_index = run_subtext_scout_pass(
+                pending_chapters,
+                scout_ckpt_path,
+                **scout_call_kw,
+            )
+        if isinstance(scout_usage, dict) and scout_usage.get("tokens"):
+            s_prov = str(scout_usage.get("provider") or args.scout_provider)
+            s_model = str(
+                scout_usage.get("model")
+                or llm_client.resolve_model(s_prov, getattr(args, "scout_model", None))
+            )
+            s_tier = str(scout_usage.get("service_tier") or scout_tier)
+            for s_idx, s_toks in (scout_usage.get("per_chapter") or {}).items():
+                c_usd = _compute_provider_tokens_cost(s_toks, s_prov, s_model)
+                if s_prov == "gemini" and s_tier == "flex":
+                    c_usd *= FLEX_DISCOUNT
+                scout_per_chapter_cost[int(s_idx)] = c_usd
+            if scout_per_chapter_cost:
+                scout_total_cost_usd = round(sum(scout_per_chapter_cost.values()), 6)
+            else:
+                tot_usd = _compute_provider_tokens_cost(scout_usage["tokens"], s_prov, s_model)
+                if s_prov == "gemini" and s_tier == "flex":
+                    tot_usd *= FLEX_DISCOUNT
+                scout_total_cost_usd = round(tot_usd, 6)
+
+    def _attach_scout_meta(res_rec: dict[str, Any]) -> None:
+        per_ch = scout_usage.get("per_chapter") if isinstance(scout_usage, dict) else None
+        if not isinstance(per_ch, dict):
+            return
+        r_idx = int(res_rec["index"])
+        ch_toks = per_ch.get(r_idx)
+        if ch_toks and any(int(v) for v in ch_toks.values()):
+            res_rec["scout"] = {
+                "provider": str(scout_usage.get("provider") or args.scout_provider),
+                "model": str(scout_usage.get("model") or ""),
+                "service_tier": str(scout_usage.get("service_tier") or "standard"),
+                "tokens": dict(ch_toks),
+            }
+
+    def _unattached_scout_cost(covered_indices: Iterable[int]) -> float:
+        if not scout_total_cost_usd:
+            return 0.0
+        if not scout_per_chapter_cost:
+            return scout_total_cost_usd
+        attached_set = {
+            int(i)
+            for i in covered_indices
+            if isinstance(results_by_index.get(int(i)), dict)
+            and isinstance(results_by_index[int(i)].get("scout"), dict)
+        }
+        return round(
+            sum(c for idx, c in scout_per_chapter_cost.items() if idx not in attached_set),
+            6,
+        )
+
     def _effective_book_cost(processed_indices: Iterable[int]) -> float | None:
         if not (is_partial_run and prior_estimated_cost_usd is not None):
             return None
@@ -2224,38 +2398,39 @@ def main(argv: list[str] | None = None) -> int:
             provider=args.provider,
             model=args.model,
             service_tier=effective_service_tier,
+            extra_cost_usd=_unattached_scout_cost(processed_indices),
         )
         return round(prior_estimated_cost_usd + float(partial["cost_usd"]), 6)
 
-    scout_notes_by_index: dict[int, list[dict[str, Any]]] = {}
-    if getattr(args, "subtext_scout", False) and pending_chapters:
-        scout_ckpt_path = args.out_json.parent / "subtext_notes.json"
-        scout_notes_by_index = run_subtext_scout_pass(
-            pending_chapters,
-            scout_ckpt_path,
-            provider=args.scout_provider,
-            model=getattr(args, "scout_model", None),
-            base_url=getattr(args, "scout_base_url", None),
-            workers=args.workers,
-            resume=bool(args.resume),
-            service_tier=effective_service_tier if args.scout_provider == "gemini" else "standard",
-            **(
-                {"source_lang": resolved_source_lang}
-                if resolved_source_lang != "zh"
-                else {}
-            ),
+    scout_summary_meta: dict[str, Any] | None = None
+    if isinstance(scout_usage, dict) and scout_usage.get("tokens") and any(
+        int(v) for v in scout_usage["tokens"].values()
+    ):
+        scout_summary_meta = {
+            "provider": str(scout_usage.get("provider") or args.scout_provider),
+            "model": str(scout_usage.get("model") or ""),
+            "chapters_scanned": int(scout_usage.get("chapters_scanned") or 0),
+            "tokens": dict(scout_usage["tokens"]),
+        }
+
+    if max_cost is not None and scout_total_cost_usd >= max_cost:
+        budget_paused = True
+        print(
+            f"[Budget Cap] Reached --max-cost during subtext scout "
+            f"(${scout_total_cost_usd:.4f} >= ${max_cost:.2f}); pausing cleanly before Pass 2.",
+            flush=True,
         )
 
-    if pending_chapters:
+    if pending_chapters and not budget_paused:
         book_cache_prefix = ""
-        if args.provider == "anthropic" and getattr(args, "prompt_cache", True):
+        if args.provider in _CACHE_PREFIX_PROVIDERS and getattr(args, "prompt_cache", True):
             candidate_prefix = build_book_cache_prefix(
                 bible, target_lang=resolved_target_lang
             )
             if len(candidate_prefix) >= MIN_BOOK_CACHE_CHARS:
                 book_cache_prefix = candidate_prefix
                 print(
-                    f"Per-book ephemeral prompt cache active "
+                    f"Per-book static prompt cache active for {args.provider} "
                     f"({len(book_cache_prefix)} chars, recap-free)."
                 )
         cache_kw: dict[str, Any] = (
@@ -2267,6 +2442,7 @@ def main(argv: list[str] | None = None) -> int:
             else {}
         )
         if args.batch and not args.repair_critical:
+            args._extra_run_cost_usd = scout_total_cost_usd
             if args.provider == "anthropic":
                 ant_client = llm_client.get_anthropic_client(base_url=args.base_url)
                 run_anthropic_batch_translation(
@@ -2294,6 +2470,10 @@ def main(argv: list[str] | None = None) -> int:
                     **lang_call_kw,
                     **lookahead_kw,
                 )
+            for ch in pending_chapters:
+                rec_b = results_by_index.get(int(ch["index"]))
+                if rec_b is not None and rec_b is not pre_existing_records.get(int(ch["index"])):
+                    _attach_scout_meta(rec_b)
             if getattr(args, "_budget_paused", False):
                 budget_paused = True
         else:
@@ -2401,6 +2581,8 @@ def main(argv: list[str] | None = None) -> int:
                     estimated_cost_usd=_effective_book_cost(completed_this_run),
                     budget_paused=budget_paused,
                     max_cost_usd=max_cost,
+                    extra_cost_usd=_unattached_scout_cost(results_by_index.keys()),
+                    scout_summary=scout_summary_meta,
                 )
 
             with ThreadPoolExecutor(max_workers=args.workers) as executor:
@@ -2422,6 +2604,7 @@ def main(argv: list[str] | None = None) -> int:
                         done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
                         for future in done:
                             res = future.result()
+                            _attach_scout_meta(res)
                             res_idx = int(res["index"])
                             results_by_index[res_idx] = res
                             completed_this_run.add(res_idx)
@@ -2451,6 +2634,7 @@ def main(argv: list[str] | None = None) -> int:
                                     provider=args.provider,
                                     model=args.model,
                                     service_tier=effective_service_tier,
+                                    extra_cost_usd=_unattached_scout_cost(completed_this_run),
                                 )
                                 run_spent = float(current_run_summary["cost_usd"])
                                 if run_spent >= max_cost:
@@ -2472,6 +2656,7 @@ def main(argv: list[str] | None = None) -> int:
                         provider=args.provider,
                         model=args.model,
                         service_tier=effective_service_tier,
+                        extra_cost_usd=_unattached_scout_cost(completed_this_run),
                     )
                     print(
                         f"[Budget Cap] Reached --max-cost (${float(paused_summary['cost_usd']):.4f} >= ${max_cost:.2f}); "
@@ -2596,6 +2781,8 @@ def main(argv: list[str] | None = None) -> int:
         estimated_cost_usd=_effective_book_cost(final_processed_list),
         budget_paused=budget_paused,
         max_cost_usd=max_cost,
+        extra_cost_usd=_unattached_scout_cost(results_by_index.keys()),
+        scout_summary=scout_summary_meta,
     )
     results = payload["chapters"]
     meta = payload["metadata"]
@@ -2630,6 +2817,7 @@ def main(argv: list[str] | None = None) -> int:
             provider=args.provider,
             model=args.model,
             service_tier=effective_service_tier,
+            extra_cost_usd=_unattached_scout_cost(final_processed_list),
         )
         run_in = int(run_summary["input"])
         run_out = int(run_summary["output"])

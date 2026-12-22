@@ -519,6 +519,13 @@ def get_factory_analytics(
     }
 
 
+def _neutralize_csv_cell(value: Any) -> Any:
+    """Prefix leading spreadsheet formula trigger characters to prevent CSV formula injection."""
+    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{value}"
+    return value
+
+
 def export_analytics_csv(
     root_dir: Path,
     *,
@@ -534,7 +541,11 @@ def export_analytics_csv(
         lineterminator="\r\n",
     )
     writer.writeheader()
-    writer.writerows(analytics["books"])
+    safe_rows = [
+        {k: _neutralize_csv_cell(v) for k, v in row.items()}
+        for row in analytics["books"]
+    ]
+    writer.writerows(safe_rows)
     return buf.getvalue()
 
 

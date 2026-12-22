@@ -4,6 +4,7 @@ import json
 import re
 import sys
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -398,45 +399,113 @@ def build_next_chapter_map(
         if (idx + 1) in by_index
     }
 
+_BOUNDARY_SCRIPT_TERM_RE = re.compile(
+    r"[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF\u0600-\u06FF'’\- ]+"
+)
+
+
+def _nfkc_clean(text: str) -> str:
+    """Normalize compatibility forms (e.g., full-width ASCII) and strip whitespace."""
+    return unicodedata.normalize("NFKC", str(text or "")).strip()
+
+
+def _is_boundary_script_term(norm_term: str) -> bool:
+    """Return True if term is purely Latin/Cyrillic/Arabic/digits/punctuation needing word boundaries."""
+    return bool(norm_term and _BOUNDARY_SCRIPT_TERM_RE.fullmatch(norm_term))
+
+
+def _term_match_key(raw_term: str) -> str:
+    """Return canonical NFKC-normalized lookup key (lowercased for boundary-script terms)."""
+    norm = _nfkc_clean(raw_term)
+    if not norm:
+        return ""
+    return norm.lower() if _is_boundary_script_term(norm) else norm
+
+
+def _build_boundary_term_re(norm_term: str) -> re.Pattern[str]:
+    """Compile case-insensitive Unicode word-boundary regex for Latin/Cyrillic/Arabic source terms."""
+    return re.compile(
+        r"(?<!\w)" + re.escape(norm_term) + r"(?!\w)",
+        re.IGNORECASE | re.UNICODE,
+    )
+
+
+def _term_matches_normalized_blob(
+    raw_term: str,
+    norm_blob: str,
+    norm_blob_lower: str,
+) -> bool:
+    """Return True when raw_term matches norm_blob using NFKC + boundary-aware rules."""
+    norm_term = _nfkc_clean(raw_term)
+    if not norm_term:
+        return False
+    if _is_boundary_script_term(norm_term):
+        if norm_term.lower() not in norm_blob_lower:
+            return False
+        return bool(_build_boundary_term_re(norm_term).search(norm_blob))
+    return norm_term in norm_blob
+
+
 def match_bible_entries(
     source_blob: str,
     bible: dict[str, Any],
 ) -> dict[str, Any]:
-    """Match Story Bible entries using longest-match-first span masking."""
-    candidate_terms: set[str] = set()
+    """Match Story Bible entries using NFKC normalization, word boundaries, and longest-match-first masking."""
+    norm_blob = unicodedata.normalize("NFKC", source_blob or "")
+    norm_blob_lower = norm_blob.lower()
+    norm_blob_chars = set(norm_blob)
+
+    candidates_by_key: dict[str, tuple[str, bool]] = {}
+
+    def _register_term(raw_term: Any) -> None:
+        norm = _nfkc_clean(str(raw_term or ""))
+        if not norm:
+            return
+        is_boundary = _is_boundary_script_term(norm)
+        key = norm.lower() if is_boundary else norm
+        if key not in candidates_by_key:
+            candidates_by_key[key] = (norm, is_boundary)
+
     for char in bible.get("characters", []):
-        zh = str(char.get("zh", "")).strip()
-        if zh:
-            candidate_terms.add(zh)
+        _register_term(char.get("zh", ""))
         for alias in char.get("aliases", []):
-            cleaned = str(alias).strip()
-            if cleaned:
-                candidate_terms.add(cleaned)
+            _register_term(alias)
 
     for ladder in bible.get("hierarchies", []):
         for tier in ladder.get("tiers", []):
-            zh = str(tier.get("zh", "")).strip()
-            if zh:
-                candidate_terms.add(zh)
+            _register_term(tier.get("zh", ""))
 
     for entry in bible.get("lore_entries", []):
-        zh = str(entry.get("zh", "")).strip()
-        if zh:
-            candidate_terms.add(zh)
+        _register_term(entry.get("zh", ""))
 
-    blob_chars = set(source_blob)
-    present_terms = [
-        term
-        for term in candidate_terms
-        if term and term[0] in blob_chars and term in source_blob
-    ]
+    present_candidates: list[tuple[str, str, bool]] = []
+    for key, (norm_term, is_boundary) in candidates_by_key.items():
+        if is_boundary:
+            if key in norm_blob_lower:
+                present_candidates.append((key, norm_term, True))
+        else:
+            if norm_term[0] in norm_blob_chars and norm_term in norm_blob:
+                present_candidates.append((key, norm_term, False))
 
-    remaining_blob = source_blob
-    matched_terms: set[str] = set()
-    for term in sorted(present_terms, key=lambda t: (-len(t), t)):
-        if term in remaining_blob:
-            matched_terms.add(term)
-            remaining_blob = remaining_blob.replace(term, "\x00" * len(term))
+    remaining_blob = norm_blob
+    matched_keys: set[str] = set()
+    for key, norm_term, is_boundary in sorted(
+        present_candidates, key=lambda item: (-len(item[1]), item[1])
+    ):
+        if is_boundary:
+            pat = _build_boundary_term_re(norm_term)
+            if pat.search(remaining_blob):
+                matched_keys.add(key)
+                remaining_blob = pat.sub(
+                    lambda m: "\x00" * (m.end() - m.start()),
+                    remaining_blob,
+                )
+        else:
+            if norm_term in remaining_blob:
+                matched_keys.add(key)
+                remaining_blob = remaining_blob.replace(
+                    norm_term, "\x00" * len(norm_term)
+                )
 
     matched_characters: list[dict[str, Any]] = []
     required_glossary: list[tuple[str, str]] = []
@@ -452,8 +521,9 @@ def match_bible_entries(
         zh = str(char.get("zh", "")).strip()
         en = str(char.get("en", "")).strip()
         aliases = [str(a).strip() for a in char.get("aliases", []) if str(a).strip()]
-        zh_matched = bool(zh and zh in matched_terms)
-        alias_matched = any(alias in matched_terms for alias in aliases)
+        zh_key = _term_match_key(zh)
+        zh_matched = bool(zh_key and zh_key in matched_keys)
+        alias_matched = any(_term_match_key(alias) in matched_keys for alias in aliases)
         if zh_matched or alias_matched:
             matched_characters.append(char)
             if zh_matched and _is_strict_entry(char):
@@ -463,7 +533,9 @@ def match_bible_entries(
     for ladder in bible.get("hierarchies", []):
         tiers = sorted(ladder.get("tiers", []), key=lambda t: int(t.get("order", 0)))
         matched_tiers = [
-            tier for tier in tiers if str(tier.get("zh", "")).strip() in matched_terms
+            tier
+            for tier in tiers
+            if _term_match_key(str(tier.get("zh", ""))) in matched_keys
         ]
         if matched_tiers:
             ladder_out: dict[str, Any] = {"name": ladder.get("name", ""), "tiers": tiers}
@@ -481,7 +553,8 @@ def match_bible_entries(
     matched_lore: list[dict[str, Any]] = []
     for entry in bible.get("lore_entries", []):
         zh = str(entry.get("zh", "")).strip()
-        if zh and zh in matched_terms:
+        zh_key = _term_match_key(zh)
+        if zh_key and zh_key in matched_keys:
             matched_lore.append(entry)
             if _is_strict_entry(entry):
                 _add_glossary_pair(zh, str(entry.get("en", "")))
@@ -506,6 +579,8 @@ def build_chapter_context(
 ) -> dict[str, Any]:
     """Pre-filter Story Bible context, calques, lookahead preview, and subtext scout notes."""
     source_blob = f"{chapter['title']}\n{chapter['text']}"
+    norm_blob = unicodedata.normalize("NFKC", source_blob)
+    norm_blob_lower = norm_blob.lower()
     index = int(chapter["index"])
     resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
@@ -519,18 +594,45 @@ def build_chapter_context(
         calque_map = load_calques(source_lang=resolved_lang)
     else:
         calque_map = {}
+
+    locked_source_keys: set[str] = set()
+    for char in matched["characters"]:
+        ck = _term_match_key(str(char.get("zh", "")))
+        if ck:
+            locked_source_keys.add(ck)
+        for alias in char.get("aliases", []):
+            ak = _term_match_key(str(alias))
+            if ak:
+                locked_source_keys.add(ak)
+    for entry in matched["lore_entries"]:
+        lk = _term_match_key(str(entry.get("zh", "")))
+        if lk:
+            locked_source_keys.add(lk)
+
     matched_calques = [
         {"zh": zh, "guidance": guide}
         for zh, guide in calque_map.items()
-        if zh and zh in source_blob
+        if zh
+        and _term_match_key(zh) not in locked_source_keys
+        and _term_matches_normalized_blob(zh, norm_blob, norm_blob_lower)
     ]
     cleaned_preview = (
         re.sub(r"\s+", " ", str(next_chapter_preview)).strip() or None
         if next_chapter_preview
         else None
     )
+    raw_bible_target = (
+        str(bible.get("target_lang") or "").strip()
+        if isinstance(bible, dict)
+        else ""
+    )
+    bible_target_lang = (
+        lang_profiles.normalize_target_lang(raw_bible_target)
+        if raw_bible_target
+        else None
+    )
 
-    return {
+    ctx: dict[str, Any] = {
         "world_profile": {
             "genre": world_profile.get("genre", ""),
             "tone": world_profile.get("tone", ""),
@@ -545,6 +647,9 @@ def build_chapter_context(
         "calques": matched_calques,
         "scout_notes": [dict(n) for n in (scout_notes or []) if isinstance(n, dict)],
     }
+    if bible_target_lang is not None:
+        ctx["bible_target_lang"] = bible_target_lang
+    return ctx
 
 def build_book_cache_prefix(
     bible: dict[str, Any],

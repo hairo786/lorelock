@@ -8,6 +8,8 @@ import os
 import re
 import shutil
 import sys
+import threading
+import uuid
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Literal
@@ -18,8 +20,11 @@ _SRC_DIR = Path(__file__).resolve().parent.parent
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+import app_paths
 import glossary_packs
 import qa_utils
+
+_BIBLE_WRITE_LOCK = threading.RLock()
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -88,14 +93,22 @@ def _validate_book_dir(work_dir: Path, slug: str) -> Path:
 
 def _atomic_write_json_with_bak(path: Path, data: Any) -> None:
     """Create a .bak backup of existing JSON and write updated UTF-8 JSON atomically."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_file():
-        bak_path = path.with_name(path.name + ".bak")
-        shutil.copy2(path, bak_path)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    os.replace(tmp_path, path)
+    with _BIBLE_WRITE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file():
+            bak_path = path.with_name(path.name + ".bak")
+            shutil.copy2(path, bak_path)
+        tmp_path = path.with_name(f".{path.name}.tmp.{uuid.uuid4().hex[:8]}")
+        try:
+            with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            app_paths.replace_file_with_retry(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
 
 def _load_bible_raw(work_dir: Path, slug: str) -> tuple[Path, dict[str, Any]]:

@@ -41,6 +41,8 @@ export async function render(container, params = {}) {
   let activeTab = normalizeTab(params?.tab || params?.query?.get("tab"));
   let disposed = false;
   let activeSubCleanup = null;
+  let mountGen = 0;
+  let useInitialDeepLink = true;
 
   let selectedFile = null;
   let previewData = null;
@@ -97,6 +99,18 @@ export async function render(container, params = {}) {
         const next = normalizeTab(btn.getAttribute("data-lib-tab"));
         if (next !== activeTab) {
           activeTab = next;
+          useInitialDeepLink = false;
+          const nextHash =
+            next === "import"
+              ? "#/library?tab=import"
+              : next === "analytics"
+              ? "#/library?tab=analytics"
+              : "#/library";
+          try {
+            window.history.replaceState(null, "", nextHash);
+          } catch {
+            // ignore
+          }
           mountCurrentTab();
         }
       });
@@ -125,7 +139,7 @@ export async function render(container, params = {}) {
         <div class="card" style="border-color:rgba(16,185,129,0.45); background:rgba(16,185,129,0.08);">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
             <div>
-              <strong style="color:#34d399;">Imported "${escapeHtml(lastImported.slug)}"</strong>
+              <strong style="color:var(--accent-ok, var(--status-pass));">Imported "${escapeHtml(lastImported.slug)}"</strong>
               <div class="text-muted" style="font-size:0.82rem; margin-top:0.2rem;">
                 Staged in your private library and ready for Story Bible extraction &amp; translation.
               </div>
@@ -291,7 +305,7 @@ export async function render(container, params = {}) {
         showToast(err?.message || "Preview failed.", "error");
       } finally {
         previewing = false;
-        if (!disposed) renderImportTab(host);
+        if (!disposed && activeTab === "import" && host.isConnected) renderImportTab(host);
       }
     });
 
@@ -320,7 +334,7 @@ export async function render(container, params = {}) {
         showToast(err?.message || "Import failed.", "error");
       } finally {
         importing = false;
-        if (!disposed) renderImportTab(host);
+        if (!disposed && activeTab === "import" && host.isConnected) renderImportTab(host);
       }
     });
 
@@ -355,20 +369,45 @@ export async function render(container, params = {}) {
         showToast(err?.message || "Paste import failed.", "error");
       } finally {
         importing = false;
-        if (!disposed) renderImportTab(host);
+        if (!disposed && activeTab === "import" && host.isConnected) renderImportTab(host);
       }
     });
   }
 
   async function mountCurrentTab() {
+    const gen = ++mountGen;
     cleanupSubView();
     renderShell();
     const host = container.querySelector("#lib-subview-host");
-    if (!host || disposed) return;
+    if (!host || disposed || gen !== mountGen) return;
 
     if (activeTab === "import") {
       renderImportTab(host);
       return;
+    }
+
+    let subParams = params;
+    if (activeTab === "analytics") {
+      const subQuery = useInitialDeepLink && params?.query
+        ? new URLSearchParams(params.query.toString())
+        : new URLSearchParams();
+      const explicitSub = useInitialDeepLink
+        ? String(params?.sub || subQuery.get("sub") || "").trim().toLowerCase()
+        : "";
+      const currentQueryTab = String(subQuery.get("tab") || "").trim().toLowerCase();
+      if (explicitSub) {
+        subQuery.set("tab", explicitSub);
+      } else if (
+        useInitialDeepLink &&
+        !["economics", "characters", "search"].includes(currentQueryTab) &&
+        (params?.q || subQuery.get("q"))
+      ) {
+        subQuery.set("tab", "search");
+      }
+      if (useInitialDeepLink && params?.q && !subQuery.get("q")) {
+        subQuery.set("q", String(params.q));
+      }
+      subParams = { ...params, query: subQuery };
     }
 
     host.innerHTML = `<div class="card">Loading ${activeTab === "analytics" ? "Spend & Search" : "My Books"}...</div>`;
@@ -377,16 +416,22 @@ export async function render(container, params = {}) {
         activeTab === "analytics"
           ? await import("./analytics.js")
           : await import("./dashboard.js");
-      if (disposed) return;
-      const cleanup = await mod.render(host, params);
-      if (disposed) {
-        if (typeof cleanup === "function") cleanup();
+      if (disposed || gen !== mountGen) return;
+      const cleanup = await mod.render(host, subParams);
+      if (disposed || gen !== mountGen) {
+        if (typeof cleanup === "function") {
+          try {
+            cleanup();
+          } catch (err) {
+            console.error("Stale library subview cleanup error:", err);
+          }
+        }
         return;
       }
       activeSubCleanup = typeof cleanup === "function" ? cleanup : null;
     } catch (err) {
-      if (!disposed) {
-        host.innerHTML = `<div class="card"><p style="color:#f87171;">Failed to load section: ${escapeHtml(err?.message || err)}</p></div>`;
+      if (!disposed && gen === mountGen) {
+        host.innerHTML = `<div class="card"><p style="color:var(--accent-err, var(--status-fail));">Failed to load section: ${escapeHtml(err?.message || err)}</p></div>`;
       }
     }
   }
@@ -395,6 +440,7 @@ export async function render(container, params = {}) {
 
   return () => {
     disposed = true;
+    mountGen += 1;
     cleanupSubView();
   };
 }

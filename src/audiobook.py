@@ -7,18 +7,22 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+import urllib.parse
 import wave
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     import app_paths
@@ -27,6 +31,10 @@ except ImportError:
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 VALID_FORMATS = ("m4b", "mp3_zip", "both")
+LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
+_PIPER_VOICE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_PITCH_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:Hz|%|st)$", re.IGNORECASE)
+_SAPI_PITCH_KEYWORDS = frozenset({"x-low", "low", "medium", "high", "x-high", "default"})
 
 _COVER_EXTENSIONS = (".png", ".jpg", ".jpeg")
 _HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
@@ -214,7 +222,7 @@ def _validate_slug(slug: str) -> str:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Atomically write bytes to `path` using a temp file and `os.replace`."""
+    """Atomically write bytes to `path` using a temp file and retry-safe replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
@@ -222,7 +230,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        app_paths.replace_file_with_retry(tmp, path)
     finally:
         if tmp.exists():
             try:
@@ -240,7 +248,156 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
 def _atomic_replace_file(src_tmp: Path, dest: Path) -> None:
     """Move `src_tmp` onto `dest` atomically, creating parent directories."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(src_tmp, dest)
+    app_paths.replace_file_with_retry(src_tmp, dest)
+
+
+class _TransientTTSError(RuntimeError):
+    """Transient cloud/HTTP TTS failure eligible for retry with backoff."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    """Extract numeric Retry-After seconds from an HTTP headers mapping if present."""
+    if not headers or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        val = float(str(raw).strip())
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _is_transient_tts_error(exc: BaseException) -> bool:
+    """Return True if `exc` represents a transient network/rate-limit/5xx TTS failure."""
+    if isinstance(exc, _TransientTTSError):
+        return True
+
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            status_code = getattr(resp, "status_code", None)
+    if status_code is None:
+        code_attr = getattr(exc, "code", None)
+        if isinstance(code_attr, int):
+            status_code = code_attr
+    if isinstance(status_code, int):
+        return status_code in (408, 429) or 500 <= status_code < 600
+
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if isinstance(exc, OSError) and not isinstance(
+        exc, (FileNotFoundError, IsADirectoryError, NotADirectoryError)
+    ):
+        return True
+
+    try:
+        import requests
+
+        if isinstance(exc, requests.RequestException):
+            return True
+    except ImportError:
+        pass
+
+    cls_name = type(exc).__name__
+    if cls_name in {
+        "RateLimitError",
+        "APITimeoutError",
+        "APIConnectionError",
+        "InternalServerError",
+        "ServiceUnavailable",
+        "TooManyRequests",
+        "ClientError",
+        "ServerDisconnectedError",
+        "WSServerHandshakeError",
+        "NoAudioReceived",
+    }:
+        return True
+
+    msg = str(exc).lower()
+    if any(
+        token in msg
+        for token in (
+            "429",
+            "rate limit",
+            "too many requests",
+            "500",
+            "502",
+            "503",
+            "504",
+            "temporarily unavailable",
+            "service unavailable",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection aborted",
+        )
+    ):
+        return True
+    return False
+
+
+def _call_with_tts_retry(
+    fn: Callable[[], Any],
+    max_retries: int = 4,
+    *,
+    base_delay: float = 1.0,
+    max_delay: float = 30.0,
+) -> Any:
+    """Execute `fn` with exponential backoff + jitter for transient cloud TTS errors."""
+    total_attempts = max(0, int(max_retries)) + 1
+    for attempt in range(total_attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt + 1 >= total_attempts or not _is_transient_tts_error(exc):
+                raise
+            exp_delay = min(float(max_delay), float(base_delay) * (2 ** attempt))
+            retry_after = getattr(exc, "retry_after", None)
+            if isinstance(retry_after, (int, float)) and retry_after > 0:
+                exp_delay = max(exp_delay, min(float(max_delay), float(retry_after)))
+            jitter = random.uniform(0.0, exp_delay * 0.25)
+            time.sleep(exp_delay + jitter)
+    raise RuntimeError("Unreachable TTS retry exit")
+
+
+def _validate_piper_voice(voice: str) -> str:
+    """Validate Piper voice identifier against safe filename characters (block path traversal)."""
+    cleaned = str(voice or "").strip()
+    if not cleaned or not _PIPER_VOICE_RE.fullmatch(cleaned) or ".." in cleaned or cleaned == ".":
+        raise ValueError(
+            f"Invalid Piper voice name {voice!r}: must match ^[A-Za-z0-9._-]+$ without path traversal."
+        )
+    return cleaned
+
+
+def _normalize_pitch(pitch: str | None) -> str:
+    """Normalize and validate an optional TTS pitch offset (default '+0Hz')."""
+    cleaned = str(pitch or "").strip()
+    if not cleaned:
+        return "+0Hz"
+    if _PITCH_RE.fullmatch(cleaned) or cleaned.lower() in _SAPI_PITCH_KEYWORDS:
+        return cleaned
+    return "+0Hz"
+
+
+def _is_default_pitch(pitch: str) -> bool:
+    """Return True if `pitch` represents zero pitch shift."""
+    low = (pitch or "").strip().lower()
+    return low in ("", "default", "+0hz", "-0hz", "0hz", "+0%", "-0%", "0%", "+0st", "-0st", "0st")
 
 
 def _find_binary(name: str, env_override: str) -> str | None:
@@ -628,66 +785,180 @@ def _wrap_pcm_as_wav(pcm_bytes: bytes, wav_path: Path, sample_rate: int = 24000)
         wf.writeframes(pcm_bytes)
 
 
-def _run_ffmpeg(args: list[str], *, error_context: str) -> None:
-    """Execute ffmpeg with captured output, raising a descriptive RuntimeError on failure."""
+def _run_ffmpeg(
+    args: list[str],
+    *,
+    error_context: str,
+    timeout: int | float = 300,
+) -> None:
+    """Execute ffmpeg with captured output and timeout, raising RuntimeError on failure."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError(f"ffmpeg is required for {error_context}, but was not found on PATH.")
-    proc = subprocess.run(
-        [ffmpeg, "-y", *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        **app_paths.subprocess_no_window_kwargs(),
-    )
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-y", *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            **app_paths.subprocess_no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"ffmpeg timed out after {timeout}s during {error_context}."
+        ) from exc
     if proc.returncode != 0:
         stderr_tail = (proc.stderr or proc.stdout or "").strip()[-800:]
         raise RuntimeError(f"ffmpeg failed during {error_context} (exit {proc.returncode}): {stderr_tail}")
 
 
-def _transcode_to_mp3(input_audio: Path, out_mp3: Path, *, bitrate: str = "128k") -> None:
-    """Transcode any audio input (e.g. WAV) to MP3 via ffmpeg."""
-    _run_ffmpeg(
-        [
-            "-i",
-            str(input_audio),
-            "-vn",
-            "-codec:a",
-            "libmp3lame",
-            "-b:a",
-            bitrate,
-            "-f",
-            "mp3",
-            str(out_mp3),
-        ],
-        error_context=f"MP3 transcode ({input_audio.name})",
+def _is_loudnorm_lame_silence_crash(exc: Exception) -> bool:
+    """Return True when FFmpeg's loudnorm+libmp3lame aborts on pure digital silence."""
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "psymodel",
+            "assertion failed",
+            "3221226505",
+            "exit -6",
+            "exit 134",
+            "loudnorm",
+        )
     )
 
 
+def _transcode_to_mp3(
+    input_audio: Path,
+    out_mp3: Path,
+    *,
+    bitrate: str = "128k",
+    loudnorm: bool = False,
+) -> None:
+    """Transcode any audio input (e.g. WAV) to MP3 via ffmpeg, optionally applying loudnorm."""
+    def _build_args(use_loudnorm: bool) -> list[str]:
+        args: list[str] = ["-i", str(input_audio), "-vn"]
+        if use_loudnorm:
+            args.extend(["-af", LOUDNORM_FILTER, "-ar", "44100", "-ac", "2"])
+        elif loudnorm:
+            args.extend(["-ar", "44100", "-ac", "2"])
+        args.extend(
+            [
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                bitrate,
+                "-f",
+                "mp3",
+                str(out_mp3),
+            ]
+        )
+        return args
+
+    try:
+        _run_ffmpeg(_build_args(loudnorm), error_context=f"MP3 transcode ({input_audio.name})")
+    except RuntimeError as exc:
+        if loudnorm and _is_loudnorm_lame_silence_crash(exc):
+            _run_ffmpeg(_build_args(False), error_context=f"MP3 transcode ({input_audio.name})")
+            return
+        raise
+
+
 def _escape_concat_path(path: Path) -> str:
-    """Format a path safely for FFmpeg's concat demuxer file list."""
+    """Format a path safely for FFmpeg's concat demuxer file list (rejecting newlines)."""
+    raw = str(path)
+    if "\r" in raw or "\n" in raw:
+        raise ValueError(f"Unsafe newline character in FFmpeg concat path: {raw!r}")
     posix = path.resolve().as_posix()
+    if "\r" in posix or "\n" in posix:
+        raise ValueError(f"Unsafe newline character in FFmpeg concat path: {posix!r}")
     return posix.replace("'", r"'\''")
 
 
-def _concat_mp3_chunks(chunk_files: list[Path], tmp_out: Path) -> None:
-    """Concatenate one or more MP3 chunk files into `tmp_out`."""
+def _concat_mp3_chunks(
+    chunk_files: list[Path],
+    tmp_out: Path,
+    *,
+    loudnorm: bool = False,
+    reencode: bool = False,
+    bitrate: str = "128k",
+) -> None:
+    """Concatenate one or more audio chunk files into `tmp_out` (with optional loudnorm/re-encode)."""
     if not chunk_files:
         raise ValueError("No audio chunks to concatenate.")
+
+    ffmpeg = find_ffmpeg()
     if len(chunk_files) == 1:
+        if ffmpeg and (loudnorm or reencode):
+            def _single_args(use_loudnorm: bool) -> list[str]:
+                args: list[str] = ["-i", str(chunk_files[0]), "-vn"]
+                if use_loudnorm:
+                    args.extend(["-af", LOUDNORM_FILTER])
+                args.extend(
+                    [
+                        "-ar",
+                        "44100",
+                        "-ac",
+                        "2",
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        bitrate,
+                        "-f",
+                        "mp3",
+                        str(tmp_out),
+                    ]
+                )
+                return args
+
+            try:
+                _run_ffmpeg(_single_args(loudnorm), error_context="MP3 audio mastering")
+            except RuntimeError as exc:
+                if loudnorm and _is_loudnorm_lame_silence_crash(exc):
+                    _run_ffmpeg(_single_args(False), error_context="MP3 audio mastering")
+                    return
+                raise
+            return
         shutil.copy2(chunk_files[0], tmp_out)
         return
 
-    ffmpeg = find_ffmpeg()
     if ffmpeg:
         concat_list = tmp_out.with_suffix(".concat.txt")
         lines = [f"file '{_escape_concat_path(p)}'" for p in chunk_files]
         concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
         try:
-            _run_ffmpeg(
-                [
+            def _concat_args(use_loudnorm: bool) -> list[str]:
+                if use_loudnorm or reencode:
+                    cmd: list[str] = [
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(concat_list),
+                    ]
+                    if use_loudnorm:
+                        cmd.extend(["-af", LOUDNORM_FILTER])
+                    cmd.extend(
+                        [
+                            "-ar",
+                            "44100",
+                            "-ac",
+                            "2",
+                            "-c:a",
+                            "libmp3lame",
+                            "-b:a",
+                            bitrate,
+                            "-f",
+                            "mp3",
+                            str(tmp_out),
+                        ]
+                    )
+                    return cmd
+                return [
                     "-f",
                     "concat",
                     "-safe",
@@ -699,9 +970,15 @@ def _concat_mp3_chunks(chunk_files: list[Path], tmp_out: Path) -> None:
                     "-f",
                     "mp3",
                     str(tmp_out),
-                ],
-                error_context="MP3 chunk concatenation",
-            )
+                ]
+
+            try:
+                _run_ffmpeg(_concat_args(loudnorm), error_context="MP3 chunk concatenation")
+            except RuntimeError as exc:
+                if loudnorm and _is_loudnorm_lame_silence_crash(exc):
+                    _run_ffmpeg(_concat_args(False), error_context="MP3 chunk concatenation")
+                    return
+                raise
             return
         finally:
             if concat_list.exists():
@@ -768,10 +1045,25 @@ def _concat_wav_files(wav_files: list[Path], out_wav: Path) -> None:
             out_wf.writeframes(chunk)
 
 
-def _concat_audio_segments(segment_files: list[Path], out_path: Path) -> None:
-    """Concatenate multi-voice chapter segments (pure Python WAV or FFmpeg MP3)."""
+def _concat_audio_segments(
+    segment_files: list[Path],
+    out_path: Path,
+    *,
+    loudnorm: bool = True,
+    bitrate: str = "128k",
+) -> None:
+    """Concatenate multi-voice chapter segments cleanly with uniform mastering or WAV fallback."""
     if not segment_files:
         raise ValueError("No audio segments to concatenate.")
+    if find_ffmpeg():
+        _concat_mp3_chunks(
+            segment_files,
+            out_path,
+            loudnorm=loudnorm,
+            reencode=True,
+            bitrate=bitrate,
+        )
+        return
     if len(segment_files) == 1:
         shutil.copy2(segment_files[0], out_path)
         return
@@ -779,7 +1071,7 @@ def _concat_audio_segments(segment_files: list[Path], out_path: Path) -> None:
     if all_wav:
         _concat_wav_files(segment_files, out_path)
         return
-    _concat_mp3_chunks(segment_files, out_path)
+    _concat_mp3_chunks(segment_files, out_path, loudnorm=False, reencode=False, bitrate=bitrate)
 
 
 def _resolve_backend_voice(backend: str, voice: str | None) -> str:
@@ -788,7 +1080,10 @@ def _resolve_backend_voice(backend: str, voice: str | None) -> str:
         supported = ", ".join(sorted(BACKEND_SPECS))
         raise ValueError(f"Unknown TTS backend {backend!r}. Supported: {supported}")
     cleaned = (voice or "").strip()
-    return cleaned or str(BACKEND_SPECS[backend]["default_voice"])
+    resolved = cleaned or str(BACKEND_SPECS[backend]["default_voice"])
+    if backend == "piper":
+        return _validate_piper_voice(resolved)
+    return resolved
 
 
 def synthesize_chapter_mp3(
@@ -799,10 +1094,13 @@ def synthesize_chapter_mp3(
     voice: str | None = None,
     model: str | None = None,
     rate: str = "+0%",
+    pitch: str = "+0Hz",
     bitrate: str = "128k",
+    loudnorm: bool = False,
 ) -> Path:
     """Synthesize spoken `text` into an MP3 file at `out_mp3` using the chosen backend."""
     resolved_voice = _resolve_backend_voice(backend, voice)
+    resolved_pitch = _normalize_pitch(pitch)
     chunks = chunk_text(text, max_chars=3000)
     if not chunks:
         raise ValueError("Cannot synthesize empty chapter text.")
@@ -819,24 +1117,33 @@ def synthesize_chapter_mp3(
                 wav_path = tmp_dir / "silent.wav"
                 _write_silence_wav(wav_path, duration_sec=0.3, sample_rate=22050)
                 if find_ffmpeg():
-                    _transcode_to_mp3(wav_path, tmp_final, bitrate="64k")
+                    _transcode_to_mp3(wav_path, tmp_final, bitrate="64k", loudnorm=loudnorm)
                 else:
                     shutil.copy2(wav_path, tmp_final)
 
             elif backend == "edge":
                 import edge_tts
 
-                async def _synth_edge() -> list[Path]:
-                    files: list[Path] = []
-                    for idx, chunk in enumerate(chunks):
-                        part_path = tmp_dir / f"chunk_{idx:04d}.mp3"
-                        comm = edge_tts.Communicate(chunk, voice=resolved_voice, rate=rate)
-                        await comm.save(str(part_path))
-                        files.append(part_path)
-                    return files
+                chunk_files: list[Path] = []
+                for idx, chunk in enumerate(chunks):
+                    part_path = tmp_dir / f"chunk_{idx:04d}.mp3"
 
-                chunk_files = _run_coro(_synth_edge())
-                _concat_mp3_chunks(chunk_files, tmp_final)
+                    def _do_edge_chunk(c: str = chunk, p: Path = part_path) -> Path:
+                        async def _run_edge() -> None:
+                            comm = edge_tts.Communicate(
+                                c,
+                                voice=resolved_voice,
+                                rate=rate,
+                                pitch=resolved_pitch,
+                            )
+                            await comm.save(str(p))
+
+                        _run_coro(_run_edge())
+                        return p
+
+                    _call_with_tts_retry(_do_edge_chunk)
+                    chunk_files.append(part_path)
+                _concat_mp3_chunks(chunk_files, tmp_final, loudnorm=loudnorm, bitrate=bitrate)
 
             elif backend == "openai":
                 from openai import OpenAI
@@ -852,13 +1159,17 @@ def synthesize_chapter_mp3(
                 chunk_files = []
                 for idx, chunk in enumerate(chunks):
                     part_path = tmp_dir / f"chunk_{idx:04d}.mp3"
-                    resp = client.audio.speech.create(
-                        model=resolved_model,
-                        voice=resolved_voice,
-                        input=chunk,
-                        response_format="mp3",
-                        speed=speed,
-                    )
+
+                    def _do_openai_chunk(c: str = chunk) -> Any:
+                        return client.audio.speech.create(
+                            model=resolved_model,
+                            voice=resolved_voice,
+                            input=c,
+                            response_format="mp3",
+                            speed=speed,
+                        )
+
+                    resp = _call_with_tts_retry(_do_openai_chunk)
                     if hasattr(resp, "content") and isinstance(resp.content, (bytes, bytearray)):
                         part_path.write_bytes(bytes(resp.content))
                     elif hasattr(resp, "read"):
@@ -868,7 +1179,7 @@ def synthesize_chapter_mp3(
                     else:
                         raise RuntimeError("Unexpected OpenAI speech response format.")
                     chunk_files.append(part_path)
-                _concat_mp3_chunks(chunk_files, tmp_final)
+                _concat_mp3_chunks(chunk_files, tmp_final, loudnorm=loudnorm, bitrate=bitrate)
 
             elif backend == "gemini":
                 if not find_ffmpeg():
@@ -885,20 +1196,23 @@ def synthesize_chapter_mp3(
                 )
                 chunk_files = []
                 for idx, chunk in enumerate(chunks):
-                    resp = client.models.generate_content(
-                        model=resolved_model,
-                        contents=chunk,
-                        config=types.GenerateContentConfig(
-                            response_modalities=["AUDIO"],
-                            speech_config=types.SpeechConfig(
-                                voice_config=types.VoiceConfig(
-                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                        voice_name=resolved_voice
+                    def _do_gemini_chunk(c: str = chunk) -> Any:
+                        return client.models.generate_content(
+                            model=resolved_model,
+                            contents=c,
+                            config=types.GenerateContentConfig(
+                                response_modalities=["AUDIO"],
+                                speech_config=types.SpeechConfig(
+                                    voice_config=types.VoiceConfig(
+                                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                            voice_name=resolved_voice
+                                        )
                                     )
-                                )
+                                ),
                             ),
-                        ),
-                    )
+                        )
+
+                    resp = _call_with_tts_retry(_do_gemini_chunk)
                     audio_bytes = b""
                     mime_type = ""
                     candidates = getattr(resp, "candidates", None) or []
@@ -928,7 +1242,7 @@ def synthesize_chapter_mp3(
                             _wrap_pcm_as_wav(audio_bytes, part_wav, sample_rate=sample_rate)
                         _transcode_to_mp3(part_wav, part_mp3, bitrate=bitrate)
                     chunk_files.append(part_mp3)
-                _concat_mp3_chunks(chunk_files, tmp_final)
+                _concat_mp3_chunks(chunk_files, tmp_final, loudnorm=loudnorm, bitrate=bitrate)
 
             elif backend == "sapi":
                 if sys.platform != "win32":
@@ -944,6 +1258,9 @@ def synthesize_chapter_mp3(
                 env["LORELOCK_SAPI_OUT"] = str(out_wav)
                 env["LORELOCK_SAPI_RATE"] = str(_rate_to_sapi_int(rate))
                 env["LORELOCK_SAPI_VOICE"] = "" if resolved_voice == "default" else resolved_voice
+                env["LORELOCK_SAPI_PITCH"] = (
+                    "" if _is_default_pitch(resolved_pitch) else resolved_pitch
+                )
 
                 ps_script = (
                     "Add-Type -AssemblyName System.Speech; "
@@ -952,25 +1269,35 @@ def synthesize_chapter_mp3(
                     "if ($env:LORELOCK_SAPI_VOICE) { $synth.SelectVoice($env:LORELOCK_SAPI_VOICE) }; "
                     "$synth.SetOutputToWaveFile($env:LORELOCK_SAPI_OUT); "
                     "$txt = Get-Content -LiteralPath $env:LORELOCK_SAPI_IN -Raw -Encoding UTF8; "
-                    "$synth.Speak($txt); "
+                    "if ($env:LORELOCK_SAPI_PITCH) { "
+                    "  $esc = [System.Security.SecurityElement]::Escape($txt); "
+                    "  $p = [System.Security.SecurityElement]::Escape($env:LORELOCK_SAPI_PITCH); "
+                    "  $ssml = \"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><prosody pitch='$p'>$esc</prosody></speak>\"; "
+                    "  try { $synth.SpeakSsml($ssml) } catch { $synth.Speak($txt) } "
+                    "} else { $synth.Speak($txt) }; "
                     "$synth.Dispose()"
                 )
-                proc = subprocess.run(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    **app_paths.subprocess_no_window_kwargs(),
-                )
+                try:
+                    proc = subprocess.run(
+                        ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=300,
+                        check=False,
+                        **app_paths.subprocess_no_window_kwargs(),
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError("Windows SAPI synthesis timed out after 300s.") from exc
                 if proc.returncode != 0 or not out_wav.is_file():
                     err = (proc.stderr or proc.stdout or "").strip()[-600:]
                     raise RuntimeError(f"Windows SAPI synthesis failed: {err}")
-                _transcode_to_mp3(out_wav, tmp_final, bitrate=bitrate)
+                _transcode_to_mp3(out_wav, tmp_final, bitrate=bitrate, loudnorm=loudnorm)
 
             elif backend == "piper":
+                safe_piper_voice = _validate_piper_voice(resolved_voice)
                 if not find_ffmpeg():
                     raise RuntimeError("ffmpeg is required for the 'piper' TTS backend.")
                 piper_bin = _find_binary("piper", "PIPER_PATH")
@@ -986,11 +1313,16 @@ def synthesize_chapter_mp3(
                     )
                 model_path = Path(raw_model_path)
                 if model_path.is_dir():
-                    candidate_onnx = model_path / f"{resolved_voice}.onnx"
+                    model_dir_resolved = model_path.resolve()
+                    candidate_onnx = (model_dir_resolved / f"{safe_piper_voice}.onnx").resolve()
+                    if not candidate_onnx.is_relative_to(model_dir_resolved):
+                        raise ValueError(
+                            f"Path traversal detected for Piper voice model: {safe_piper_voice!r}"
+                        )
                     if candidate_onnx.is_file():
                         model_path = candidate_onnx
                     else:
-                        onnx_files = sorted(model_path.glob("*.onnx"))
+                        onnx_files = sorted(model_dir_resolved.glob("*.onnx"))
                         if onnx_files:
                             model_path = onnx_files[0]
                 if not model_path.is_file():
@@ -1007,20 +1339,24 @@ def synthesize_chapter_mp3(
                 if speed != 1.0:
                     length_scale = max(0.25, min(4.0, 1.0 / speed))
                     cmd.extend(["--length_scale", f"{length_scale:.3f}"])
-                proc = subprocess.run(
-                    cmd,
-                    input=text,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    **app_paths.subprocess_no_window_kwargs(),
-                )
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        input=text,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=300,
+                        check=False,
+                        **app_paths.subprocess_no_window_kwargs(),
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError("Piper TTS synthesis timed out after 300s.") from exc
                 if proc.returncode != 0 or not out_wav.is_file():
                     err = (proc.stderr or proc.stdout or "").strip()[-600:]
                     raise RuntimeError(f"Piper TTS synthesis failed: {err}")
-                _transcode_to_mp3(out_wav, tmp_final, bitrate=bitrate)
+                _transcode_to_mp3(out_wav, tmp_final, bitrate=bitrate, loudnorm=loudnorm)
 
             elif backend == "kokoro":
                 if not find_ffmpeg():
@@ -1037,24 +1373,34 @@ def synthesize_chapter_mp3(
                     chunk_files = []
                     for idx, chunk in enumerate(chunks):
                         part_mp3 = tmp_dir / f"chunk_{idx:04d}.mp3"
-                        resp = requests.post(
-                            endpoint,
-                            json={
-                                "model": (model or "").strip() or "kokoro",
-                                "input": chunk,
-                                "voice": resolved_voice,
-                                "response_format": "mp3",
-                                "speed": speed,
-                            },
-                            timeout=120,
-                        )
-                        if resp.status_code >= 400:
-                            raise RuntimeError(
-                                f"Kokoro TTS HTTP error {resp.status_code}: {resp.text[:300]}"
+
+                        def _do_kokoro_chunk(c: str = chunk) -> bytes:
+                            resp = requests.post(
+                                endpoint,
+                                json={
+                                    "model": (model or "").strip() or "kokoro",
+                                    "input": c,
+                                    "voice": resolved_voice,
+                                    "response_format": "mp3",
+                                    "speed": speed,
+                                },
+                                timeout=120,
                             )
-                        part_mp3.write_bytes(resp.content)
+                            if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                                raise _TransientTTSError(
+                                    f"Kokoro TTS transient HTTP error {resp.status_code}: {resp.text[:300]}",
+                                    status_code=resp.status_code,
+                                    retry_after=_parse_retry_after(getattr(resp, "headers", None)),
+                                )
+                            if resp.status_code >= 400:
+                                raise RuntimeError(
+                                    f"Kokoro TTS HTTP error {resp.status_code}: {resp.text[:300]}"
+                                )
+                            return bytes(resp.content)
+
+                        part_mp3.write_bytes(_call_with_tts_retry(_do_kokoro_chunk))
                         chunk_files.append(part_mp3)
-                    _concat_mp3_chunks(chunk_files, tmp_final)
+                    _concat_mp3_chunks(chunk_files, tmp_final, loudnorm=loudnorm, bitrate=bitrate)
                 else:
                     from kokoro_onnx import Kokoro
                     import struct
@@ -1080,7 +1426,7 @@ def synthesize_chapter_mp3(
                         _wrap_pcm_as_wav(pcm_bytes, part_wav, sample_rate=int(sample_rate))
                         _transcode_to_mp3(part_wav, part_mp3, bitrate=bitrate)
                         chunk_files.append(part_mp3)
-                    _concat_mp3_chunks(chunk_files, tmp_final)
+                    _concat_mp3_chunks(chunk_files, tmp_final, loudnorm=loudnorm, bitrate=bitrate)
 
             elif backend == "elevenlabs":
                 import requests
@@ -1093,7 +1439,8 @@ def synthesize_chapter_mp3(
                 resolved_model = (model or "").strip() or str(
                     BACKEND_SPECS["elevenlabs"]["default_model"]
                 )
-                url = f"https://api.elevenlabs.io/v1/text-to-speech/{resolved_voice}"
+                encoded_voice = urllib.parse.quote(resolved_voice, safe="")
+                url = f"https://api.elevenlabs.io/v1/text-to-speech/{encoded_voice}"
                 headers = {
                     "xi-api-key": api_key,
                     "Content-Type": "application/json",
@@ -1102,23 +1449,33 @@ def synthesize_chapter_mp3(
                 chunk_files = []
                 for idx, chunk in enumerate(chunks):
                     part_mp3 = tmp_dir / f"chunk_{idx:04d}.mp3"
-                    resp = requests.post(
-                        url,
-                        headers=headers,
-                        json={
-                            "text": chunk,
-                            "model_id": resolved_model,
-                            "voice_settings": {"stability": 0.5, "similarity_boost": 0.75},
-                        },
-                        timeout=120,
-                    )
-                    if resp.status_code >= 400:
-                        raise RuntimeError(
-                            f"ElevenLabs TTS error {resp.status_code}: {resp.text[:300]}"
+
+                    def _do_elevenlabs_chunk(c: str = chunk) -> bytes:
+                        resp = requests.post(
+                            url,
+                            headers=headers,
+                            json={
+                                "text": c,
+                                "model_id": resolved_model,
+                                "voice_settings": {"stability": 0.5, "similarity_boost": 0.75},
+                            },
+                            timeout=120,
                         )
-                    part_mp3.write_bytes(resp.content)
+                        if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                            raise _TransientTTSError(
+                                f"ElevenLabs TTS transient error {resp.status_code}: {resp.text[:300]}",
+                                status_code=resp.status_code,
+                                retry_after=_parse_retry_after(getattr(resp, "headers", None)),
+                            )
+                        if resp.status_code >= 400:
+                            raise RuntimeError(
+                                f"ElevenLabs TTS error {resp.status_code}: {resp.text[:300]}"
+                            )
+                        return bytes(resp.content)
+
+                    part_mp3.write_bytes(_call_with_tts_retry(_do_elevenlabs_chunk))
                     chunk_files.append(part_mp3)
-                _concat_mp3_chunks(chunk_files, tmp_final)
+                _concat_mp3_chunks(chunk_files, tmp_final, loudnorm=loudnorm, bitrate=bitrate)
 
             elif backend == "openai_compat":
                 import requests
@@ -1143,25 +1500,35 @@ def synthesize_chapter_mp3(
                 chunk_files = []
                 for idx, chunk in enumerate(chunks):
                     part_mp3 = tmp_dir / f"chunk_{idx:04d}.mp3"
-                    resp = requests.post(
-                        endpoint,
-                        headers=headers,
-                        json={
-                            "model": resolved_model,
-                            "input": chunk,
-                            "voice": resolved_voice,
-                            "response_format": "mp3",
-                            "speed": speed,
-                        },
-                        timeout=120,
-                    )
-                    if resp.status_code >= 400:
-                        raise RuntimeError(
-                            f"Custom TTS endpoint error {resp.status_code}: {resp.text[:300]}"
+
+                    def _do_compat_chunk(c: str = chunk) -> bytes:
+                        resp = requests.post(
+                            endpoint,
+                            headers=headers,
+                            json={
+                                "model": resolved_model,
+                                "input": c,
+                                "voice": resolved_voice,
+                                "response_format": "mp3",
+                                "speed": speed,
+                            },
+                            timeout=120,
                         )
-                    part_mp3.write_bytes(resp.content)
+                        if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                            raise _TransientTTSError(
+                                f"Custom TTS transient error {resp.status_code}: {resp.text[:300]}",
+                                status_code=resp.status_code,
+                                retry_after=_parse_retry_after(getattr(resp, "headers", None)),
+                            )
+                        if resp.status_code >= 400:
+                            raise RuntimeError(
+                                f"Custom TTS endpoint error {resp.status_code}: {resp.text[:300]}"
+                            )
+                        return bytes(resp.content)
+
+                    part_mp3.write_bytes(_call_with_tts_retry(_do_compat_chunk))
                     chunk_files.append(part_mp3)
-                _concat_mp3_chunks(chunk_files, tmp_final)
+                _concat_mp3_chunks(chunk_files, tmp_final, loudnorm=loudnorm, bitrate=bitrate)
 
         _atomic_replace_file(tmp_final, out_mp3)
         return out_mp3
@@ -1181,32 +1548,36 @@ def probe_duration_ms(audio_path: Path) -> int:
 
     ffprobe = find_ffprobe()
     if ffprobe:
-        proc = subprocess.run(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                str(audio_path),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            **app_paths.subprocess_no_window_kwargs(),
-        )
-        if proc.returncode == 0:
-            raw = (proc.stdout or "").strip()
-            try:
-                seconds = float(raw)
-                if seconds > 0:
-                    return max(1, int(round(seconds * 1000.0)))
-            except ValueError:
-                pass
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(audio_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+                **app_paths.subprocess_no_window_kwargs(),
+            )
+            if proc.returncode == 0:
+                raw = (proc.stdout or "").strip()
+                try:
+                    seconds = float(raw)
+                    if seconds > 0:
+                        return max(1, int(round(seconds * 1000.0)))
+                except ValueError:
+                    pass
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     header = audio_path.read_bytes()[:4]
     if header == b"RIFF":
@@ -1572,10 +1943,21 @@ def _compute_chapter_hash(
     rate: str,
     spoken_text: str,
     *,
+    model: str | None = None,
+    bitrate: str | None = None,
+    ambient_mtime_ns: int | None = None,
     extra: Any = None,
 ) -> str:
-    """Compute SHA-256 cache key for `(backend, voice, rate, spoken_text)` and optional extras."""
+    """Compute SHA-256 cache key for chapter TTS settings, text, model, bitrate, and ambient mtime."""
     items: list[Any] = [backend, voice, rate, spoken_text]
+    if model is not None or bitrate is not None or ambient_mtime_ns is not None:
+        items.append(
+            {
+                "model": model or "",
+                "bitrate": bitrate or "",
+                "ambient_mtime_ns": ambient_mtime_ns,
+            }
+        )
     if extra is not None:
         items.append(extra)
     payload = json.dumps(
@@ -1601,6 +1983,38 @@ def _load_story_bible_for_book(work_book_dir: Path) -> dict[str, Any] | None:
     return None
 
 
+def _compute_segment_hash(
+    backend: str,
+    voice: str,
+    rate: str,
+    pitch: str,
+    model: str | None,
+    bitrate: str,
+    text: str,
+) -> str:
+    """Compute a deterministic short SHA-256 hash for a cached multi-voice segment."""
+    payload = json.dumps(
+        [backend, voice, rate, pitch, model or "", bitrate, text],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if `fn` (or a mock's `side_effect` function) accepts `kwarg`."""
+    target = getattr(fn, "side_effect", None)
+    if callable(target):
+        fn = target
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 def _synthesize_multivoice_chapter(
     raw_md: str,
     clean_title: str,
@@ -1616,8 +2030,13 @@ def _synthesize_multivoice_chapter(
     tagger_provider: str = "anthropic",
     tagger_model: str | None = None,
     script_cache_path: Path | None = None,
+    chapter_index: int | None = None,
+    segment_cache_dir: Path | None = None,
+    force: bool = False,
+    bitrate: str = "128k",
+    loudnorm: bool = True,
 ) -> None:
-    """Split chapter into attributed speaker segments, synthesize each, and concatenate."""
+    """Split chapter into attributed speaker segments, cache each segment, and master-concat."""
     import audiobook_cast
 
     segments = audiobook_cast.parse_chapter_script_smart(
@@ -1643,43 +2062,64 @@ def _synthesize_multivoice_chapter(
         f"{out_audio.name}.tmp.{os.getpid()}.{threading.get_ident()}"
     )
 
+    if segment_cache_dir is not None:
+        seg_dir = Path(segment_cache_dir)
+    elif chapter_index is not None:
+        seg_dir = out_audio.parent / "segments" / f"ch_{int(chapter_index):04d}"
+    else:
+        seg_dir = out_audio.parent / "segments" / out_audio.stem
+
+    if force and seg_dir.is_dir():
+        shutil.rmtree(seg_dir, ignore_errors=True)
+    seg_dir.mkdir(parents=True, exist_ok=True)
+
+    accepts_pitch = _callable_accepts_kwarg(synthesize_chapter_mp3, "pitch")
+
     try:
-        with tempfile.TemporaryDirectory(prefix="lorelock_mv_") as tmp_dir_str:
-            tmp_dir = Path(tmp_dir_str)
-            segment_files: list[Path] = []
-            for idx, seg in enumerate(segments):
-                seg_text = str(seg.get("text") or "").strip()
-                if not seg_text:
-                    continue
-                speaker = str(seg.get("speaker") or "narrator")
-                kind = str(seg.get("kind") or "narration")
+        segment_files: list[Path] = []
+        for seg in segments:
+            seg_text = str(seg.get("text") or "").strip()
+            if not seg_text:
+                continue
+            speaker = str(seg.get("speaker") or "narrator")
+            kind = str(seg.get("kind") or "narration")
 
-                if kind == "system" or speaker == "system":
-                    cfg = system_cfg
-                elif speaker in chars_cfg and isinstance(chars_cfg[speaker], dict):
-                    cfg = chars_cfg[speaker]
-                else:
-                    cfg = narrator_cfg
+            if kind == "system" or speaker == "system":
+                cfg = system_cfg
+            elif speaker in chars_cfg and isinstance(chars_cfg[speaker], dict):
+                cfg = chars_cfg[speaker]
+            else:
+                cfg = narrator_cfg
 
-                seg_voice = str(cfg.get("voice") or fallback_voice).strip() or fallback_voice
-                seg_rate = str(cfg.get("rate") or fallback_rate).strip() or fallback_rate
-                seg_path = tmp_dir / f"seg_{idx:04d}.mp3"
+            seg_voice = str(cfg.get("voice") or fallback_voice).strip() or fallback_voice
+            seg_rate = str(cfg.get("rate") or fallback_rate).strip() or fallback_rate
+            seg_pitch = _normalize_pitch(str(cfg.get("pitch") or "+0Hz"))
+            seg_hash = _compute_segment_hash(
+                backend, seg_voice, seg_rate, seg_pitch, model, bitrate, seg_text
+            )
+            seg_path = seg_dir / f"seg_{seg_hash}.mp3"
 
-                synthesize_chapter_mp3(
-                    seg_text,
-                    seg_path,
-                    backend=backend,
-                    voice=seg_voice,
-                    model=model,
-                    rate=seg_rate,
-                    bitrate="128k",
-                )
-                segment_files.append(seg_path)
+            if force or not (seg_path.is_file() and seg_path.stat().st_size > 0):
+                synth_kwargs: dict[str, Any] = {
+                    "backend": backend,
+                    "voice": seg_voice,
+                    "model": model,
+                    "rate": seg_rate,
+                    "bitrate": bitrate,
+                }
+                if accepts_pitch:
+                    synth_kwargs["pitch"] = seg_pitch
+                synthesize_chapter_mp3(seg_text, seg_path, **synth_kwargs)
+            segment_files.append(seg_path)
 
-            if not segment_files:
-                raise ValueError("No spoken segments produced for multi-voice chapter.")
-            _concat_audio_segments(segment_files, tmp_final)
-
+        if not segment_files:
+            raise ValueError("No spoken segments produced for multi-voice chapter.")
+        _concat_audio_segments(
+            segment_files,
+            tmp_final,
+            loudnorm=loudnorm,
+            bitrate=bitrate,
+        )
         _atomic_replace_file(tmp_final, out_audio)
     finally:
         if tmp_final.exists():
@@ -1721,6 +2161,7 @@ def export_audiobook(
     ambient_audio: Path | None = None,
     ambient_volume: float = 0.12,
     intro_chime: bool = False,
+    loudnorm: bool = True,
 ) -> dict[str, Any]:
     """Export translated chapters for `slug` to cached MP3s, MP3 ZIP, and/or chaptered M4B."""
     valid_slug = _validate_slug(slug)
@@ -1770,9 +2211,16 @@ def export_audiobook(
         )
 
     ambient_path = Path(ambient_audio) if ambient_audio is not None else None
+    ambient_mtime_ns: int | None = None
+    if ambient_path is not None:
+        try:
+            ambient_mtime_ns = ambient_path.stat().st_mtime_ns
+        except OSError:
+            ambient_mtime_ns = None
     has_mix = ambient_path is not None or bool(intro_chime)
+    resolved_model_name = (model or "").strip() or BACKEND_SPECS[backend].get("default_model")
     mix_extra: dict[str, Any] | None = None
-    if multi_voice or has_mix:
+    if multi_voice or has_mix or not loudnorm:
         mix_extra = {
             "multi_voice": bool(multi_voice),
             "voice_cast": active_cast if multi_voice else None,
@@ -1781,7 +2229,9 @@ def export_audiobook(
             "tagger_model": tagger_model if (multi_voice and llm_dialogue_tagger) else None,
             "ambient_audio": str(ambient_path.resolve()) if ambient_path else None,
             "ambient_volume": float(ambient_volume) if ambient_path else None,
+            "ambient_mtime_ns": ambient_mtime_ns,
             "intro_chime": bool(intro_chime),
+            "loudnorm": bool(loudnorm),
         }
 
     audio_dir = work_book_dir / "audio"
@@ -1815,7 +2265,14 @@ def export_audiobook(
             raw_md, chapter_index=ch_idx, title=fallback_title
         )
         content_hash = _compute_chapter_hash(
-            backend, resolved_voice, rate, spoken_text, extra=mix_extra
+            backend,
+            resolved_voice,
+            rate,
+            spoken_text,
+            model=str(resolved_model_name or ""),
+            bitrate=bitrate,
+            ambient_mtime_ns=ambient_mtime_ns,
+            extra=mix_extra,
         )
 
         filename = f"ch_{ch_idx:04d}.mp3"
@@ -1862,6 +2319,11 @@ def export_audiobook(
                     tagger_provider=tagger_provider,
                     tagger_model=tagger_model,
                     script_cache_path=audio_dir / "scripts" / f"ch_{ch_idx:04d}_llm.json",
+                    chapter_index=ch_idx,
+                    segment_cache_dir=audio_dir / "segments" / f"ch_{ch_idx:04d}",
+                    force=force,
+                    bitrate="128k",
+                    loudnorm=loudnorm,
                 )
             else:
                 synthesize_chapter_mp3(
@@ -1872,6 +2334,7 @@ def export_audiobook(
                     model=model,
                     rate=rate,
                     bitrate="128k",
+                    loudnorm=loudnorm,
                 )
             if has_mix:
                 import audiobook_cast
@@ -1958,6 +2421,7 @@ def export_audiobook(
         "format": fmt,
         "multi_voice": bool(multi_voice),
         "llm_dialogue_tagger": bool(llm_dialogue_tagger),
+        "loudnorm": bool(loudnorm),
         "chapters_total": total_selected,
         "synthesized": synthesized_count,
         "cached": cached_count,
@@ -2150,6 +2614,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Prepend a gentle 0.35s 528Hz chapter intro chime via FFmpeg.",
     )
     parser.add_argument(
+        "--no-loudnorm",
+        action="store_true",
+        help="Disable FFmpeg EBU R128 loudness normalization (loudnorm) during mastering.",
+    )
+    parser.add_argument(
         "--list-backends",
         action="store_true",
         help="Print available TTS backends, voices, and FFmpeg status as JSON and exit.",
@@ -2194,6 +2663,7 @@ def main(argv: list[str] | None = None) -> int:
         ambient_audio=args.ambient_audio,
         ambient_volume=args.ambient_volume,
         intro_chime=args.intro_chime,
+        loudnorm=not args.no_loudnorm,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
     return 0

@@ -2,7 +2,7 @@
  * LoreLock Studio v4.0 — Global Command Palette (Ctrl/Cmd+K)
  */
 
-import { escapeHtml } from "./api.js";
+import { apiGet, escapeHtml } from "./api.js";
 
 const STUDIO_VIEWS = [
   {
@@ -183,7 +183,7 @@ function normalizeSearchHit(hit, idx, fallbackQuery) {
   } else if (slug) {
     hash = `#/bible/${encodeURIComponent(slug)}`;
   } else {
-    hash = `#/library?tab=analytics&q=${encodeURIComponent(fallbackQuery)}`;
+    hash = `#/library?tab=analytics&sub=search&q=${encodeURIComponent(fallbackQuery)}`;
   }
 
   const bookLabel = hit?.book_title || hit?.en_title || hit?.title || slug;
@@ -242,13 +242,17 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
           type="search"
           class="cmd-input"
           id="cmd-palette-input"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="true"
+          aria-controls="cmd-palette-list"
           placeholder="Jump to a view, book, chapter, or search corpus (min 2 chars)…"
           autocomplete="off"
           spellcheck="false"
         />
         <kbd class="cmd-kbd">Esc</kbd>
       </div>
-      <div class="cmd-results" id="cmd-palette-results" role="listbox"></div>
+      <div class="cmd-results" id="cmd-palette-list" role="listbox" aria-label="Command palette results"></div>
       <div class="cmd-footer">
         <span><kbd class="cmd-kbd">↑</kbd> <kbd class="cmd-kbd">↓</kbd> Navigate</span>
         <span><kbd class="cmd-kbd">↵</kbd> Open</span>
@@ -259,7 +263,7 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
   document.body.appendChild(backdrop);
 
   const inputEl = backdrop.querySelector("#cmd-palette-input");
-  const resultsEl = backdrop.querySelector("#cmd-palette-results");
+  const resultsEl = backdrop.querySelector("#cmd-palette-list");
   const statusEl = backdrop.querySelector("#cmd-palette-status");
 
   let isOpen = false;
@@ -293,6 +297,15 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
     return { combined, rawQuery };
   }
 
+  function syncActiveDescendant() {
+    if (!inputEl) return;
+    if (flatItems.length === 0 || activeIndex < 0 || activeIndex >= flatItems.length) {
+      inputEl.removeAttribute("aria-activedescendant");
+    } else {
+      inputEl.setAttribute("aria-activedescendant", `cmd-palette-opt-${activeIndex}`);
+    }
+  }
+
   function renderResults() {
     if (!resultsEl) return;
     const { combined, rawQuery } = computeItems();
@@ -306,6 +319,7 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
         ? `No matches for "${rawQuery}".`
         : "Type to filter views, books, or chapters.";
       resultsEl.innerHTML = `<div class="cmd-empty">${escapeHtml(msg)}</div>`;
+      syncActiveDescendant();
       return;
     }
 
@@ -323,6 +337,7 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
       html += `
         <button
           type="button"
+          id="cmd-palette-opt-${idx}"
           class="cmd-item${isActive ? " active" : ""}"
           role="option"
           aria-selected="${isActive ? "true" : "false"}"
@@ -342,6 +357,7 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
     });
 
     resultsEl.innerHTML = html;
+    syncActiveDescendant();
 
     const activeEl = resultsEl.querySelector(`.cmd-item[data-cmd-index="${activeIndex}"]`);
     if (activeEl) {
@@ -361,6 +377,7 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
         btn.scrollIntoView({ block: "nearest" });
       }
     });
+    syncActiveDescendant();
   }
 
   function cancelPendingSearch() {
@@ -381,6 +398,7 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
     lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     backdrop.classList.remove("hidden");
     backdrop.setAttribute("aria-hidden", "false");
+    if (inputEl) inputEl.setAttribute("aria-expanded", "true");
     activeIndex = 0;
     liveResults = [];
     setStatus("");
@@ -399,7 +417,16 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
     cancelPendingSearch();
     backdrop.classList.add("hidden");
     backdrop.setAttribute("aria-hidden", "true");
-    if (restoreFocus && lastFocused && typeof lastFocused.focus === "function") {
+    if (inputEl) {
+      inputEl.setAttribute("aria-expanded", "false");
+      inputEl.removeAttribute("aria-activedescendant");
+    }
+    if (
+      restoreFocus &&
+      lastFocused &&
+      lastFocused.isConnected &&
+      typeof lastFocused.focus === "function"
+    ) {
       lastFocused.focus();
     }
     lastFocused = null;
@@ -435,21 +462,10 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
       const controller = new AbortController();
       activeAbort = controller;
       try {
-        const res = await fetch(
+        const payload = await apiGet(
           `/api/search?q=${encodeURIComponent(trimmed)}&limit=12`,
-          {
-            method: "GET",
-            headers: { Accept: "application/json" },
-            signal: controller.signal,
-          }
+          { signal: controller.signal }
         );
-        if (seq !== querySeq) return;
-        if (!res.ok) {
-          liveResults = [];
-          setStatus("");
-          return;
-        }
-        const payload = await res.json();
         if (seq !== querySeq) return;
         const hits = extractSearchList(payload);
         liveResults = hits.map((hit, idx) => normalizeSearchHit(hit, idx, trimmed));
@@ -485,6 +501,16 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
     }
   };
 
+  const handleResultsFocus = (event) => {
+    const btn = event.target?.closest?.(".cmd-item");
+    if (!btn) return;
+    const idx = Number(btn.dataset.cmdIndex);
+    if (Number.isInteger(idx) && idx !== activeIndex) {
+      activeIndex = idx;
+      updateActiveClass();
+    }
+  };
+
   const handleBackdropClick = (event) => {
     if (event.target === backdrop) {
       close();
@@ -509,6 +535,38 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
       event.preventDefault();
       event.stopPropagation();
       close();
+      return;
+    }
+
+    if (event.key === "Tab") {
+      const dialogEl = backdrop.querySelector(".cmd-dialog");
+      const focusables = dialogEl
+        ? Array.from(
+            dialogEl.querySelectorAll(
+              'input:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+            )
+          ).filter((el) => {
+            if (!(el instanceof HTMLElement)) return false;
+            const style = window.getComputedStyle(el);
+            return style.display !== "none" && style.visibility !== "hidden";
+          })
+        : [];
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !dialogEl.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialogEl.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
       return;
     }
 
@@ -547,7 +605,10 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
   };
 
   if (inputEl) inputEl.addEventListener("input", handleInput);
-  if (resultsEl) resultsEl.addEventListener("click", handleResultsClick);
+  if (resultsEl) {
+    resultsEl.addEventListener("click", handleResultsClick);
+    resultsEl.addEventListener("focusin", handleResultsFocus);
+  }
   backdrop.addEventListener("click", handleBackdropClick);
   window.addEventListener("keydown", handleKeyDown, true);
 
@@ -559,7 +620,10 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
   return () => {
     cancelPendingSearch();
     if (inputEl) inputEl.removeEventListener("input", handleInput);
-    if (resultsEl) resultsEl.removeEventListener("click", handleResultsClick);
+    if (resultsEl) {
+      resultsEl.removeEventListener("click", handleResultsClick);
+      resultsEl.removeEventListener("focusin", handleResultsFocus);
+    }
     backdrop.removeEventListener("click", handleBackdropClick);
     window.removeEventListener("keydown", handleKeyDown, true);
     if (triggerBtn) triggerBtn.removeEventListener("click", handleTriggerClick);

@@ -354,8 +354,16 @@ class CollabRoutesMixin:
         try:
             if not ws.send_json(init_payload):
                 return
+            idle_pings = 0
             while True:
-                raw_msg = ws.recv_message()
+                try:
+                    raw_msg = ws.recv_message(timeout=60.0)
+                except TimeoutError:
+                    idle_pings += 1
+                    if idle_pings > 2 or not ws.send_ping(b"keepalive"):
+                        break
+                    continue
+                idle_pings = 0
                 if raw_msg is None:
                     break
                 try:
@@ -375,13 +383,16 @@ class CollabRoutesMixin:
                         continue
                     ops = msg.get("ops")
                     if isinstance(ops, list) and ops:
-                        self.collab.apply_room_ops(
-                            slug,
-                            idx,
-                            site_id,
-                            epoch=msg.get("epoch"),
-                            ops=ops,
-                        )
+                        try:
+                            self.collab.apply_room_ops(
+                                slug,
+                                idx,
+                                site_id,
+                                epoch=msg.get("epoch"),
+                                ops=ops,
+                            )
+                        except ValueError as exc:
+                            ws.send_json({"type": "error", "error": str(exc)})
                 elif msg_type == "cursor":
                     self.collab.update_peer_cursor(
                         slug,
@@ -394,10 +405,10 @@ class CollabRoutesMixin:
                     if readonly:
                         ws.send_json({"type": "error", "error": "Read-only role cannot save."})
                         continue
-                    room_state = self.collab.get_room_text(slug, idx)
-                    if room_state is None:
+                    snap = self.collab.get_room_snapshot_for_save(slug, idx)
+                    if snap is None:
                         continue
-                    room_text, _room_ver = room_state
+                    room_text, _room_ver, saved_clock = snap
                     clean_text = room_text.strip()
                     if not clean_text:
                         ws.send_json({"type": "error", "error": "Cannot save empty translation."})
@@ -416,6 +427,7 @@ class CollabRoutesMixin:
                             idx,
                             version=int(saved_db["version"]),
                             editor=user_id,
+                            saved_clock=saved_clock,
                         )
                     except Exception as exc:
                         ws.send_json({"type": "error", "error": str(exc)})

@@ -27,6 +27,7 @@ from .common import (
     NARRATIVE_PARTICLES,
     OPERA_LYRIC_CUE_RE,
     POETRY_CUE_RE,
+    _add_tokens,
     _chapter_hanzi_count,
     _critical_issue_count,
     _get_thread_client,
@@ -34,6 +35,7 @@ from .common import (
     _print_lock,
     _resolve_chapter_source_lang,
     _split_paragraphs,
+    _unpack_tokens,
     _usage_dict_to_tuple,
     call_with_optional_facade,
     detect_meta_chatter,
@@ -135,14 +137,8 @@ def scout_chapter_subtext(
             report = ChapterSubtextReport.model_validate_json(response.text)
         else:
             report = ChapterSubtextReport(notes=[])
-        usage_meta = getattr(response, "usage_metadata", None)
-        toks = (
-            (usage_meta.prompt_token_count or 0) if usage_meta else 0,
-            (usage_meta.candidates_token_count or 0) if usage_meta else 0,
-            (usage_meta.thoughts_token_count or 0) if usage_meta else 0,
-            0,
-            0,
-        )
+        usage = _llm.extract_gemini_usage(response)
+        toks = _usage_dict_to_tuple(usage)
     else:
         oai_client = _llm.get_openai_client(provider, base_url=base_url)
         report, usage = _llm.call_openai_json(
@@ -173,6 +169,21 @@ def scout_chapter_subtext(
         )
     return cleaned_notes, toks
 
+def _tuple_to_tokens_dict(toks: tuple[int, ...]) -> dict[str, int]:
+    """Convert a 3/4/5 token tuple to a compact dict omitting zero cache fields."""
+    u_in, u_out, u_thought, u_cached, u_write = _unpack_tokens(toks)
+    out: dict[str, int] = {
+        "input": u_in,
+        "output": u_out,
+        "thought": u_thought,
+    }
+    if u_cached:
+        out["cached_input"] = u_cached
+    if u_write:
+        out["cache_write_input"] = u_write
+    return out
+
+
 def run_subtext_scout_pass(
     chapters: list[dict[str, Any]],
     checkpoint_path: Path,
@@ -184,9 +195,11 @@ def run_subtext_scout_pass(
     resume: bool = True,
     service_tier: str = "standard",
     source_lang: str = "auto",
+    usage_out: dict[str, Any] | None = None,
+    return_usage: bool = False,
     _facade: Any = None,
-) -> dict[int, list[dict[str, Any]]]:
-    """Run lightweight pre-Pass-2 subtext scout with checkpoint resume."""
+) -> Any:
+    """Run lightweight pre-Pass-2 subtext scout with checkpoint resume and token accumulation."""
     def _scout_wrapped(*a: Any, **kw: Any) -> Any:
         return call_with_optional_facade(_scout_fn, _facade, *a, **kw)
     _scout_fn = resolve_facade_attr(_facade, "scout_chapter_subtext", scout_chapter_subtext)
@@ -195,10 +208,23 @@ def run_subtext_scout_pass(
     _lock = resolve_facade_attr(_facade, "_print_lock", _print_lock)
     notes_by_index = _load_cp(checkpoint_path) if resume else {}
     pending = [ch for ch in chapters if int(ch["index"]) not in notes_by_index]
-    if not pending:
-        return notes_by_index
-
     resolved_model = llm_client.resolve_model(provider, model)
+    total_toks: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
+    per_chapter_tokens: dict[int, dict[str, int]] = {}
+    if not pending:
+        usage_summary: dict[str, Any] = {
+            "provider": provider,
+            "model": resolved_model,
+            "service_tier": service_tier if provider == "gemini" else "standard",
+            "chapters_scanned": 0,
+            "tokens": _tuple_to_tokens_dict(total_toks),
+            "per_chapter": per_chapter_tokens,
+        }
+        if usage_out is not None:
+            usage_out.clear()
+            usage_out.update(usage_summary)
+        return (notes_by_index, usage_summary) if return_usage else notes_by_index
+
     print(
         f"[Subtext Scout] Scanning {len(pending)} chapter(s) "
         f"[provider={provider}, model={resolved_model}]..."
@@ -222,10 +248,24 @@ def run_subtext_scout_pass(
         }
         for future in as_completed(future_map):
             ch_idx = future_map[future]
-            ch_notes, _toks = future.result()
+            ch_notes, ch_toks = future.result()
+            total_toks = _add_tokens(total_toks, ch_toks)
+            per_chapter_tokens[ch_idx] = _tuple_to_tokens_dict(ch_toks)
             notes_by_index[ch_idx] = ch_notes
             call_with_optional_facade(_save_cp, _facade, notes_by_index, checkpoint_path)
-    return notes_by_index
+
+    usage_summary = {
+        "provider": provider,
+        "model": resolved_model,
+        "service_tier": service_tier if provider == "gemini" else "standard",
+        "chapters_scanned": len(pending),
+        "tokens": _tuple_to_tokens_dict(total_toks),
+        "per_chapter": per_chapter_tokens,
+    }
+    if usage_out is not None:
+        usage_out.clear()
+        usage_out.update(usage_summary)
+    return (notes_by_index, usage_summary) if return_usage else notes_by_index
 
 def detect_literary_paragraphs(
     raw_text: str,
@@ -500,6 +540,11 @@ def escalate_literary_paragraphs(
         source_lang=resolved_lang,
         target_lang=resolved_target,
     )
+    bible_target_kw = (
+        {"bible_target_lang": context["bible_target_lang"]}
+        if resolved_target != "en" and context.get("bible_target_lang")
+        else {}
+    )
     cand_issues, cand_words, cand_ratio = _run_qa(
         sanitized,
         hanzi_count,
@@ -508,6 +553,7 @@ def escalate_literary_paragraphs(
         raw_title=raw_title,
         source_lang=resolved_lang,
         target_lang=resolved_target,
+        **bible_target_kw,
     )
     cand_rank = (_critical_issue_count(cand_issues), len(cand_issues))
     base_rank = (_critical_issue_count(base_issues), len(base_issues))

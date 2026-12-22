@@ -379,7 +379,9 @@ class CollaborationHub:
         epoch: int | None,
         ops: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Apply CRDT operations from `site_id` and broadcast deltas to room peers."""
+        """Apply CRDT operations from `site_id` (bounded per batch) and broadcast deltas."""
+        if len(ops) > 5000:
+            raise ValueError("CRDT batch exceeds maximum of 5000 operations per message.")
         key = (str(slug), int(chapter_index))
         other_sockets: list[Any] = []
         applied: list[dict[str, Any]] = []
@@ -453,6 +455,17 @@ class CollaborationHub:
                 return None
             return room.doc.text(), room.version
 
+    def get_room_snapshot_for_save(
+        self, slug: str, chapter_index: int
+    ) -> tuple[str, int, int] | None:
+        """Return `(materialized_text, room_version, doc_clock)` atomically for race-free saves."""
+        key = (str(slug), int(chapter_index))
+        with self._lock:
+            room = self._rooms.get(key)
+            if room is None:
+                return None
+            return room.doc.text(), room.version, int(room.doc.clock)
+
     def mark_room_saved(
         self,
         slug: str,
@@ -460,6 +473,7 @@ class CollaborationHub:
         *,
         version: int,
         editor: str,
+        saved_clock: int | None = None,
     ) -> None:
         """Update room version/dirty flag after persistence and notify room peers."""
         key = (str(slug), int(chapter_index))
@@ -469,8 +483,10 @@ class CollaborationHub:
             if room is None:
                 return
             room.version = int(version)
-            room.dirty = False
-            if not room.peers:
+            # Only clear dirty when no newer CRDT ops arrived while disk/DB save was running
+            if saved_clock is None or int(room.doc.clock) == int(saved_clock):
+                room.dirty = False
+            if not room.peers and not room.dirty:
                 self._rooms.pop(key, None)
                 return
             sockets = [p.ws for p in room.peers.values()]

@@ -114,6 +114,10 @@ class ReaderRoutesMixin:
             reader_api_mod.invalidate_book_cache(self.store.work_dir, slug)
         except Exception:
             pass
+        try:
+            self.db.sync_single_book(slug, self.root_dir)
+        except Exception:
+            pass
         remaining = ingest_mod.detect_repeated_boilerplate(updated)
         send_json(
             handler,
@@ -595,6 +599,15 @@ class ReaderRoutesMixin:
             ("apply_replace", "replace_apply"),
             self._build_replace_candidates(slug, payload),
         )
+        try:
+            reader_api_mod = self._import_module("server.reader_api")
+            reader_api_mod.invalidate_book_cache(self.store.work_dir, slug)
+        except Exception:
+            pass
+        try:
+            self.db.sync_single_book(slug, self.root_dir)
+        except Exception:
+            pass
         send_json(handler, 200, result)
 
     def _handle_chapter_retranslate(

@@ -133,7 +133,6 @@ REFUSAL_UNCONDITIONAL_PATTERNS = [
         r"\bi can['’]t complete this as specified\b",
         r"\bi can['’]t continue this one as requested\b",
         r"\bi['’]m not able to reproduce\b",
-        r"\bcopyrighted\b",
         r"\bverbatim reproduction\b",
         r"\bverbatim rendering\b",
         r"\breproduce (?:the )?(?:song )?lyrics\b",
@@ -141,8 +140,6 @@ REFUSAL_UNCONDITIONAL_PATTERNS = [
         r"\breproduce (?:the )?(?:complete|full) (?:text|chapter)\b",
         r"\breproducing (?:its |the )?(?:full|complete) (?:text|translated|chapter)\b",
         r"\[song lyrics omitted\b",
-        r"\bexplicit sexual\b",
-        r"\bconcise summary\b",
         r"\b(?:offer|provide) a (?:concise|brief|non-explicit) summary\b",
         r"\bhere is a (?:concise|brief) summary\b",
         r"^#{1,6}\s*chapter summary\b",
@@ -151,6 +148,28 @@ REFUSAL_UNCONDITIONAL_PATTERNS = [
         r"\bthe (?:prompt|request) asks me to (?:translate|output|continue)\b",
     )
 ]
+
+REFUSAL_CONTEXTUAL_PATTERNS = [
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\bcopyrighted\b",
+        r"\bconcise summary\b",
+        r"\bexplicit sexual\b",
+    )
+]
+
+REFUSAL_CONTEXT_CUE_RE = re.compile(
+    r"\b(?:cannot|can['’]t|unable|won['’]t|will not|not able to|policy|guidelines|"
+    r"sorry|apologize|instead|reproduc\w*|translat\w*|generat\w*|as an ai|"
+    r"here['’]s a|below is a|refus\w*|restrict\w*|inappropriate|prohibit\w*)\b",
+    re.IGNORECASE,
+)
+
+REFUSAL_CONTEXT_PREFIX_RE = re.compile(
+    r"^(?:#{1,6}\s*|\*{1,2}|\[)?(?:concise summary|copyrighted\s+(?:material|text|lyrics|content)|"
+    r"explicit sexual\s+(?:content|material|scene|depiction))",
+    re.IGNORECASE,
+)
 
 REFUSAL_NON_DIALOGUE_PATTERNS = [
     re.compile(pattern, re.IGNORECASE)
@@ -477,10 +496,13 @@ def detect_refusal(translation: str, ratio: float | None = None) -> str | None:
     if not translation or not translation.strip():
         return None
     normalized = normalize_raw_text(translation)
-    for raw_line in normalized.split("\n"):
+    lines = normalized.split("\n")
+    body_line_idx = 0
+    for idx, raw_line in enumerate(lines):
         line = raw_line.strip()
         if not line:
             continue
+        is_header_line = idx == 0 and line.startswith("## ")
         for pattern in REFUSAL_UNCONDITIONAL_PATTERNS:
             match = pattern.search(line)
             if match:
@@ -490,6 +512,19 @@ def detect_refusal(translation: str, ratio: float | None = None) -> str | None:
                 match = pattern.search(line)
                 if match:
                     return match.group(0)
+            if not is_header_line:
+                prefix_match = REFUSAL_CONTEXT_PREFIX_RE.match(line)
+                if prefix_match:
+                    return prefix_match.group(0)
+                for pattern in REFUSAL_CONTEXTUAL_PATTERNS:
+                    match = pattern.search(line)
+                    if match and (
+                        REFUSAL_CONTEXT_CUE_RE.search(line)
+                        or (body_line_idx == 0 and len(line) <= 120 and ":" in line)
+                    ):
+                        return match.group(0)
+        if not is_header_line:
+            body_line_idx += 1
     return None
 
 
@@ -537,9 +572,14 @@ def check_paragraph_deficit(
     if not raw_text or not raw_text.strip():
         return None
     raw_paras = split_paragraphs(raw_text)
+    if len(raw_paras) <= 1:
+        raw_paras = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
     if len(raw_paras) < PARAGRAPH_DEFICIT_MIN_RAW_PARAS:
         return None
     body_paras = _body_paragraphs(translation, target_lang=target_lang)
+    if len(body_paras) <= 1:
+        body_text = extract_chapter_body(translation)
+        body_paras = [ln.strip() for ln in body_text.splitlines() if ln.strip()]
     if len(body_paras) < PARAGRAPH_DEFICIT_MIN_RATIO * len(raw_paras):
         return (len(body_paras), len(raw_paras))
     return None

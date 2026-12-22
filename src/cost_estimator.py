@@ -13,6 +13,7 @@ _SRC_DIR = Path(__file__).resolve().parent
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+import lang_profiles
 import llm_client
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -31,6 +32,31 @@ PASS1_ANCHOR_CHAPTER_CAP = 50
 DEFAULT_HANZI_PER_CHAPTER = 2000
 
 _HANZI_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+# Per-source-char token multipliers: (pass1_in, pass2_in, pass2_out, scout_in, esc_out)
+_SOURCE_LANG_TOKEN_RATES: dict[str, tuple[float, float, float, float, float]] = {
+    "zh": (1.35, 1.30, 1.60, 1.15, 1.55),
+    "ja": (0.85, 0.82, 0.95, 0.75, 0.92),
+    "ko": (1.05, 1.00, 1.15, 0.90, 1.12),
+    "ru": (0.48, 0.46, 0.42, 0.42, 0.42),
+    "ar": (0.48, 0.46, 0.42, 0.42, 0.42),
+}
+_LATIN_TOKEN_RATES: tuple[float, float, float, float, float] = (
+    0.28,
+    0.28,
+    0.30,
+    0.26,
+    0.30,
+)
+
+
+def _token_rates_for_source_lang(
+    source_lang: str = "zh",
+) -> tuple[str, tuple[float, float, float, float, float]]:
+    """Return normalized source_lang code and per-char token multipliers."""
+    norm = lang_profiles.normalize_source_lang(source_lang)
+    effective = "zh" if norm == "auto" else norm
+    return effective, _SOURCE_LANG_TOKEN_RATES.get(effective, _LATIN_TOKEN_RATES)
 
 
 def _validate_slug_dir(base_dir: Path, slug: str) -> Path:
@@ -64,7 +90,7 @@ def _resolve_provider_models(
             (pass1_worker_model or default_m).strip(),
             (pass2_model or default_m).strip(),
         )
-    if prov in ("deepseek", "local", "openrouter"):
+    if prov in ("deepseek", "local", "openrouter", "openai"):
         default_m = llm_client.DEFAULT_MODELS[prov]
         return (
             (pass1_anchor_model or default_m).strip(),
@@ -111,6 +137,12 @@ def _price_tokens(
             model,
             {"input": in_tokens, "output": out_tokens},
         )
+    if prov == "openai":
+        cached = int(in_tokens * 0.15)
+        return llm_client.estimate_openai_cost(
+            model,
+            {"input": in_tokens, "cached_input": cached, "output": out_tokens},
+        )
     # Gemini family (supports flash-lite, pro, and date-aware 3.8-flash pricing)
     g_in, g_out = (
         get_gemini_pricing(model)
@@ -136,6 +168,7 @@ def estimate_cost(
     service_tier: str = "standard",
     subtext_scout: bool = False,
     literary_escalation: bool = False,
+    source_lang: str = "zh",
 ) -> dict[str, Any]:
     """Estimate Pass 1, Pass 2, and optional extra token usage and USD cost."""
     chapters = max(0, int(chapters_count))
@@ -144,6 +177,13 @@ def estimate_cost(
     tier = (service_tier or "standard").strip().lower()
     if tier not in ("standard", "flex"):
         raise ValueError(f"Unsupported service_tier: {service_tier!r}")
+    resolved_source_lang, (
+        p1_in_rate,
+        p2_in_rate,
+        p2_out_rate,
+        scout_in_rate,
+        esc_out_rate,
+    ) = _token_rates_for_source_lang(source_lang)
 
     anchor_model, worker_model, p2_model = _resolve_provider_models(
         prov, pass1_anchor_model, pass1_worker_model, pass2_model
@@ -153,6 +193,7 @@ def estimate_cost(
         return {
             "chapters_count": chapters,
             "total_hanzi": hanzi,
+            "source_lang": resolved_source_lang,
             "provider": prov,
             "batch": bool(batch),
             "service_tier": tier,
@@ -179,7 +220,7 @@ def estimate_cost(
         }
 
     # Pass 1 token estimation (Story Bible extraction + delta context + lint/recap overhead)
-    pass1_input = int(round(hanzi * 1.35 + chapters * 320))
+    pass1_input = int(round(hanzi * p1_in_rate + chapters * 320))
     pass1_output = int(round(chapters * 260 + 1800))
 
     anchor_chapters = min(chapters, PASS1_ANCHOR_CHAPTER_CAP)
@@ -197,8 +238,8 @@ def estimate_cost(
     )
 
     # Pass 2 token estimation (prompt + matched bible + ~10% QA auto-heal retry factor)
-    pass2_input = int(round(hanzi * 1.30 + chapters * 1850))
-    pass2_output = int(round(hanzi * 1.60))
+    pass2_input = int(round(hanzi * p2_in_rate + chapters * 1850))
+    pass2_output = int(round(hanzi * p2_out_rate))
 
     # In batch mode, initial pass (~90%) uses batch rates and QA auto-heal (~10%) runs live
     if batch and prov in ("anthropic", "gemini"):
@@ -224,7 +265,7 @@ def estimate_cost(
     escalation_cost = 0.0
 
     if subtext_scout:
-        s_in = int(round(hanzi * 1.15 + chapters * 450))
+        s_in = int(round(hanzi * scout_in_rate + chapters * 450))
         s_out = int(round(chapters * 180))
         extras_input += s_in
         extras_output += s_out
@@ -233,11 +274,11 @@ def estimate_cost(
         )
 
     if literary_escalation:
-        # Surgical escalation touches ~12% of total Hanzi on Sonnet 5.5 (or local if local)
+        # Surgical escalation touches ~12% of total source chars on Sonnet 5.5 (or local if local)
         esc_hanzi = max(200, int(round(hanzi * 0.12)))
         esc_calls = max(1, round(chapters * 0.20))
-        e_in = int(round(esc_hanzi * 1.30 + esc_calls * 650))
-        e_out = int(round(esc_hanzi * 1.55))
+        e_in = int(round(esc_hanzi * p2_in_rate + esc_calls * 650))
+        e_out = int(round(esc_hanzi * esc_out_rate))
         extras_input += e_in
         extras_output += e_out
         esc_provider = "local" if prov == "local" else "anthropic"
@@ -255,6 +296,7 @@ def estimate_cost(
     return {
         "chapters_count": chapters,
         "total_hanzi": hanzi,
+        "source_lang": resolved_source_lang,
         "provider": prov,
         "batch": bool(batch),
         "service_tier": tier,
@@ -292,6 +334,8 @@ def estimate_book_cost(
     chapters_count = 0
     total_hanzi = 0
     source = ""
+    inferred_source_lang: str | None = None
+    explicit_source_lang = opts.get("source_lang")
 
     if chapters_json.is_file():
         chapters = json.loads(chapters_json.read_text(encoding="utf-8"))
@@ -301,11 +345,27 @@ def estimate_book_cost(
         for ch in chapters:
             if not isinstance(ch, dict):
                 continue
-            hc = ch.get("hanzi_count")
+            if inferred_source_lang is None and ch.get("source_lang"):
+                cand = lang_profiles.normalize_source_lang(str(ch.get("source_lang")))
+                if cand != "auto":
+                    inferred_source_lang = cand
+            hc = ch.get("source_char_count")
+            if hc is None:
+                hc = ch.get("hanzi_count")
             if hc is not None:
                 total_hanzi += int(hc)
             else:
-                total_hanzi += len(_HANZI_RE.findall(str(ch.get("text", ""))))
+                ch_lang = inferred_source_lang or (
+                    lang_profiles.normalize_source_lang(str(explicit_source_lang))
+                    if explicit_source_lang
+                    else "zh"
+                )
+                if ch_lang in ("zh", "auto"):
+                    total_hanzi += len(_HANZI_RE.findall(str(ch.get("text", ""))))
+                else:
+                    total_hanzi += lang_profiles.count_source_chars(
+                        str(ch.get("text", "")), ch_lang
+                    )
         source = "chapters.json"
     else:
         raw_txt = raw_book_dir / f"{slug}.txt"
@@ -319,11 +379,25 @@ def estimate_book_cost(
 
         ingest_mod = importlib.import_module("01_ingest")
         decoded, _ = ingest_mod.decode_raw_bytes(raw_txt.read_bytes())
-        total_hanzi = ingest_mod.count_hanzi(decoded)
+        inferred_source_lang = lang_profiles.detect_source_language(decoded)
+        eff_lang = (
+            lang_profiles.normalize_source_lang(str(explicit_source_lang))
+            if explicit_source_lang
+            else inferred_source_lang
+        )
+        if eff_lang == "auto":
+            eff_lang = inferred_source_lang
+        total_hanzi = (
+            ingest_mod.count_hanzi(decoded)
+            if eff_lang == "zh"
+            else lang_profiles.count_source_chars(decoded, eff_lang)
+        )
+        profile_hdr_re = lang_profiles.get_language_profile(eff_lang).chapter_header_re
         header_hits = sum(
             1
             for ln in decoded.splitlines()
-            if ingest_mod.CHAPTER_HEADER_RE.match(ln.strip())
+            if profile_hdr_re.match(ln.strip())
+            or ingest_mod.CHAPTER_HEADER_RE.match(ln.strip())
         )
         if header_hits > 0:
             chapters_count = header_hits
@@ -333,10 +407,14 @@ def estimate_book_cost(
             chapters_count = 0
         source = raw_txt.name
 
+    call_opts = dict(opts)
+    if "source_lang" not in call_opts and inferred_source_lang is not None:
+        call_opts["source_lang"] = inferred_source_lang
+
     result = estimate_cost(
         chapters_count=chapters_count,
         total_hanzi=total_hanzi,
-        **opts,
+        **call_opts,
     )
     result["slug"] = slug
     result["source"] = source
@@ -349,6 +427,7 @@ def estimate_all_profiles(
     *,
     subtext_scout: bool = False,
     literary_escalation: bool = False,
+    source_lang: str = "zh",
 ) -> list[dict[str, Any]]:
     """Compare estimated cost across all supported LoreLock execution profiles."""
     profiles: list[tuple[str, str, dict[str, Any]]] = [
@@ -433,6 +512,7 @@ def estimate_all_profiles(
             total_hanzi=total_hanzi,
             subtext_scout=subtext_scout,
             literary_escalation=literary_escalation,
+            source_lang=source_lang,
             **opts,
         )
         est["profile_id"] = profile_id

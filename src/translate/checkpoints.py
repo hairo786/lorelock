@@ -164,13 +164,29 @@ def _compute_provider_tokens_cost(
             (t_in / 1_000_000) * 0.50
             + ((t_out + t_thought) / 1_000_000) * 1.50
         )
+    if provider == "openai":
+        return float(
+            _llm.estimate_openai_cost(
+                model,
+                {
+                    "input": t_in,
+                    "output": t_out,
+                    "thought": t_thought,
+                    "cached_input": int(toks.get("cached_input", 0)),
+                },
+            )
+        )
     g_in, g_out = _in_cost, _out_cost
     if _in_cost == INPUT_COST_PER_M and _out_cost == OUTPUT_COST_PER_M:
         gemini_pricer = getattr(_llm, "get_gemini_pricing", None)
         if callable(gemini_pricer):
             g_in, g_out = gemini_pricer(model)
+    t_cached = min(t_in, max(0, int(toks.get("cached_input", 0))))
+    t_uncached = max(0, t_in - t_cached)
+    cached_mult = float(getattr(_llm, "GEMINI_CACHED_INPUT_MULTIPLIER", 0.25))
     return (
-        (t_in / 1_000_000) * g_in
+        (t_uncached / 1_000_000) * g_in
+        + (t_cached / 1_000_000) * (g_in * cached_mult)
         + ((t_out + t_thought) / 1_000_000) * g_out
     )
 
@@ -211,6 +227,18 @@ def _compute_cost_usd(
                 str(esc.get("model") or "claude-sonnet-5-5"),
                 _facade=_facade,
             )
+        scout = r.get("scout")
+        if isinstance(scout, dict) and isinstance(scout.get("tokens"), dict):
+            scout_prov = str(scout.get("provider") or "local")
+            scout_cost = _compute_provider_tokens_cost(
+                scout["tokens"],
+                scout_prov,
+                str(scout.get("model") or _default_model),
+                _facade=_facade,
+            )
+            if scout_prov == "gemini" and str(scout.get("service_tier") or "") == "flex":
+                scout_cost *= _flex_disc
+            total_cost += scout_cost
 
         if provider == "local":
             continue
@@ -231,6 +259,10 @@ def _compute_cost_usd(
 
         if provider == "openrouter":
             total_cost += _compute_provider_tokens_cost(toks, "openrouter", model, _facade=_facade)
+            continue
+
+        if provider == "openai":
+            total_cost += _compute_provider_tokens_cost(toks, "openai", model, _facade=_facade)
             continue
 
         if provider == "anthropic":
@@ -270,10 +302,16 @@ def _compute_cost_usd(
 
         btoks = r.get("batch_tokens", {})
         b_in = int(btoks.get("input", 0))
+        b_cached = min(b_in, max(0, int(btoks.get("cached_input", 0))))
+        b_uncached = max(0, b_in - b_cached)
         b_out = int(btoks.get("output", 0))
         b_thought = int(btoks.get("thought", 0))
 
-        s_in = max(0, int(toks.get("input", 0)) - b_in)
+        t_in = int(toks.get("input", 0))
+        t_cached = max(0, int(toks.get("cached_input", 0)))
+        s_in = max(0, t_in - b_in)
+        s_cached = min(s_in, max(0, t_cached - b_cached))
+        s_uncached = max(0, s_in - s_cached)
         s_out = max(0, int(toks.get("output", 0)) - b_out)
         s_thought = max(0, int(toks.get("thought", 0)) - b_thought)
 
@@ -283,13 +321,16 @@ def _compute_cost_usd(
             if callable(gemini_pricer):
                 g_in, g_out = gemini_pricer(model)
 
+        cached_mult = float(getattr(_llm, "GEMINI_CACHED_INPUT_MULTIPLIER", 0.25))
         sync_multiplier = _flex_disc if service_tier == "flex" else 1.0
         sync_cost = sync_multiplier * (
-            (s_in / 1_000_000) * g_in
+            (s_uncached / 1_000_000) * g_in
+            + (s_cached / 1_000_000) * (g_in * cached_mult)
             + ((s_out + s_thought) / 1_000_000) * g_out
         )
         batch_cost = _batch_disc * (
-            (b_in / 1_000_000) * g_in
+            (b_uncached / 1_000_000) * g_in
+            + (b_cached / 1_000_000) * (g_in * cached_mult)
             + ((b_out + b_thought) / 1_000_000) * g_out
         )
         total_cost += sync_cost + batch_cost
@@ -321,6 +362,7 @@ def _compute_partial_run_summary(
     provider: str,
     model: str,
     service_tier: str,
+    extra_cost_usd: float = 0.0,
     _facade: Any = None,
 ) -> dict[str, Any]:
     """Compute token totals and USD cost strictly for chapters processed in this run."""
@@ -339,8 +381,22 @@ def _compute_partial_run_summary(
             }
         else:
             delta_toks = dict(p_toks)
-        run_delta_records.append({"tokens": delta_toks, "fallback": p_rec.get("fallback")})
+        run_delta_records.append(
+            {
+                "tokens": delta_toks,
+                "fallback": p_rec.get("fallback"),
+                "escalation": p_rec.get("escalation"),
+                "scout": p_rec.get("scout"),
+            }
+        )
 
+    base_cost = _compute_cost_usd(
+        run_delta_records,
+        provider=provider,
+        model=model,
+        service_tier=service_tier,
+        _facade=_facade,
+    )
     return {
         "input": sum(int(r["tokens"].get("input", 0)) for r in run_delta_records),
         "output": sum(int(r["tokens"].get("output", 0)) for r in run_delta_records),
@@ -349,12 +405,7 @@ def _compute_partial_run_summary(
         "cache_write_input": sum(
             int(r["tokens"].get("cache_write_input", 0)) for r in run_delta_records
         ),
-        "cost_usd": _compute_cost_usd(
-            run_delta_records,
-            provider=provider,
-            model=model,
-            service_tier=service_tier,
-        ),
+        "cost_usd": round(base_cost + max(0.0, float(extra_cost_usd or 0.0)), 6),
     }
 
 def _build_output_payload(
@@ -373,6 +424,8 @@ def _build_output_payload(
     estimated_cost_usd: float | None = None,
     budget_paused: bool = False,
     max_cost_usd: float | None = None,
+    extra_cost_usd: float = 0.0,
+    scout_summary: dict[str, Any] | None = None,
     *,
     _facade: Any = None,
 ) -> dict[str, Any]:
@@ -443,11 +496,16 @@ def _build_output_payload(
         "estimated_cost_usd": (
             round(float(estimated_cost_usd), 6)
             if estimated_cost_usd is not None
-            else _compute_cost_usd(
-                sorted_results,
-                provider=provider,
-                model=model,
-                service_tier=service_tier,
+            else round(
+                _compute_cost_usd(
+                    sorted_results,
+                    provider=provider,
+                    model=model,
+                    service_tier=service_tier,
+                    _facade=_facade,
+                )
+                + max(0.0, float(extra_cost_usd or 0.0)),
+                6,
             )
         ),
     }
@@ -455,6 +513,8 @@ def _build_output_payload(
         metadata_payload["budget_paused"] = True
     if max_cost_usd is not None:
         metadata_payload["max_cost_usd"] = round(float(max_cost_usd), 6)
+    if isinstance(scout_summary, dict) and scout_summary.get("tokens"):
+        metadata_payload["scout_summary"] = scout_summary
     if fallback_chapters > 0:
         fb_meta_toks: dict[str, int] = {
             "input": fb_in,
@@ -532,6 +592,8 @@ def save_translation_checkpoint(
     estimated_cost_usd: float | None = None,
     budget_paused: bool = False,
     max_cost_usd: float | None = None,
+    extra_cost_usd: float = 0.0,
+    scout_summary: dict[str, Any] | None = None,
     *,
     _facade: Any = None,
 ) -> dict[str, Any]:
@@ -554,6 +616,9 @@ def save_translation_checkpoint(
             estimated_cost_usd=estimated_cost_usd,
             budget_paused=budget_paused,
             max_cost_usd=max_cost_usd,
+            extra_cost_usd=extra_cost_usd,
+            scout_summary=scout_summary,
+            _facade=_facade,
         )
         _atomic_write_json(out_json, payload)
         clear_checkpoint_journal(out_json)

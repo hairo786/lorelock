@@ -149,6 +149,10 @@ class WebSocketConnection:
         """Serialize `payload` as UTF-8 JSON and send as a text frame."""
         return self.send_text(json.dumps(payload, ensure_ascii=False))
 
+    def send_ping(self, payload: bytes = b"") -> bool:
+        """Send an RFC 6455 ping frame for idle keepalive detection."""
+        return self._send_frame(OP_PING, payload[:125])
+
     def send_pong(self, payload: bytes = b"") -> bool:
         """Reply to a client ping frame with an RFC 6455 pong frame."""
         return self._send_frame(OP_PONG, payload[:125])

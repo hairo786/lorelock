@@ -461,9 +461,46 @@ def serve_static_file(
         return True
 
     mime_type = guess_mime_type(candidate)
-    handler.send_response(200)
+    range_hdr = (handler.headers.get("Range") or "").strip() if handler.headers else ""
+    start_byte = 0
+    end_byte = size - 1
+    is_partial = False
+
+    if range_hdr.lower().startswith("bytes=") and size > 0:
+        spec = range_hdr[6:].split(",", 1)[0].strip()
+        if "-" in spec:
+            raw_start, raw_end = spec.split("-", 1)
+            try:
+                if raw_start == "" and raw_end != "":
+                    suffix_len = int(raw_end)
+                    if suffix_len <= 0:
+                        raise ValueError("Invalid suffix range")
+                    start_byte = max(0, size - suffix_len)
+                    end_byte = size - 1
+                    is_partial = True
+                else:
+                    start_byte = int(raw_start)
+                    end_byte = int(raw_end) if raw_end != "" else size - 1
+                    if start_byte < 0 or start_byte >= size or end_byte < start_byte:
+                        handler.send_response(416)
+                        handler.send_header("Content-Range", f"bytes */{size}")
+                        handler.send_header("Content-Length", "0")
+                        handler.end_headers()
+                        return True
+                    end_byte = min(end_byte, size - 1)
+                    is_partial = True
+            except ValueError:
+                is_partial = False
+                start_byte = 0
+                end_byte = size - 1
+
+    content_len = (end_byte - start_byte + 1) if size > 0 else 0
+    handler.send_response(206 if is_partial else 200)
     handler.send_header("Content-Type", mime_type)
-    handler.send_header("Content-Length", str(size))
+    handler.send_header("Accept-Ranges", "bytes")
+    if is_partial:
+        handler.send_header("Content-Range", f"bytes {start_byte}-{end_byte}/{size}")
+    handler.send_header("Content-Length", str(content_len))
     handler.send_header("Cache-Control", cache_control)
     handler.send_header("ETag", etag)
     if download_name:
@@ -475,16 +512,20 @@ def serve_static_file(
             handler.send_header(hdr_key, hdr_val)
     handler.end_headers()
 
-    if handler.command == "HEAD":
+    if handler.command == "HEAD" or content_len <= 0:
         return True
 
     try:
         with candidate.open("rb") as fh:
-            while True:
-                chunk = fh.read(STATIC_CHUNK_SIZE)
+            if start_byte > 0:
+                fh.seek(start_byte)
+            remaining = content_len
+            while remaining > 0:
+                chunk = fh.read(min(STATIC_CHUNK_SIZE, remaining))
                 if not chunk:
                     break
                 handler.wfile.write(chunk)
+                remaining -= len(chunk)
         handler.wfile.flush()
     except (BrokenPipeError, ConnectionResetError, OSError):
         pass

@@ -10,6 +10,8 @@ import os
 import re
 import shutil
 import sys
+import threading
+import uuid
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any
@@ -18,12 +20,17 @@ _SRC_DIR = Path(__file__).resolve().parent
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+try:
+    import app_paths
+except ImportError:
+    from src import app_paths
 import cover_generator
 import lang_profiles
 import qa_utils
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
+_RTL_LANG_CODES = frozenset({"ar", "he", "iw", "fa", "ur", "ps", "sd", "yi", "ug"})
 _COVER_EXTENSIONS = (".png", ".jpg", ".jpeg")
 _MIME_BY_EXT = {
     ".png": "image/png",
@@ -33,13 +40,130 @@ _MIME_BY_EXT = {
 }
 
 
+def _normalize_lang_code(raw: Any, *, default: str, for_source: bool = False) -> str:
+    """Normalize a language code/alias cleanly, tolerating extended ISO codes like he/fa/ur."""
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    try:
+        if for_source:
+            norm = lang_profiles.normalize_source_lang(text)
+            if norm and norm != "auto":
+                return norm
+        else:
+            return lang_profiles.normalize_target_lang(text)
+    except ValueError:
+        pass
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "", text).lower().replace("_", "-")
+    if not cleaned or cleaned == "auto":
+        return default
+    return cleaned
+
+
+def _is_rtl_lang(lang_code: str) -> bool:
+    """Return True for RTL target/source languages (ar, he, fa, ur, etc.)."""
+    primary = (lang_code or "").strip().lower().replace("_", "-").split("-")[0]
+    if primary in _RTL_LANG_CODES:
+        return True
+    try:
+        return bool(lang_profiles.get_target_language_profile(primary).rtl)
+    except ValueError:
+        return False
+
+
+def _lang_badge_label(lang_code: str) -> str:
+    """Return an uppercase short language label (e.g. 'ZH', 'JA', 'KO', 'EN', 'AR')."""
+    primary = (lang_code or "en").strip().replace("_", "-").split("-")[0]
+    return (primary or "EN").upper()
+
+
+def _safe_profile_target_lang(lang_code: str) -> str:
+    """Return a target_lang accepted by lang_profiles (falling back to 'en' for extended codes)."""
+    try:
+        return lang_profiles.normalize_target_lang(lang_code)
+    except ValueError:
+        return "en"
+
+
+def _resolve_target_lang(raw_payload: Any, explicit_target_lang: str | None = None) -> str:
+    """Resolve target language from explicit arg, translated.json metadata, or chapter entries."""
+    if explicit_target_lang is not None and str(explicit_target_lang).strip():
+        return _normalize_lang_code(explicit_target_lang, default="en")
+    if isinstance(raw_payload, dict):
+        meta = raw_payload.get("metadata")
+        if isinstance(meta, dict) and str(meta.get("target_lang") or "").strip():
+            return _normalize_lang_code(meta.get("target_lang"), default="en")
+        chapters = raw_payload.get("chapters")
+        if isinstance(chapters, list):
+            for ch in chapters:
+                if isinstance(ch, dict) and str(ch.get("target_lang") or "").strip():
+                    return _normalize_lang_code(ch.get("target_lang"), default="en")
+    elif isinstance(raw_payload, list):
+        for ch in raw_payload:
+            if isinstance(ch, dict) and str(ch.get("target_lang") or "").strip():
+                return _normalize_lang_code(ch.get("target_lang"), default="en")
+    return "en"
+
+
+def _resolve_source_lang(
+    raw_translated: Any,
+    raw_chapters: Any = None,
+    explicit_source_lang: str | None = None,
+    sample_text: str = "",
+) -> str:
+    """Resolve source language from explicit arg, metadata, chapter entries, or text detection."""
+    if explicit_source_lang is not None and str(explicit_source_lang).strip():
+        cand = str(explicit_source_lang).strip().lower()
+        if cand != "auto":
+            return _normalize_lang_code(cand, default="zh", for_source=True)
+
+    for payload in (raw_translated, raw_chapters):
+        if isinstance(payload, dict):
+            meta = payload.get("metadata")
+            if isinstance(meta, dict):
+                val = str(meta.get("source_lang") or "").strip()
+                if val and val.lower() != "auto":
+                    return _normalize_lang_code(val, default="zh", for_source=True)
+            items = payload.get("chapters")
+        elif isinstance(payload, list):
+            items = payload
+        else:
+            items = None
+        if isinstance(items, list):
+            for ch in items:
+                if isinstance(ch, dict):
+                    val = str(ch.get("source_lang") or "").strip()
+                    if val and val.lower() != "auto":
+                        return _normalize_lang_code(val, default="zh", for_source=True)
+
+    if sample_text and sample_text.strip():
+        try:
+            detected = lang_profiles.detect_source_language(sample_text)
+            if detected:
+                return detected
+        except Exception:
+            pass
+    return "zh"
+
+
 def _atomic_write_text(path: Path, content: str) -> None:
-    """Write UTF-8 text atomically via a temporary file and os.replace."""
+    """Write UTF-8 text atomically via a unique temp file and retry-safe replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(content)
-    os.replace(tmp_path, path)
+    tmp_path = path.with_name(
+        f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        app_paths.replace_file_with_retry(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _load_translated_payload(translated_json_path: Path) -> tuple[Any, list[dict[str, Any]]]:
@@ -68,8 +192,10 @@ def _load_translated_chapters(translated_json_path: Path) -> list[dict[str, Any]
     return chapters
 
 
-def _load_raw_chapters_by_index(chapters_json_path: Path) -> dict[int, dict[str, Any]]:
-    """Load raw chapters keyed by integer chapter index."""
+def _load_raw_chapters_payload(
+    chapters_json_path: Path,
+) -> tuple[Any, dict[int, dict[str, Any]]]:
+    """Load raw chapters JSON payload and map chapters by integer index."""
     if not chapters_json_path.is_file():
         raise FileNotFoundError(f"Chapters JSON not found: {chapters_json_path}")
     raw = json.loads(chapters_json_path.read_text(encoding="utf-8"))
@@ -83,6 +209,12 @@ def _load_raw_chapters_by_index(chapters_json_path: Path) -> dict[int, dict[str,
     for ch in items:
         if isinstance(ch, dict) and "index" in ch:
             by_index[int(ch["index"])] = ch
+    return raw, by_index
+
+
+def _load_raw_chapters_by_index(chapters_json_path: Path) -> dict[int, dict[str, Any]]:
+    """Load raw chapters keyed by integer chapter index."""
+    _, by_index = _load_raw_chapters_payload(chapters_json_path)
     return by_index
 
 
@@ -92,10 +224,16 @@ def _format_html5_inline(
     epub_mod: Any,
     chapter_prefix: str,
 ) -> str:
-    """Escape HTML, apply bold/italic markup, and emit interactive footnote buttons."""
-    escaped = html.escape(text, quote=False)
-    formatted = epub_mod.BOLD_RE.sub(r"<strong>\1</strong>", escaped)
-    formatted = epub_mod.ITALIC_RE.sub(r"<em>\1</em>", formatted)
+    """Escape HTML, apply balanced bold/italic markup, and emit interactive footnote buttons."""
+    strip_fn = getattr(epub_mod, "_strip_ctrl_preserving_tl_refs", None)
+    cleaned = strip_fn(text, bool(footnotes)) if callable(strip_fn) else text
+    escaped = html.escape(cleaned, quote=False)
+    emph_fn = getattr(epub_mod, "format_inline_emphasis", None)
+    if callable(emph_fn):
+        formatted = emph_fn(escaped)
+    else:
+        formatted = epub_mod.BOLD_RE.sub(r"<strong>\1</strong>", escaped)
+        formatted = epub_mod.ITALIC_RE.sub(r"<em>\1</em>", formatted)
     if footnotes:
         def _replace_ref(match: re.Match[str]) -> str:
             idx = int(match.group(1))
@@ -199,8 +337,9 @@ def export_standalone_html(
     """Export a self-contained offline HTML5 novel reader with themes, TOC, footnotes, and bookmarks."""
     epub_mod = importlib.import_module("04_export_epub")
     raw_payload, chapters = _load_translated_payload(translated_json_path)
-    resolved_target = epub_mod.resolve_target_lang_from_data(raw_payload, target_lang)
-    target_profile = lang_profiles.get_target_language_profile(resolved_target)
+    resolved_target = _resolve_target_lang(raw_payload, target_lang)
+    target_rtl = _is_rtl_lang(resolved_target)
+    profile_target = _safe_profile_target_lang(resolved_target)
     illustrations_by_chapter = epub_mod.load_illustrations_manifest(
         illustrations_dir, translated_json_path
     )
@@ -224,7 +363,7 @@ def export_standalone_html(
         ch_idx = int(ch.get("index", pos))
         ch_dom_id = f"chapter-{ch_idx}-{pos}"
         heading, body = epub_mod._extract_heading_and_body(
-            ch, target_lang=resolved_target
+            ch, target_lang=profile_target
         )
         body_with_refs, footnotes = epub_mod._prepare_chapter_footnotes(
             body, ch.get("tl_notes")
@@ -297,7 +436,7 @@ def export_standalone_html(
     )
 
     storage_key = "lorelock_reader_" + re.sub(r"[^a-z0-9]+", "_", resolved_title.lower()).strip("_")
-    dir_attr = ' dir="rtl"' if target_profile.rtl else ""
+    dir_attr = ' dir="rtl"' if target_rtl else ""
     esc_lang = html.escape(resolved_target, quote=True)
     rtl_css = (
         """
@@ -315,7 +454,7 @@ def export_standalone_html(
       border-left: none;
       border-right: 3px solid var(--sys-border);
     }"""
-        if target_profile.rtl
+        if target_rtl
         else ""
     )
 
@@ -682,9 +821,16 @@ def export_standalone_html(
     return out_html_path
 
 
-def _extract_en_body_paragraphs(chapter: dict[str, Any], epub_mod: Any) -> tuple[str, list[str]]:
-    """Extract sanitized English chapter heading and list of body paragraphs."""
-    heading, body = epub_mod._extract_heading_and_body(chapter)
+def _extract_en_body_paragraphs(
+    chapter: dict[str, Any],
+    epub_mod: Any,
+    *,
+    target_lang: str = "en",
+) -> tuple[str, list[str]]:
+    """Extract sanitized target-language chapter heading and list of body paragraphs."""
+    heading, body = epub_mod._extract_heading_and_body(
+        chapter, target_lang=_safe_profile_target_lang(target_lang)
+    )
     return heading, qa_utils.split_paragraphs(body)
 
 
@@ -695,11 +841,36 @@ def export_bilingual_html(
     *,
     title: str,
     author: str = "Unknown",
+    source_lang: str | None = None,
+    target_lang: str | None = None,
 ) -> Path:
-    """Export a self-contained side-by-side Chinese + English paragraph-aligned HTML viewer."""
+    """Export a self-contained side-by-side source + target paragraph-aligned HTML viewer."""
     epub_mod = importlib.import_module("04_export_epub")
-    translated = _load_translated_chapters(translated_json_path)
-    raw_by_idx = _load_raw_chapters_by_index(chapters_json_path)
+    raw_translated, translated = _load_translated_payload(translated_json_path)
+    raw_chapters_payload, raw_by_idx = _load_raw_chapters_payload(chapters_json_path)
+
+    sample_src = ""
+    for ch in translated:
+        idx = int(ch.get("index", 0))
+        raw_ch = raw_by_idx.get(idx, {})
+        cand = str(raw_ch.get("text") or "").strip()
+        if cand:
+            sample_src = cand[:2000]
+            break
+
+    resolved_source = _resolve_source_lang(
+        raw_translated, raw_chapters_payload, source_lang, sample_text=sample_src
+    )
+    resolved_target = _resolve_target_lang(raw_translated, target_lang)
+    source_rtl = _is_rtl_lang(resolved_source)
+    target_rtl = _is_rtl_lang(resolved_target)
+    src_label = _lang_badge_label(resolved_source)
+    tgt_label = _lang_badge_label(resolved_target)
+    esc_source_lang = html.escape(resolved_source, quote=True)
+    esc_target_lang = html.escape(resolved_target, quote=True)
+    html_dir_attr = ' dir="rtl"' if target_rtl else ""
+    src_col_dir = ' dir="rtl"' if source_rtl else (' dir="ltr"' if target_rtl else "")
+    tgt_col_dir = ' dir="rtl"' if target_rtl else ""
 
     resolved_title = (title or "").strip() or "Untitled Novel"
     resolved_author = (author or "").strip() or "Unknown"
@@ -710,38 +881,42 @@ def export_bilingual_html(
     for pos, ch in enumerate(translated, start=1):
         idx = int(ch.get("index", pos))
         raw_ch = raw_by_idx.get(idx, {})
-        zh_title = str(ch.get("source_title") or raw_ch.get("title") or "").strip()
-        zh_text = str(raw_ch.get("text", ""))
-        zh_paras = qa_utils.split_paragraphs(zh_text)
+        src_title = str(ch.get("source_title") or raw_ch.get("title") or "").strip()
+        src_text = str(raw_ch.get("text", ""))
+        src_paras = qa_utils.split_paragraphs(src_text)
 
-        en_heading, en_paras = _extract_en_body_paragraphs(ch, epub_mod)
-        aligned_exact = len(zh_paras) == len(en_paras)
+        tgt_heading, tgt_paras = _extract_en_body_paragraphs(
+            ch, epub_mod, target_lang=resolved_target
+        )
+        aligned_exact = len(src_paras) == len(tgt_paras)
         badge_cls = "badge-ok" if aligned_exact else "badge-warn"
         badge_text = (
-            f"Aligned 1:1 ({len(en_paras)} paragraphs)"
+            f"Aligned 1:1 ({len(tgt_paras)} paragraphs)"
             if aligned_exact
-            else f"Paragraph count differs (ZH {len(zh_paras)} / EN {len(en_paras)})"
+            else f"Paragraph count differs ({src_label} {len(src_paras)} / {tgt_label} {len(tgt_paras)})"
         )
 
         rows_html: list[str] = []
-        for zh_p, en_p in zip_longest(zh_paras, en_paras, fillvalue=""):
-            zh_cell = (
-                f'<p class="zh-p">{html.escape(zh_p, quote=False)}</p>'
-                if zh_p
+        for src_p, tgt_p in zip_longest(src_paras, tgt_paras, fillvalue=""):
+            src_cell = (
+                f'<p class="zh-p">{html.escape(src_p, quote=False)}</p>'
+                if src_p
                 else '<p class="empty-p">—</p>'
             )
-            en_cell = (
-                f'<p class="en-p">{html.escape(en_p, quote=False)}</p>'
-                if en_p
+            tgt_cell = (
+                f'<p class="en-p">{html.escape(tgt_p, quote=False)}</p>'
+                if tgt_p
                 else '<p class="empty-p">—</p>'
             )
             rows_html.append(
-                f'<div class="bi-row"><div class="bi-col bi-zh">{zh_cell}</div>'
-                f'<div class="bi-col bi-en">{en_cell}</div></div>'
+                f'<div class="bi-row">'
+                f'<div class="bi-col bi-zh" lang="{esc_source_lang}"{src_col_dir}>{src_cell}</div>'
+                f'<div class="bi-col bi-en" lang="{esc_target_lang}"{tgt_col_dir}>{tgt_cell}</div>'
+                f"</div>"
             )
 
         ch_id = f"bi-ch-{idx}"
-        label = f"Ch {idx}: {en_heading}" if en_heading else f"Chapter {idx}"
+        label = f"Ch {idx}: {tgt_heading}" if tgt_heading else f"Chapter {idx}"
         option_tags.append(
             f'<option value="{pos - 1}">{html.escape(label, quote=False)}</option>'
         )
@@ -749,16 +924,21 @@ def export_bilingual_html(
         chapter_sections.append(
             f'<section class="bi-chapter" id="{ch_id}" data-pos="{pos - 1}"{hidden_attr}>\n'
             f'  <div class="bi-ch-head">\n'
-            f'    <div><h2>{html.escape(en_heading, quote=False)}</h2>'
-            f'<div class="bi-zh-title">{html.escape(zh_title, quote=False)}</div></div>\n'
+            f'    <div><h2>{html.escape(tgt_heading, quote=False)}</h2>'
+            f'<div class="bi-zh-title" lang="{esc_source_lang}"{src_col_dir}>'
+            f'{html.escape(src_title, quote=False)}</div></div>\n'
             f'    <span class="badge {badge_cls}">{html.escape(badge_text, quote=False)}</span>\n'
             f'  </div>\n'
+            f'  <div class="bi-col-headers">'
+            f'<div class="bi-col-label">{html.escape(src_label, quote=False)}</div>'
+            f'<div class="bi-col-label">{html.escape(tgt_label, quote=False)}</div>'
+            f"</div>\n"
             f'  {"".join(rows_html)}\n'
             f"</section>"
         )
 
     html_doc = f"""<!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="{esc_target_lang}"{html_dir_attr} data-source-lang="{esc_source_lang}" data-target-lang="{esc_target_lang}" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -815,16 +995,24 @@ def export_bilingual_html(
     }}
     .badge-ok {{ color: var(--ok); border-color: var(--ok); }}
     .badge-warn {{ color: var(--warn); border-color: var(--warn); }}
+    .bi-col-headers {{
+      display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;
+      padding: 0.25rem 0.25rem 0.45rem; border-bottom: 1px solid var(--border);
+      font-size: 12px; font-weight: 600; letter-spacing: 0.06em; color: var(--muted);
+    }}
     .bi-row {{
       display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;
       border-bottom: 1px solid var(--border); padding: 0.75rem 0.25rem;
     }}
     .bi-col p {{ margin: 0; line-height: 1.72; font-size: 16px; }}
-    .bi-zh p {{ font-family: "Noto Serif SC", "Microsoft YaHei", serif; }}
-    .bi-en p {{ font-family: Georgia, serif; }}
+    .bi-zh p {{ font-family: "Noto Serif SC", "Noto Serif JP", "Noto Serif KR", "Microsoft YaHei", "Malgun Gothic", Georgia, serif; }}
+    .bi-en p {{ font-family: Georgia, "Segoe UI", serif; }}
+    .bi-col[dir="rtl"], .bi-zh-title[dir="rtl"] {{ direction: rtl; text-align: right; }}
+    .bi-col[dir="ltr"], .bi-zh-title[dir="ltr"] {{ direction: ltr; text-align: left; }}
+    html[dir="rtl"] body {{ direction: rtl; text-align: right; }}
     .empty-p {{ color: var(--muted); text-align: center; }}
     @media (max-width: 780px) {{
-      .bi-row {{ grid-template-columns: 1fr; gap: 0.45rem; }}
+      .bi-row, .bi-col-headers {{ grid-template-columns: 1fr; gap: 0.45rem; }}
     }}
   </style>
 </head>
@@ -904,11 +1092,14 @@ def export_bilingual_md(
     *,
     title: str,
     author: str = "Unknown",
+    source_lang: str | None = None,
+    target_lang: str | None = None,
 ) -> Path:
-    """Export clean paragraph-interleaved Chinese + English Markdown."""
+    """Export clean paragraph-interleaved source + target Markdown."""
     epub_mod = importlib.import_module("04_export_epub")
-    translated = _load_translated_chapters(translated_json_path)
+    raw_translated, translated = _load_translated_payload(translated_json_path)
     raw_by_idx = _load_raw_chapters_by_index(chapters_json_path)
+    resolved_target = _resolve_target_lang(raw_translated, target_lang)
 
     resolved_title = (title or "").strip() or "Untitled Novel"
     resolved_author = (author or "").strip() or "Unknown"
@@ -920,21 +1111,23 @@ def export_bilingual_md(
     for pos, ch in enumerate(translated, start=1):
         idx = int(ch.get("index", pos))
         raw_ch = raw_by_idx.get(idx, {})
-        zh_title = str(ch.get("source_title") or raw_ch.get("title") or "").strip()
-        zh_paras = qa_utils.split_paragraphs(str(raw_ch.get("text", "")))
-        en_heading, en_paras = _extract_en_body_paragraphs(ch, epub_mod)
+        src_title = str(ch.get("source_title") or raw_ch.get("title") or "").strip()
+        src_paras = qa_utils.split_paragraphs(str(raw_ch.get("text", "")))
+        tgt_heading, tgt_paras = _extract_en_body_paragraphs(
+            ch, epub_mod, target_lang=resolved_target
+        )
 
-        header_line = f"## {en_heading}"
-        if zh_title:
-            header_line += f"\n\n*{zh_title}*"
+        header_line = f"## {tgt_heading}"
+        if src_title:
+            header_line += f"\n\n*{src_title}*"
         ch_lines: list[str] = [header_line]
 
-        for zh_p, en_p in zip_longest(zh_paras, en_paras, fillvalue=""):
-            if zh_p:
-                quoted_zh = "\n".join(f"> {ln}" for ln in zh_p.splitlines())
-                ch_lines.append(quoted_zh)
-            if en_p:
-                ch_lines.append(en_p)
+        for src_p, tgt_p in zip_longest(src_paras, tgt_paras, fillvalue=""):
+            if src_p:
+                quoted_src = "\n".join(f"> {ln}" for ln in src_p.splitlines())
+                ch_lines.append(quoted_src)
+            if tgt_p:
+                ch_lines.append(tgt_p)
 
         parts.append("\n\n".join(ch_lines))
 
@@ -1006,7 +1199,16 @@ def export_epub_for_book(
     )
 
     library_dir.mkdir(parents=True, exist_ok=True)
-    tmp_lib_epub = library_epub_path.with_suffix(".epub.tmp")
-    shutil.copy2(work_epub_path, tmp_lib_epub)
-    os.replace(tmp_lib_epub, library_epub_path)
+    tmp_lib_epub = library_epub_path.with_name(
+        f"{library_epub_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
+    try:
+        shutil.copy2(work_epub_path, tmp_lib_epub)
+        app_paths.replace_file_with_retry(tmp_lib_epub, library_epub_path)
+    finally:
+        if tmp_lib_epub.exists():
+            try:
+                tmp_lib_epub.unlink()
+            except OSError:
+                pass
     return library_epub_path

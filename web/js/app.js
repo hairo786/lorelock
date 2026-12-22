@@ -173,6 +173,8 @@ function safeDecodeURIComponent(str) {
   }
 }
 
+const FORBIDDEN_QUERY_KEYS = new Set(["__proto__", "constructor", "prototype", "query"]);
+
 function parseHash() {
   const rawHash = window.location.hash || "#/library";
   const stripped = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
@@ -185,6 +187,11 @@ function parseHash() {
   const rawSeg = segments[0] || (readUiMode() === "simple" ? "simple" : "library");
   const query = new URLSearchParams(queryPart || "");
   const params = { query };
+  for (const [k, v] of query.entries()) {
+    if (!FORBIDDEN_QUERY_KEYS.has(k) && !Object.prototype.hasOwnProperty.call(params, k)) {
+      params[k] = v;
+    }
+  }
 
   if (rawSeg === "simple") {
     if (segments[1] === "book" && segments[2]) {
@@ -251,6 +258,8 @@ function updateNavActive(route) {
 function closeMobileSidebar() {
   const shell = document.getElementById("app-shell");
   if (shell) shell.classList.remove("sidebar-mobile-open");
+  const mobileBtn = document.getElementById("mobile-menu-btn");
+  if (mobileBtn) mobileBtn.setAttribute("aria-expanded", "false");
 }
 
 function readUiMode() {
@@ -452,8 +461,13 @@ function initSidebarControls() {
   }
 
   if (collapseBtn && shell) {
+    collapseBtn.setAttribute(
+      "aria-expanded",
+      String(!shell.classList.contains("sidebar-collapsed"))
+    );
     collapseBtn.addEventListener("click", () => {
       const collapsed = shell.classList.toggle("sidebar-collapsed");
+      collapseBtn.setAttribute("aria-expanded", String(!collapsed));
       try {
         window.localStorage.setItem(SIDEBAR_KEY, collapsed ? "1" : "0");
       } catch {
@@ -463,14 +477,26 @@ function initSidebarControls() {
   }
 
   if (mobileBtn && shell) {
+    mobileBtn.setAttribute(
+      "aria-expanded",
+      String(shell.classList.contains("sidebar-mobile-open"))
+    );
     mobileBtn.addEventListener("click", () => {
-      shell.classList.toggle("sidebar-mobile-open");
+      const isOpen = shell.classList.toggle("sidebar-mobile-open");
+      mobileBtn.setAttribute("aria-expanded", String(isOpen));
     });
   }
 
   if (backdrop) {
     backdrop.addEventListener("click", closeMobileSidebar);
   }
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && shell?.classList.contains("sidebar-mobile-open")) {
+      closeMobileSidebar();
+      mobileBtn?.focus();
+    }
+  });
 
   document.querySelectorAll("#sidebar-nav .nav-item").forEach((el) => {
     el.addEventListener("click", closeMobileSidebar);
@@ -785,6 +811,12 @@ async function bootstrap() {
       }
     });
   }
+
+  window.addEventListener("lorelock:auth-changed", (event) => {
+    if (event?.detail && typeof event.detail === "object") {
+      updateAuthChrome(event.detail);
+    }
+  });
 
   window.addEventListener("lorelock:auth-required", async () => {
     try {

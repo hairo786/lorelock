@@ -1,4 +1,4 @@
-"""Shared multi-provider LLM client helpers (Gemini, DeepSeek, local OpenAI-compatible, Anthropic)."""
+"""Shared multi-provider LLM client helpers (Gemini, DeepSeek, OpenAI, local OpenAI-compatible, Anthropic, OpenRouter)."""
 
 import json
 import os
@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover - httpx ships with openai, fallback stays float
     httpx = None  # type: ignore[assignment]
 
-PROVIDERS = ("gemini", "deepseek", "local", "anthropic", "openrouter")
+PROVIDERS = ("gemini", "deepseek", "local", "anthropic", "openrouter", "openai")
 
 DEFAULT_MODELS: dict[str, str] = {
     "gemini": "gemini-3.8-flash",
@@ -31,12 +31,14 @@ DEFAULT_MODELS: dict[str, str] = {
     "local": "qwen3.5-9b",
     "anthropic": "claude-sonnet-5-5",
     "openrouter": "google/gemini-3.8-flash",
+    "openai": "gpt-5-mini",
 }
 
 DEFAULT_BASE_URLS: dict[str, str] = {
     "deepseek": "https://api.deepseek.com",
     "local": "http://127.0.0.1:8080/v1",
     "openrouter": "https://openrouter.ai/api/v1",
+    "openai": "https://api.openai.com/v1",
 }
 
 DEEPSEEK_INPUT_COST_PER_M = 0.15
@@ -51,10 +53,23 @@ GEMINI_3_8_FLASH_LITE_INPUT_COST_PER_M = 0.25
 GEMINI_3_8_FLASH_LITE_OUTPUT_COST_PER_M = 1.50
 GEMINI_PRO_INPUT_COST_PER_M = 1.25
 GEMINI_PRO_OUTPUT_COST_PER_M = 10.00
+GEMINI_CACHED_INPUT_MULTIPLIER = 0.25
 GEMINI_3_8_STANDARD_EFFECTIVE_DATE = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+OPENAI_PRICING: dict[str, dict[str, float]] = {
+    "gpt-5-nano": {"input": 0.05, "cached_input": 0.0125, "output": 0.40},
+    "gpt-5-mini": {"input": 0.25, "cached_input": 0.0625, "output": 2.00},
+    "gpt-5": {"input": 1.25, "cached_input": 0.3125, "output": 10.00},
+    "gpt-4.1-nano": {"input": 0.10, "cached_input": 0.025, "output": 0.40},
+    "gpt-4.1-mini": {"input": 0.40, "cached_input": 0.10, "output": 1.60},
+    "gpt-4.1": {"input": 2.00, "cached_input": 0.50, "output": 8.00},
+    "gpt-4o-mini": {"input": 0.15, "cached_input": 0.075, "output": 0.60},
+    "gpt-4o": {"input": 2.50, "cached_input": 1.25, "output": 10.00},
+}
 
 OPENROUTER_DEFAULT_INPUT_COST_PER_M = 0.75
 OPENROUTER_DEFAULT_OUTPUT_COST_PER_M = 3.75
+OPENROUTER_CACHED_INPUT_MULTIPLIER = 0.10
 OPENROUTER_HEADERS: dict[str, str] = {
     "HTTP-Referer": "https://github.com/hairo786/lorelock",
     "X-Title": "LoreLock Studio",
@@ -329,13 +344,64 @@ def get_openrouter_pricing(model: str | None) -> tuple[float, float]:
     return OPENROUTER_DEFAULT_INPUT_COST_PER_M, OPENROUTER_DEFAULT_OUTPUT_COST_PER_M
 
 
+def get_openai_pricing(model: str | None) -> dict[str, float]:
+    """Return per-1M-token USD pricing {input, cached_input, output} for a native OpenAI model."""
+    lower = (model or "").strip().lower()
+    if not lower:
+        return dict(OPENAI_PRICING["gpt-5-mini"])
+    if "gpt-5" in lower or "gpt5" in lower:
+        if "nano" in lower:
+            return dict(OPENAI_PRICING["gpt-5-nano"])
+        if "mini" in lower:
+            return dict(OPENAI_PRICING["gpt-5-mini"])
+        return dict(OPENAI_PRICING["gpt-5"])
+    if "gpt-4.1" in lower or "gpt4.1" in lower:
+        if "nano" in lower:
+            return dict(OPENAI_PRICING["gpt-4.1-nano"])
+        if "mini" in lower:
+            return dict(OPENAI_PRICING["gpt-4.1-mini"])
+        return dict(OPENAI_PRICING["gpt-4.1"])
+    if "gpt-4o" in lower or "gpt4o" in lower:
+        if "mini" in lower:
+            return dict(OPENAI_PRICING["gpt-4o-mini"])
+        return dict(OPENAI_PRICING["gpt-4o"])
+    return dict(OPENAI_PRICING["gpt-5-mini"])
+
+
+def estimate_openai_cost(model: str | None, usage: dict[str, int]) -> float:
+    """Estimate USD cost for a native OpenAI API call, honoring cached_input discounts."""
+    rates = get_openai_pricing(model)
+    u = usage or {}
+    in_tok = max(0, int(u.get("input", u.get("input_tokens", 0)) or 0))
+    cached_tok = min(
+        in_tok,
+        max(0, int(u.get("cached_input", u.get("cached_tokens", 0)) or 0)),
+    )
+    uncached_tok = max(0, in_tok - cached_tok)
+    out_tok = max(0, int(u.get("output", u.get("output_tokens", 0)) or 0))
+    return (
+        (uncached_tok / 1_000_000.0) * rates["input"]
+        + (cached_tok / 1_000_000.0) * rates["cached_input"]
+        + (out_tok / 1_000_000.0) * rates["output"]
+    )
+
+
 def estimate_openrouter_cost(model: str | None, usage: dict[str, int]) -> float:
     """Estimate USD cost for an OpenRouter call from model family and token usage."""
     in_rate, out_rate = get_openrouter_pricing(model)
     u = usage or {}
     in_tok = max(0, int(u.get("input", u.get("input_tokens", 0)) or 0))
+    cached_tok = min(
+        in_tok,
+        max(0, int(u.get("cached_input", u.get("cached_tokens", 0)) or 0)),
+    )
+    uncached_tok = max(0, in_tok - cached_tok)
     out_tok = max(0, int(u.get("output", u.get("output_tokens", 0)) or 0))
-    return (in_tok / 1_000_000.0) * in_rate + (out_tok / 1_000_000.0) * out_rate
+    return (
+        (uncached_tok / 1_000_000.0) * in_rate
+        + (cached_tok / 1_000_000.0) * (in_rate * OPENROUTER_CACHED_INPUT_MULTIPLIER)
+        + (out_tok / 1_000_000.0) * out_rate
+    )
 
 
 def resolve_model(provider: str, model: str | None) -> str:
@@ -355,6 +421,10 @@ def resolve_base_url(provider: str, base_url: str | None) -> str | None:
         env_url = os.getenv("OPENROUTER_BASE_URL", "").strip()
         if env_url:
             return env_url
+    elif provider == "openai":
+        env_url = os.getenv("OPENAI_BASE_URL", "").strip()
+        if env_url:
+            return env_url
     return DEFAULT_BASE_URLS.get(provider)
 
 
@@ -372,6 +442,9 @@ def validate_provider_env(provider: str) -> str | None:
     elif provider == "openrouter":
         if not os.getenv("OPENROUTER_API_KEY"):
             return "OPENROUTER_API_KEY is missing. Set it in .env or environment variables."
+    elif provider == "openai":
+        if not os.getenv("OPENAI_API_KEY"):
+            return "OPENAI_API_KEY is missing. Set it in .env or environment variables."
     elif provider == "local":
         return None
     else:
@@ -380,10 +453,10 @@ def validate_provider_env(provider: str) -> str | None:
 
 
 def resolve_openai_timeout(provider: str) -> Any:
-    """Resolve per-request HTTP timeout for DeepSeek/OpenRouter vs. local endpoints."""
+    """Resolve per-request HTTP timeout for DeepSeek/OpenAI/OpenRouter vs. local endpoints."""
     default_s = (
         DEEPSEEK_REQUEST_TIMEOUT_SECONDS
-        if provider in ("deepseek", "openrouter")
+        if provider in ("deepseek", "openrouter", "openai")
         else LOCAL_REQUEST_TIMEOUT_SECONDS
     )
     raw_override = os.getenv("LORELOCK_OPENAI_TIMEOUT_SECONDS", "").strip()
@@ -408,7 +481,7 @@ def get_openai_client(
     base_url: str | None = None,
     api_key: str | None = None,
 ) -> OpenAI:
-    """Return a thread-local cached OpenAI client for deepseek, openrouter, or local."""
+    """Return a thread-local cached OpenAI client for deepseek, openai, openrouter, or local."""
     resolved_url = resolve_base_url(provider, base_url)
     if api_key is not None:
         resolved_key = api_key
@@ -416,6 +489,8 @@ def get_openai_client(
         resolved_key = os.getenv("DEEPSEEK_API_KEY", "")
     elif provider == "openrouter":
         resolved_key = os.getenv("OPENROUTER_API_KEY", "")
+    elif provider == "openai":
+        resolved_key = os.getenv("OPENAI_API_KEY", "")
     else:
         resolved_key = os.getenv("LOCAL_API_KEY") or "local-no-key"
 
@@ -503,8 +578,34 @@ def _read_field(obj: Any, *keys: str) -> Any:
     return None
 
 
+def extract_gemini_usage(response: Any) -> dict[str, int]:
+    """Extract normalized token counts {input, output, thought, cached_input} from a Gemini response."""
+    usage = _read_field(response, "usage_metadata", "usageMetadata")
+    if usage is None:
+        return {"input": 0, "output": 0, "thought": 0, "cached_input": 0}
+    in_tok = int(_read_field(usage, "prompt_token_count", "promptTokenCount") or 0)
+    out_tok = int(
+        _read_field(usage, "candidates_token_count", "candidatesTokenCount") or 0
+    )
+    thought_tok = int(
+        _read_field(usage, "thoughts_token_count", "thoughtsTokenCount") or 0
+    )
+    cached_tok = int(
+        _read_field(
+            usage, "cached_content_token_count", "cachedContentTokenCount"
+        )
+        or 0
+    )
+    return {
+        "input": in_tok,
+        "output": out_tok,
+        "thought": thought_tok,
+        "cached_input": cached_tok,
+    }
+
+
 def extract_openai_usage(response: Any) -> dict[str, int]:
-    """Extract normalized token counts (input, output, thought, cached_input)."""
+    """Extract normalized token counts (input, output, thought, cached_input[, cache_write_input])."""
     usage = _read_field(response, "usage")
     if usage is None:
         return {"input": 0, "output": 0, "thought": 0, "cached_input": 0}
@@ -522,16 +623,26 @@ def extract_openai_usage(response: Any) -> dict[str, int]:
     prompt_details = _read_field(usage, "prompt_tokens_details")
     cached_tokens = int(
         _read_field(prompt_details, "cached_tokens")
-        or _read_field(usage, "prompt_cache_hit_tokens")
+        or _read_field(usage, "prompt_cache_hit_tokens", "cache_read_input_tokens")
+        or 0
+    )
+    cache_write_tokens = int(
+        _read_field(
+            prompt_details, "cache_write_tokens", "cache_creation_input_tokens"
+        )
+        or _read_field(usage, "cache_creation_input_tokens", "cache_write_tokens")
         or 0
     )
 
-    return {
+    normalized: dict[str, int] = {
         "input": prompt_tokens,
         "output": completion_tokens,
         "thought": thought_tokens,
         "cached_input": cached_tokens,
     }
+    if cache_write_tokens > 0:
+        normalized["cache_write_input"] = cache_write_tokens
+    return normalized
 
 
 def _warn_unexpected_deepseek_thought(model: str, usage: dict[str, int]) -> None:
@@ -664,6 +775,7 @@ def call_openai_json(
         think_flag: bool,
         deepseek_think_mode: str = "thinking",
         use_json_object_fallback: bool = False,
+        omit_temperature: bool = False,
     ) -> tuple[str, dict[str, int]]:
         sys_msg = system_instruction
         fmt = response_format
@@ -681,9 +793,10 @@ def call_openai_json(
                 {"role": "system", "content": sys_msg},
                 {"role": "user", "content": prompt},
             ],
-            "temperature": temperature,
             "response_format": fmt,
         }
+        if not omit_temperature:
+            req["temperature"] = temperature
         if provider == "local":
             req["extra_body"] = {
                 "chat_template_kwargs": {"enable_thinking": think_flag}
@@ -703,6 +816,17 @@ def call_openai_json(
         except Exception as exc:
             if _is_bad_request_error(exc):
                 err_lower = _collect_error_text(exc).lower()
+                if (
+                    provider == "openai"
+                    and not omit_temperature
+                    and "temperature" in err_lower
+                ):
+                    return _run_once(
+                        think_flag,
+                        deepseek_think_mode=deepseek_think_mode,
+                        use_json_object_fallback=use_json_object_fallback,
+                        omit_temperature=True,
+                    )
                 is_think_param_error = provider == "deepseek" and (
                     "thinking" in err_lower or "reasoning_effort" in err_lower
                 )
@@ -711,24 +835,28 @@ def call_openai_json(
                         think_flag,
                         deepseek_think_mode=deepseek_think_mode,
                         use_json_object_fallback=True,
+                        omit_temperature=omit_temperature,
                     )
                 if provider == "deepseek" and deepseek_think_mode == "thinking":
                     return _run_once(
                         think_flag,
                         deepseek_think_mode="reasoning_effort",
                         use_json_object_fallback=use_json_object_fallback,
+                        omit_temperature=omit_temperature,
                     )
                 if provider == "deepseek" and deepseek_think_mode == "reasoning_effort":
                     return _run_once(
                         think_flag,
                         deepseek_think_mode="none",
                         use_json_object_fallback=use_json_object_fallback,
+                        omit_temperature=omit_temperature,
                     )
                 if not use_json_object_fallback:
                     return _run_once(
                         think_flag,
                         deepseek_think_mode=deepseek_think_mode,
                         use_json_object_fallback=True,
+                        omit_temperature=omit_temperature,
                     )
             raise
 
@@ -767,6 +895,31 @@ def call_openai_json(
         raise
 
 
+def _build_openai_system_content(
+    provider: str,
+    model: str,
+    system_instruction: str,
+    cached_context: str | None = None,
+) -> Any:
+    """Build static system message content with prefix caching for OpenAI/DeepSeek/OpenRouter."""
+    extra = str(cached_context or "").strip()
+    if not extra:
+        return system_instruction
+    lower_model = (model or "").strip().lower()
+    if provider == "openrouter" and (
+        "claude" in lower_model or lower_model.startswith("anthropic/")
+    ):
+        return [
+            {"type": "text", "text": system_instruction},
+            {
+                "type": "text",
+                "text": extra,
+                "cache_control": {"type": "ephemeral"},
+            },
+        ]
+    return f"{system_instruction}\n\n{extra}"
+
+
 def call_openai_prose(
     client: OpenAI,
     *,
@@ -775,14 +928,18 @@ def call_openai_prose(
     system_instruction: str,
     prompt: str,
     temperature: float | None = None,
+    cached_context: str | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Call an OpenAI-compatible endpoint for non-thinking prose or recap generation."""
+    sys_content = _build_openai_system_content(
+        provider, model, system_instruction, cached_context=cached_context
+    )
 
     def _build_req(deepseek_think_mode: str) -> dict[str, Any]:
         req: dict[str, Any] = {
             "model": model,
             "messages": [
-                {"role": "system", "content": system_instruction},
+                {"role": "system", "content": sys_content},
                 {"role": "user", "content": prompt},
             ],
         }
@@ -937,15 +1094,20 @@ def get_anthropic_client(
 def build_anthropic_system_blocks(
     system_instruction: str,
     cached_context: str | None = None,
+    *,
+    cache_ttl: str | None = None,
 ) -> list[dict[str, Any]]:
     """Wrap static system instructions (and optional per-book reference) in ephemeral Prompt Caching blocks."""
+    cache_control: dict[str, Any] = {"type": "ephemeral"}
+    if cache_ttl is not None and str(cache_ttl).strip():
+        cache_control["ttl"] = str(cache_ttl).strip()
     extra = str(cached_context or "").strip()
     if not extra:
         return [
             {
                 "type": "text",
                 "text": system_instruction,
-                "cache_control": {"type": "ephemeral"},
+                "cache_control": cache_control,
             }
         ]
     return [
@@ -953,7 +1115,7 @@ def build_anthropic_system_blocks(
         {
             "type": "text",
             "text": extra,
-            "cache_control": {"type": "ephemeral"},
+            "cache_control": cache_control,
         },
     ]
 
@@ -965,13 +1127,16 @@ def build_anthropic_prose_params(
     prompt: str,
     max_tokens: int = ANTHROPIC_PROSE_MAX_TOKENS,
     cached_context: str | None = None,
+    cache_ttl: str | None = None,
 ) -> dict[str, Any]:
     """Build Claude 5.5 prose/recap request parameters without sampling or budget keys."""
     params: dict[str, Any] = {
         "model": model,
         "max_tokens": max_tokens,
         "system": build_anthropic_system_blocks(
-            system_instruction, cached_context=cached_context
+            system_instruction,
+            cached_context=cached_context,
+            cache_ttl=cache_ttl,
         ),
         "messages": [{"role": "user", "content": prompt}],
     }
@@ -1073,6 +1238,7 @@ def call_anthropic_prose(
     prompt: str,
     max_tokens: int = ANTHROPIC_PROSE_MAX_TOKENS,
     cached_context: str | None = None,
+    cache_ttl: str | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Call Claude 5.5/5.6 for prose translation, surgery, or recaps with Prompt Caching."""
 
@@ -1095,6 +1261,7 @@ def call_anthropic_prose(
         prompt=prompt,
         max_tokens=max_tokens,
         cached_context=cached_context,
+        cache_ttl=cache_ttl,
     )
     try:
         resp = _dispatch_prose(params)
@@ -1130,6 +1297,7 @@ def call_anthropic_prose(
                 prompt=prompt,
                 max_tokens=ANTHROPIC_PROSE_RETRY_MAX_TOKENS,
                 cached_context=cached_context,
+                cache_ttl=cache_ttl,
             )
             try:
                 retry_resp = _dispatch_prose(retry_params)

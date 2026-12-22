@@ -1,4 +1,4 @@
-LoreLock Studio v1.3.2 — Third-Party Software Notices
+LoreLock Studio v1.4.0 — Third-Party Software Notices
 ======================================================
 
 LoreLock Studio (v1.3.0+) is licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE and COMMERCIAL_LICENSE.md).

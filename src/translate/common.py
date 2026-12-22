@@ -21,6 +21,12 @@ COMPLETENESS_MIN_RATIO = qa_utils.COMPLETENESS_MIN_RATIO
 COMPLETENESS_SHORT_MIN_RATIO = qa_utils.COMPLETENESS_SHORT_MIN_RATIO
 COMPLETENESS_SEVERE_RATIO = qa_utils.COMPLETENESS_SEVERE_RATIO
 MAX_SINGLE_SHOT_HANZI = 4500
+SINGLE_SHOT_CHAR_LIMITS: dict[str, int] = {
+    "zh": MAX_SINGLE_SHOT_HANZI,
+    "ja": 7500,
+    "ko": 8500,
+}
+NON_CJK_SINGLE_SHOT_CHAR_LIMIT = 16000
 MEGA_CHUNK_TARGET_HANZI = 3000
 SPLIT_RESCUE_TARGET_HANZI = 1350
 DEFAULT_LOOKAHEAD_PCT = 10.0
@@ -149,8 +155,8 @@ Rules:
 2. Keep the exact paragraph count and do NOT output `[CONTEXT BEFORE]` or `[CONTEXT AFTER]` lines.
 3. Zero leftover Chinese characters, zero commentary or translator notes, and never drop or alter any locked glossary term."""
 
-SCOUT_PROVIDERS = ("local", "deepseek", "gemini", "anthropic", "openrouter")
-ESCALATION_PROVIDERS = ("anthropic", "gemini", "deepseek", "local", "openrouter")
+SCOUT_PROVIDERS = ("local", "deepseek", "gemini", "anthropic", "openrouter", "openai")
+ESCALATION_PROVIDERS = ("anthropic", "gemini", "deepseek", "local", "openrouter", "openai")
 LITERARY_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?；;、\n]+")
 OPERA_LYRIC_CUE_RE = re.compile(
     r"(?:唱段|唱道|唱词|戏词|曲词|歌谣|民谣|小调|吟唱|轻唱|哼唱|[♪♫♬])"
@@ -254,19 +260,34 @@ def _normalize_translation(raw_text: str) -> str:
     """Normalize line endings and strip accidental outer code fences."""
     return qa_utils.normalize_raw_text(raw_text)
 
+def get_single_shot_char_limit(source_lang: str = "zh") -> int:
+    """Return language-aware single-shot source char threshold before chunking."""
+    norm = lang_profiles.normalize_source_lang(source_lang)
+    if norm in ("auto", "zh"):
+        return SINGLE_SHOT_CHAR_LIMITS["zh"]
+    return SINGLE_SHOT_CHAR_LIMITS.get(norm, NON_CJK_SINGLE_SHOT_CHAR_LIMIT)
+
+
 def _is_retryable_api_error(exc: Exception) -> bool:
-    """Return True for transient 429/503 or network/timeout errors."""
+    """Return True for transient 429/500/502/503/504 or network/timeout errors."""
+    retry_codes = (429, 500, 502, 503, 504)
     if isinstance(exc, genai_errors.APIError):
         code = getattr(exc, "code", None)
         status = str(getattr(exc, "status", "") or "").upper()
         msg = str(exc).upper()
-        if code in (429, 503):
+        if code in retry_codes:
             return True
-        if "429" in msg or "503" in msg or "RESOURCE_EXHAUSTED" in status or "UNAVAILABLE" in status:
+        if (
+            any(str(c) in msg for c in retry_codes)
+            or "RESOURCE_EXHAUSTED" in status
+            or "UNAVAILABLE" in status
+            or "INTERNAL" in status
+            or "DEADLINE_EXCEEDED" in status
+        ):
             return True
         return False
     status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    if status_code in (429, 503):
+    if status_code in retry_codes:
         return True
     return isinstance(exc, (TimeoutError, ConnectionError, OSError))
 

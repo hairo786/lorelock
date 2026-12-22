@@ -62,9 +62,13 @@ function ensureStyles() {
       cursor: not-allowed;
     }
     .audit-btn-primary {
-      background: var(--accent-blue, #5c9ce6);
-      border-color: var(--accent-blue, #5c9ce6);
+      background: #1d5bbf;
+      border-color: #1d5bbf;
       color: #ffffff;
+    }
+    .audit-btn-primary:hover:not(:disabled) {
+      background: #174da3;
+      border-color: #174da3;
     }
     .audit-btn-danger {
       background: var(--status-fail-dim, rgba(224, 93, 111, 0.15));
@@ -351,7 +355,9 @@ function renderChapterChips(slug, items, kind, options = {}) {
     if (seen.has(key)) continue;
     seen.add(key);
     const detail = formatChapterTooltip(item, kind);
-    const isBusy = Number(busyChapter) === idx;
+    const isBulkBusy = busyChapter !== null && Number(busyChapter) === -1;
+    const isRowBusy = busyChapter !== null && Number(busyChapter) === idx;
+    const isDisabled = isBulkBusy || isRowBusy;
     const chipHtml = `
       <a class="audit-chip" href="#/reader/${encodeURIComponent(slug)}/${idx}" title="${escapeHtml(detail || `Open Chapter ${idx} in Reader`)}">
         <span>Ch ${idx}</span>
@@ -375,8 +381,8 @@ function renderChapterChips(slug, items, kind, options = {}) {
             : ` data-undo-hanzi="${idx}"`
           : "";
       const btnHtml = allowAccept
-        ? `<button type="button" class="audit-btn" data-accept-override="${idx}" data-override-kind="${overrideKind}"${extraHanziAttr} style="padding:2px 7px; font-size:0.74rem;" title="${escapeHtml(acceptTitle)}" ${isBusy ? "disabled" : ""}>${isBusy ? "..." : "Accept"}</button>`
-        : `<button type="button" class="audit-btn" data-undo-override="${idx}" data-override-kind="${overrideKind}"${extraHanziAttr} style="padding:2px 7px; font-size:0.74rem;" title="${escapeHtml(undoTitle)}" ${isBusy ? "disabled" : ""}>${isBusy ? "..." : "Undo"}</button>`;
+        ? `<button type="button" class="audit-btn" data-accept-override="${idx}" data-override-kind="${overrideKind}"${extraHanziAttr} style="padding:2px 7px; font-size:0.74rem;" title="${escapeHtml(acceptTitle)}" ${isDisabled ? "disabled" : ""}>${isRowBusy ? "..." : "Accept"}</button>`
+        : `<button type="button" class="audit-btn" data-undo-override="${idx}" data-override-kind="${overrideKind}"${extraHanziAttr} style="padding:2px 7px; font-size:0.74rem;" title="${escapeHtml(undoTitle)}" ${isDisabled ? "disabled" : ""}>${isRowBusy ? "..." : "Undo"}</button>`;
       chips.push(
         `<span style="display:inline-flex; align-items:center; gap:4px;">${chipHtml}${btnHtml}</span>`
       );
@@ -791,7 +797,7 @@ export async function render(container, params = {}) {
         </div>
         ${
           nonEmpty.length === 0
-            ? `<div style="color:#3fb950; font-size:0.92rem;">Zero chapter-level defects detected across all categories.</div>`
+            ? `<div style="color:var(--accent-ok); font-size:0.92rem;">Zero chapter-level defects detected across all categories.</div>`
             : `
               <div class="audit-defect-list">
                 ${nonEmpty
@@ -802,9 +808,9 @@ export async function render(container, params = {}) {
                       totalItems > 30 && !isExpanded ? cat.items.slice(0, 30) : cat.items;
                     const guidanceHtml =
                       cat.kind === "tail"
-                        ? `<div style="font-size:0.78rem; color:var(--text-secondary, #94a3b8); margin-bottom:0.45rem; line-height:1.45;"><strong>How to check:</strong> Click a chapter chip to view its ending in the Reader. <span style="color:#3fb950;"><strong>Good (Accept):</strong></span> intentional endings like emoticons (<code>·ࡇ·</code>), comic symbols (<code>#@%#</code>), sound effects (<code>"Wow~~" xN</code>), or a signature (<code>—Name</code>). <span style="color:#f85149;"><strong>Bad (Repair):</strong></span> a sentence cut off mid-thought or missing the end of the Chinese chapter.</div>`
+                        ? `<div style="font-size:0.78rem; color:var(--text-secondary, #94a3b8); margin-bottom:0.45rem; line-height:1.45;"><strong>How to check:</strong> Click a chapter chip to view its ending in the Reader. <span style="color:var(--accent-ok);"><strong>Good (Accept):</strong></span> intentional endings like emoticons (<code>·ࡇ·</code>), comic symbols (<code>#@%#</code>), sound effects (<code>"Wow~~" xN</code>), or a signature (<code>—Name</code>). <span style="color:var(--accent-err);"><strong>Bad (Repair):</strong></span> a sentence cut off mid-thought or missing the end of the Chinese chapter.</div>`
                         : cat.kind === "hanzi"
-                        ? `<div style="font-size:0.78rem; color:var(--text-secondary, #94a3b8); margin-bottom:0.45rem; line-height:1.45;"><strong>How to check:</strong> Click a chapter chip to inspect the characters in the Reader. <span style="color:#3fb950;"><strong>Good (Accept):</strong></span> intentional Chinese character riddles or wordplay puns. <span style="color:#f85149;"><strong>Bad (Repair):</strong></span> normal untranslated words or sentences accidentally left in Chinese.</div>`
+                        ? `<div style="font-size:0.78rem; color:var(--text-secondary, #94a3b8); margin-bottom:0.45rem; line-height:1.45;"><strong>How to check:</strong> Click a chapter chip to inspect the characters in the Reader. <span style="color:var(--accent-ok);"><strong>Good (Accept):</strong></span> intentional Chinese character riddles or wordplay puns. <span style="color:var(--accent-err);"><strong>Bad (Repair):</strong></span> normal untranslated words or sentences accidentally left in Chinese.</div>`
                         : "";
                     const overrideKind = cat.kind === "tail" ? "truncated" : "hanzi";
                     const canBulkAccept = (cat.kind === "hanzi" || cat.kind === "tail") && totalItems > 1;
@@ -822,7 +828,7 @@ export async function render(container, params = {}) {
                               canBulkAccept
                                 ? `<button type="button" class="audit-btn" data-accept-all-override="${overrideKind}" ${
                                     bulkAcceptDisabled ? "disabled" : ""
-                                  } style="padding:2px 8px; font-size:0.74rem; color:#3fb950; border-color:rgba(63,185,80,0.45);">${
+                                  } style="padding:2px 8px; font-size:0.74rem; color:var(--accent-ok); border-color:var(--accent-ok);">${
                                     state.overrideBulkBusyKind === overrideKind
                                       ? "Accepting..."
                                       : `Accept All (${totalItems})`
@@ -1005,7 +1011,7 @@ export async function render(container, params = {}) {
           </div>
           ${
             flagged.length === 0
-              ? `<div style="font-size:0.88rem; color:#3fb950;">No flagged chapter QA issues.</div>`
+              ? `<div style="font-size:0.88rem; color:var(--accent-ok);">No flagged chapter QA issues.</div>`
               : `
                 <div class="audit-table-wrap">
                   <table class="audit-table">
@@ -1108,7 +1114,7 @@ export async function render(container, params = {}) {
                   <div class="audit-kpi-grid">
                     <div class="audit-kpi-card ${verdictPass ? "is-pass" : "is-fail"}">
                       <div class="audit-kpi-label">Overall Verdict</div>
-                      <div class="audit-kpi-value" style="color:${verdictPass ? "#3fb950" : "#f85149"};">
+                      <div class="audit-kpi-value" style="color:${verdictPass ? "var(--accent-ok)" : "var(--accent-err)"};">
                         ${verdictPass ? "PASS" : "FAIL"}
                       </div>
                       <div class="audit-kpi-sub">
@@ -1124,13 +1130,13 @@ export async function render(container, params = {}) {
                       <div class="audit-kpi-sub">
                         Min: ${Number(r.ratio_min || 0).toFixed(3)} &bull;
                         Low: <strong>${formatNumber(m.lowRatioCount)}</strong> &bull;
-                        Severe: <strong style="color:${m.severeLowRatioCount > 0 ? "#f85149" : "inherit"};">${formatNumber(m.severeLowRatioCount)}</strong>
+                        Severe: <strong style="color:${m.severeLowRatioCount > 0 ? "var(--accent-err)" : "inherit"};">${formatNumber(m.severeLowRatioCount)}</strong>
                       </div>
                     </div>
 
                     <div class="audit-kpi-card">
                       <div class="audit-kpi-label">Hanzi Leaks</div>
-                      <div class="audit-kpi-value" style="color:${m.hanziLeakChapters.length > 0 ? "#f85149" : "#3fb950"};">
+                      <div class="audit-kpi-value" style="color:${m.hanziLeakChapters.length > 0 ? "var(--accent-err)" : "var(--accent-ok)"};">
                         ${formatNumber(m.hanziLeakChapters.length)} ch
                       </div>
                       <div class="audit-kpi-sub">
@@ -1140,7 +1146,7 @@ export async function render(container, params = {}) {
 
                     <div class="audit-kpi-card">
                       <div class="audit-kpi-label">Refusals &amp; AI Chatter</div>
-                      <div class="audit-kpi-value" style="color:${m.refusalChapters.length + m.aiChatterChapters.length > 0 ? "#f85149" : "#3fb950"};">
+                      <div class="audit-kpi-value" style="color:${m.refusalChapters.length + m.aiChatterChapters.length > 0 ? "var(--accent-err)" : "var(--accent-ok)"};">
                         ${formatNumber(m.refusalChapters.length)} / ${formatNumber(m.aiChatterChapters.length)}
                       </div>
                       <div class="audit-kpi-sub">
@@ -1161,7 +1167,7 @@ export async function render(container, params = {}) {
 
                     <div class="audit-kpi-card">
                       <div class="audit-kpi-label">Deficits &amp; Truncated Endings</div>
-                      <div class="audit-kpi-value" style="color:${m.paragraphDeficitChapters.length + m.truncatedChapters.length > 0 ? "#f85149" : "#3fb950"};">
+                      <div class="audit-kpi-value" style="color:${m.paragraphDeficitChapters.length + m.truncatedChapters.length > 0 ? "var(--accent-err)" : "var(--accent-ok)"};">
                         ${formatNumber(m.paragraphDeficitChapters.length)} / ${formatNumber(m.truncatedChapters.length)}
                       </div>
                       <div class="audit-kpi-sub">
@@ -1196,7 +1202,7 @@ export async function render(container, params = {}) {
 
                     <div class="audit-kpi-card">
                       <div class="audit-kpi-label">Adjacent Dupes &amp; Stray Scripts</div>
-                      <div class="audit-kpi-value" style="color:${m.adjacentDuplicateChapters.length + m.strayScriptChapters.length > 0 ? "var(--status-warn, #e5a93c)" : "#3fb950"};">
+                      <div class="audit-kpi-value" style="color:${m.adjacentDuplicateChapters.length + m.strayScriptChapters.length > 0 ? "var(--accent-warn)" : "var(--accent-ok)"};">
                         ${formatNumber(m.adjacentDuplicateChapters.length)} / ${formatNumber(m.strayScriptChapters.length)}
                       </div>
                       <div class="audit-kpi-sub">
@@ -1210,11 +1216,12 @@ export async function render(container, params = {}) {
                   ${renderTables(r)}
 
                   <section class="audit-section">
+                    <div class="audit-section-title">
+                      <span>Raw Audit Report Text</span>
+                      ${state.reportText ? `<button type="button" id="audit-copy-report" class="audit-btn" style="padding:3px 9px; font-size:0.78rem;">Copy Report</button>` : ""}
+                    </div>
                     <details class="audit-raw-details">
-                      <summary>
-                        Raw Audit Report Text
-                        ${state.reportText ? `<button type="button" id="audit-copy-report" class="audit-btn" style="margin-left:10px; padding:3px 9px; font-size:0.78rem;">Copy Report</button>` : ""}
-                      </summary>
+                      <summary>Show Full Audit Report</summary>
                       <pre class="audit-raw-pre">${escapeHtml(state.reportText || "No raw report_text returned by server.")}</pre>
                     </details>
                   </section>

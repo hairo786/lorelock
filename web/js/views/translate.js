@@ -22,6 +22,7 @@ export async function render(container, params = {}) {
   let activeTab = normalizeTab(params?.tab || params?.query?.get("tab"));
   let disposed = false;
   let activeSubCleanup = null;
+  let mountGen = 0;
 
   function cleanupSubView() {
     if (typeof activeSubCleanup === "function") {
@@ -85,10 +86,11 @@ export async function render(container, params = {}) {
   }
 
   async function mountCurrentTab() {
+    const gen = ++mountGen;
     cleanupSubView();
     renderShell();
     const host = container.querySelector("#tr-subview-host");
-    if (!host || disposed) return;
+    if (!host || disposed || gen !== mountGen) return;
 
     const subParams = {
       ...params,
@@ -106,16 +108,22 @@ export async function render(container, params = {}) {
       } else {
         mod = await import("./pipeline.js");
       }
-      if (disposed) return;
+      if (disposed || gen !== mountGen) return;
       const cleanup = await mod.render(host, subParams);
-      if (disposed) {
-        if (typeof cleanup === "function") cleanup();
+      if (disposed || gen !== mountGen) {
+        if (typeof cleanup === "function") {
+          try {
+            cleanup();
+          } catch (err) {
+            console.error("Stale translate subview cleanup error:", err);
+          }
+        }
         return;
       }
       activeSubCleanup = typeof cleanup === "function" ? cleanup : null;
     } catch (err) {
-      if (!disposed) {
-        host.innerHTML = `<div class="card"><p style="color:#f87171;">Failed to load ${escapeHtml(activeTab)}: ${escapeHtml(err?.message || err)}</p></div>`;
+      if (!disposed && gen === mountGen) {
+        host.innerHTML = `<div class="card"><p style="color:var(--accent-err, var(--status-fail));">Failed to load ${escapeHtml(activeTab)}: ${escapeHtml(err?.message || err)}</p></div>`;
       }
     }
   }
@@ -124,6 +132,7 @@ export async function render(container, params = {}) {
 
   return () => {
     disposed = true;
+    mountGen += 1;
     cleanupSubView();
   };
 }

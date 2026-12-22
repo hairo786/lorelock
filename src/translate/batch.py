@@ -43,13 +43,17 @@ def _hit_batch_budget_cap(
     new_recs = [
         rec for idx, rec in results_by_index.items() if idx not in pre_existing_indices
     ]
-    if not new_recs:
+    extra_cost = max(0.0, float(getattr(args, "_extra_run_cost_usd", 0.0) or 0.0))
+    if not new_recs and extra_cost <= 0.0:
         return False
-    spent = _compute_cost_usd(
-        new_recs,
-        provider=getattr(args, "provider", default_provider),
-        model=getattr(args, "model", MODEL),
-        service_tier=getattr(args, "service_tier", "standard"),
+    spent = (
+        _compute_cost_usd(
+            new_recs,
+            provider=getattr(args, "provider", default_provider),
+            model=getattr(args, "model", MODEL),
+            service_tier=getattr(args, "service_tier", "standard"),
+        )
+        + extra_cost
     )
     if spent >= max_cost:
         args._budget_paused = True
@@ -76,6 +80,7 @@ from .common import (
     _unpack_tokens,
     _usage_dict_to_tuple,
     call_with_optional_facade,
+    get_single_shot_char_limit,
     resolve_facade_attr,
     sanitize_chapter_markdown,
 )
@@ -88,18 +93,69 @@ from .prompts import (
     extract_lookahead_preview,
 )
 
+MASS_SYNC_FALLBACK_MIN_CHAPTERS = 20
+MASS_SYNC_FALLBACK_MAX_FAILED_RATIO = 0.80
+_CACHE_PREFIX_PROVIDERS = ("anthropic", "deepseek", "openai", "openrouter")
+
+
+def _check_mass_batch_failure_guard(
+    chapters_to_heal: list[tuple[Any, ...]],
+    chunk_size: int,
+    *,
+    batch_num: int,
+    total_batches: int,
+    provider: str,
+    job_id: str,
+) -> str | None:
+    """Return an abort error message if a large batch mostly expired/failed at batch infra level."""
+    if chunk_size <= 0 or len(chapters_to_heal) <= MASS_SYNC_FALLBACK_MIN_CHAPTERS:
+        return None
+    batch_infra_failures = sum(
+        1
+        for item in chapters_to_heal
+        if any(
+            str(iss).startswith(("Batch response missing", "Batch request error:"))
+            for iss in (item[2] or [])
+        )
+    )
+    failed_ratio = batch_infra_failures / chunk_size
+    if (
+        batch_infra_failures > MASS_SYNC_FALLBACK_MIN_CHAPTERS
+        and failed_ratio >= MASS_SYNC_FALLBACK_MAX_FAILED_RATIO
+    ):
+        return (
+            f"[Batch {batch_num}/{total_batches}] Aborting mass synchronous fallback for {provider} "
+            f"batch {job_id}: {batch_infra_failures}/{chunk_size} chapters ({failed_ratio:.0%}) "
+            f"failed or expired at the batch level (exceeds safe guard >{MASS_SYNC_FALLBACK_MIN_CHAPTERS} "
+            f"chapters and >={MASS_SYNC_FALLBACK_MAX_FAILED_RATIO:.0%}). "
+            "Re-run with --resume to resubmit as a discounted batch instead of burning 2x sync rates."
+        )
+    return None
+
+
+def _bible_target_lang(bible: dict[str, Any]) -> str | None:
+    """Extract normalized bible target_lang metadata when present."""
+    if not isinstance(bible, dict):
+        return None
+    raw = str(bible.get("target_lang") or "").strip()
+    return lang_profiles.normalize_target_lang(raw) if raw else None
+
 
 def _facade_required(*args: Any, **kwargs: Any) -> Any:
     raise RuntimeError("This collaborator must be provided via _facade")
 
 def _partition_mega_chapters(
     chapters: list[dict[str, Any]],
+    *,
+    source_lang: str = "auto",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split pending chapters into normal batch-eligible chapters and >4500-Hanzi mega-chapters."""
+    """Split pending chapters into batch-eligible chapters and language-aware mega-chapters."""
     normal: list[dict[str, Any]] = []
     mega: list[dict[str, Any]] = []
     for ch in chapters:
-        if _chapter_hanzi_count(ch) > MAX_SINGLE_SHOT_HANZI:
+        ch_lang = _resolve_chapter_source_lang(ch, source_lang)
+        limit = get_single_shot_char_limit(ch_lang)
+        if _chapter_hanzi_count(ch, source_lang=ch_lang) > limit:
             mega.append(ch)
         else:
             normal.append(ch)
@@ -143,7 +199,7 @@ def _translate_mega_chapters_sync(
         lang_kw["target_lang"] = resolved_target
     if calques is not None:
         lang_kw["calques"] = calques
-    if args.provider == "anthropic" and cached_book_context:
+    if args.provider in _CACHE_PREFIX_PROVIDERS and cached_book_context:
         lang_kw["cached_book_context"] = cached_book_context
     if next_chapter_by_index is not None:
         lang_kw["next_chapter_by_index"] = next_chapter_by_index
@@ -261,6 +317,7 @@ def build_batch_jsonl_entries(
             calques=calques,
             scout_notes=ch_notes,
             source_lang=resolved_lang,
+            **({"target_lang": resolved_target} if resolved_target != "en" else {}),
             next_chapter_preview=next_preview,
         )
         prompt = build_translation_prompt(
@@ -305,7 +362,7 @@ def write_batch_jsonl(entries: list[dict[str, Any]], path: Path) -> Path:
 
 def _extract_response_dict_text_and_tokens(
     resp: dict[str, Any],
-) -> tuple[str, tuple[int, int, int]]:
+) -> tuple[str, tuple[int, ...]]:
     """Extract non-thought translation text and token counts from a GenerateContentResponse dict."""
     candidates = resp.get("candidates") or []
     text_parts: list[str] = []
@@ -318,15 +375,17 @@ def _extract_response_dict_text_and_tokens(
             if isinstance(part_text, str):
                 text_parts.append(part_text)
 
-    usage = resp.get("usageMetadata") or resp.get("usage_metadata") or {}
-    in_tok = int(usage.get("promptTokenCount") or usage.get("prompt_token_count") or 0)
-    out_tok = int(
-        usage.get("candidatesTokenCount") or usage.get("candidates_token_count") or 0
+    usage = llm_client.extract_gemini_usage(resp)
+    in_tok = usage["input"]
+    out_tok = usage["output"]
+    thought_tok = usage["thought"]
+    cached_tok = usage["cached_input"]
+    tokens: tuple[int, ...] = (
+        (in_tok, out_tok, thought_tok, cached_tok, 0)
+        if cached_tok > 0
+        else (in_tok, out_tok, thought_tok)
     )
-    thought_tok = int(
-        usage.get("thoughtsTokenCount") or usage.get("thoughts_token_count") or 0
-    )
-    return _normalize_translation("".join(text_parts)), (in_tok, out_tok, thought_tok)
+    return _normalize_translation("".join(text_parts)), tokens
 
 def parse_batch_output_jsonl(jsonl_text: str) -> dict[str, dict[str, Any]]:
     """Parse Gemini Batch API JSONL response lines keyed by request key."""
@@ -409,6 +468,7 @@ def _build_failed_heal_result(
         recap_by_index,
         calques=calques,
         source_lang=resolved_lang,
+        **({"target_lang": resolved_target} if resolved_target != "en" else {}),
         next_chapter_preview=next_preview,
     )
 
@@ -634,8 +694,15 @@ def _process_single_batch_chunk(
         )
 
     chapters_to_heal: list[
-        tuple[dict[str, Any], str, list[str], int, float, tuple[int, int, int]]
+        tuple[dict[str, Any], str, list[str], int, float, tuple[int, ...]]
     ] = []
+    bible_tlang = _bible_target_lang(bible)
+    qa_bible_kw = (
+        {"bible_target_lang": bible_tlang}
+        if bible_tlang and resolved_target != "en"
+        else {}
+    )
+    passed_in_chunk = 0
 
     for chapter in chunk:
         idx = int(chapter["index"])
@@ -654,6 +721,7 @@ def _process_single_batch_chunk(
             calques=calques,
             scout_notes=ch_notes,
             source_lang=resolved_lang,
+            **({"target_lang": resolved_target} if resolved_target != "en" else {}),
             next_chapter_preview=next_preview,
         )
         item = parsed_outputs.get(key)
@@ -696,6 +764,7 @@ def _process_single_batch_chunk(
             raw_title=raw_title,
             source_lang=resolved_lang,
             target_lang=resolved_target,
+            **qa_bible_kw,
         )
         if not issues:
             best_attempt = {
@@ -717,6 +786,7 @@ def _process_single_batch_chunk(
                 source_lang=resolved_lang,
                 target_lang=resolved_target,
             )
+            passed_in_chunk += 1
         else:
             chapters_to_heal.append(
                 (chapter, translation, issues, word_count, ratio, item["tokens"])
@@ -727,6 +797,37 @@ def _process_single_batch_chunk(
     fallback_model = getattr(args, "fallback_model", MODEL) or MODEL
     service_tier = getattr(args, "service_tier", "standard")
     heal_tier_kw = {"service_tier": service_tier} if service_tier != "standard" else {}
+
+    guard_err = _check_mass_batch_failure_guard(
+        chapters_to_heal,
+        len(chunk),
+        batch_num=batch_num,
+        total_batches=total_batches,
+        provider="gemini",
+        job_id=str(getattr(job, "name", "unknown")),
+    )
+    if guard_err:
+        if passed_in_chunk > 0:
+            payload = call_with_optional_facade(
+                _save_cp_fn,
+                _facade,
+                results_by_index=results_by_index,
+                out_json=args.out_json,
+                chapters_path=args.chapters,
+                bible_path=args.bible,
+                workers=args.workers,
+                max_retries=args.max_retries,
+                batch_mode=True,
+                model=args.model,
+                heal_model=heal_model,
+                service_tier=service_tier,
+                source_lang=source_lang if source_lang != "auto" else None,
+                **({"target_lang": resolved_target} if resolved_target != "en" else {}),
+            )
+            save_markdown_output(payload["chapters"], args.out_md)
+        if job_meta_path.exists():
+            job_meta_path.unlink()
+        raise RuntimeError(guard_err)
     if chapters_to_heal:
         print(
             f"[Batch {batch_num}/{total_batches}] auto-healing {len(chapters_to_heal)} chapter(s) synchronously..."
@@ -843,10 +944,15 @@ def run_batch_translation(
     if effective_pct != DEFAULT_LOOKAHEAD_PCT:
         lang_kw["lookahead_pct"] = effective_pct
 
-    batch_chapters, mega_chapters = _partition_fn(pending_chapters)
+    try:
+        batch_chapters, mega_chapters = _partition_fn(
+            pending_chapters, source_lang=source_lang
+        )
+    except TypeError:
+        batch_chapters, mega_chapters = _partition_fn(pending_chapters)
     if mega_chapters:
         print(
-            f"Skipping {len(mega_chapters)} mega-chapter(s) (> {MAX_SINGLE_SHOT_HANZI} Hanzi) from batch JSONL; "
+            f"Skipping {len(mega_chapters)} mega-chapter(s) (> {get_single_shot_char_limit(source_lang)} source chars) from batch JSONL; "
             "they will be translated via chunked sync post-batch."
         )
 
@@ -981,6 +1087,7 @@ def build_anthropic_batch_requests(
     calques: dict[str, str] | None = None,
     cached_book_context: str | None = None,
     prompt_cache: bool = True,
+    cache_ttl: str | None = None,
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
 ) -> list[dict[str, Any]]:
@@ -1008,6 +1115,7 @@ def build_anthropic_batch_requests(
             calques=calques,
             scout_notes=ch_notes,
             source_lang=resolved_lang,
+            **({"target_lang": resolved_target} if resolved_target != "en" else {}),
             next_chapter_preview=next_preview,
         )
         prompt = build_translation_prompt(
@@ -1016,6 +1124,8 @@ def build_anthropic_batch_requests(
         prose_kw: dict[str, Any] = {}
         if effective_cache and effective_cache.strip():
             prose_kw["cached_context"] = effective_cache
+        if cache_ttl is not None and str(cache_ttl).strip():
+            prose_kw["cache_ttl"] = str(cache_ttl).strip()
         params = llm_client.build_anthropic_prose_params(
             model=model,
             system_instruction=build_system_instruction(
@@ -1132,6 +1242,7 @@ def _process_single_anthropic_batch_chunk(
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     effective_pct = _normalize_lookahead_pct(lookahead_pct)
     batch_lang_kw: dict[str, Any] = {}
+    req_only_kw: dict[str, Any] = {}
     if source_lang != "auto":
         batch_lang_kw["source_lang"] = source_lang
     if resolved_target != "en":
@@ -1141,7 +1252,19 @@ def _process_single_anthropic_batch_chunk(
     if cached_book_context is not None:
         batch_lang_kw["cached_book_context"] = cached_book_context
     elif not getattr(args, "prompt_cache", True):
-        batch_lang_kw["prompt_cache"] = False
+        req_only_kw["prompt_cache"] = False
+    effective_cache_ttl = getattr(args, "batch_cache_ttl", None)
+    if effective_cache_ttl is None:
+        if cached_book_context and cached_book_context.strip():
+            effective_cache_ttl = "1h"
+        elif cached_book_context is None and getattr(args, "prompt_cache", True):
+            candidate_prefix = build_book_cache_prefix(
+                bible, target_lang=resolved_target
+            )
+            if len(candidate_prefix) >= MIN_BOOK_CACHE_CHARS:
+                effective_cache_ttl = "1h"
+    if effective_cache_ttl:
+        req_only_kw["cache_ttl"] = str(effective_cache_ttl)
     if next_chapter_by_index is not None:
         batch_lang_kw["next_chapter_by_index"] = next_chapter_by_index
     if effective_pct != DEFAULT_LOOKAHEAD_PCT:
@@ -1170,6 +1293,7 @@ def _process_single_anthropic_batch_chunk(
             f"({len(chunk)} chapters, resuming {batch_id}, status={status})"
         )
     else:
+        req_kw = {**batch_lang_kw, **req_only_kw}
         requests = (
             _build_ant_reqs_fn(
                 chunk,
@@ -1177,11 +1301,11 @@ def _process_single_anthropic_batch_chunk(
                 recap_by_index,
                 args.model,
                 scout_notes_by_index=scout_notes_by_index,
-                **batch_lang_kw,
+                **req_kw,
             )
             if scout_notes_by_index
             else _build_ant_reqs_fn(
-                chunk, bible, recap_by_index, args.model, **batch_lang_kw
+                chunk, bible, recap_by_index, args.model, **req_kw
             )
         )
         print(
@@ -1230,6 +1354,13 @@ def _process_single_anthropic_batch_chunk(
     chapters_to_heal: list[
         tuple[dict[str, Any], str, list[str], int, float, tuple[int, int, int, int, int]]
     ] = []
+    bible_tlang = _bible_target_lang(bible)
+    qa_bible_kw = (
+        {"bible_target_lang": bible_tlang}
+        if bible_tlang and resolved_target != "en"
+        else {}
+    )
+    passed_in_chunk = 0
 
     for chapter in chunk:
         idx = int(chapter["index"])
@@ -1248,6 +1379,7 @@ def _process_single_anthropic_batch_chunk(
             calques=calques,
             scout_notes=ch_notes,
             source_lang=resolved_lang,
+            **({"target_lang": resolved_target} if resolved_target != "en" else {}),
             next_chapter_preview=next_preview,
         )
         item = parsed_outputs.get(key)
@@ -1304,6 +1436,7 @@ def _process_single_anthropic_batch_chunk(
             raw_title=raw_title,
             source_lang=resolved_lang,
             target_lang=resolved_target,
+            **qa_bible_kw,
         )
         if not issues:
             best_attempt = {
@@ -1325,6 +1458,7 @@ def _process_single_anthropic_batch_chunk(
                 source_lang=resolved_lang,
                 target_lang=resolved_target,
             )
+            passed_in_chunk += 1
         else:
             chapters_to_heal.append(
                 (chapter, translation, issues, word_count, ratio, item["tokens"])
@@ -1333,6 +1467,37 @@ def _process_single_anthropic_batch_chunk(
     heal_model = args.heal_model or args.model
     fallback_provider = getattr(args, "fallback_provider", "") or ""
     fallback_model = getattr(args, "fallback_model", MODEL) or MODEL
+
+    guard_err = _check_mass_batch_failure_guard(
+        chapters_to_heal,
+        len(chunk),
+        batch_num=batch_num,
+        total_batches=total_batches,
+        provider="anthropic",
+        job_id=batch_id,
+    )
+    if guard_err:
+        if passed_in_chunk > 0:
+            payload = call_with_optional_facade(
+                _save_cp_fn,
+                _facade,
+                results_by_index=results_by_index,
+                out_json=args.out_json,
+                chapters_path=args.chapters,
+                bible_path=args.bible,
+                workers=args.workers,
+                max_retries=args.max_retries,
+                batch_mode=True,
+                model=args.model,
+                heal_model=heal_model,
+                provider="anthropic",
+                source_lang=source_lang if source_lang != "auto" else None,
+                **({"target_lang": resolved_target} if resolved_target != "en" else {}),
+            )
+            save_markdown_output(payload["chapters"], args.out_md)
+        if job_meta_path.exists():
+            job_meta_path.unlink()
+        raise RuntimeError(guard_err)
     if chapters_to_heal:
         print(
             f"[Batch {batch_num}/{total_batches}] auto-healing {len(chapters_to_heal)} chapter(s) synchronously..."
@@ -1451,10 +1616,15 @@ def run_anthropic_batch_translation(
     if effective_pct != DEFAULT_LOOKAHEAD_PCT:
         lang_kw["lookahead_pct"] = effective_pct
 
-    batch_chapters, mega_chapters = _partition_fn(pending_chapters)
+    try:
+        batch_chapters, mega_chapters = _partition_fn(
+            pending_chapters, source_lang=source_lang
+        )
+    except TypeError:
+        batch_chapters, mega_chapters = _partition_fn(pending_chapters)
     if mega_chapters:
         print(
-            f"Skipping {len(mega_chapters)} mega-chapter(s) (> {MAX_SINGLE_SHOT_HANZI} Hanzi) from Anthropic batch requests; "
+            f"Skipping {len(mega_chapters)} mega-chapter(s) (> {get_single_shot_char_limit(source_lang)} source chars) from Anthropic batch requests; "
             "they will be translated via chunked sync post-batch."
         )
 

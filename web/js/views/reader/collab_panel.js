@@ -10,6 +10,55 @@ import {
 } from "../../api.js";
 import { RGADocument } from "../../crdt.js";
 
+const SAFE_HEX_COLOR_RE = /^#[0-9a-f]{3,8}$/i;
+
+function sanitizePeerColor(rawColor) {
+  const candidate = String(rawColor || "").trim();
+  return SAFE_HEX_COLOR_RE.test(candidate) ? candidate : "#d4a853";
+}
+
+export function utf16ToCodePointOffset(text, utf16Offset) {
+  const str = String(text ?? "");
+  const clamped = Math.max(0, Math.min(str.length, Math.floor(Number(utf16Offset) || 0)));
+  let cp = 0;
+  let i = 0;
+  while (i < clamped) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 2;
+        cp += 1;
+        continue;
+      }
+    }
+    i += 1;
+    cp += 1;
+  }
+  return cp;
+}
+
+export function codePointToUtf16Offset(text, cpOffset) {
+  const str = String(text ?? "");
+  const target = Math.max(0, Math.floor(Number(cpOffset) || 0));
+  let cp = 0;
+  let i = 0;
+  while (i < str.length && cp < target) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 2;
+        cp += 1;
+        continue;
+      }
+    }
+    i += 1;
+    cp += 1;
+  }
+  return i;
+}
+
 export function createCollabController({
   container,
   state,
@@ -108,7 +157,7 @@ export function createCollabController({
     const peerHtml = peers.map((p) => {
       const isSelf = p.site_id && p.site_id === state.crdtSiteId;
       const name = String(p.display_name || p.user_id || "Editor") + (isSelf ? " (you)" : "");
-      const color = String(p.color || "#60a5fa");
+      const color = sanitizePeerColor(p.color);
       const pos = Number.isFinite(Number(p.cursor_start)) && Number(p.cursor_start) >= 0
         ? ` @${Number(p.cursor_start)}`
         : "";
@@ -169,11 +218,12 @@ export function createCollabController({
     if (!crdtWs || crdtWs.readyState !== WebSocket.OPEN) return;
     const ta = container.querySelector("#reader-edit-textarea");
     if (!ta) return;
+    const taText = String(ta.value || "");
     try {
       crdtWs.send(JSON.stringify({
         type: "cursor",
-        start: Number(ta.selectionStart || 0),
-        end: Number(ta.selectionEnd || 0),
+        start: utf16ToCodePointOffset(taText, Number(ta.selectionStart || 0)),
+        end: utf16ToCodePointOffset(taText, Number(ta.selectionEnd || 0)),
       }));
     } catch {
       // Ignore send failure
@@ -304,8 +354,13 @@ export function createCollabController({
         if (msg.from && msg.from === state.crdtSiteId) return;
         const ta = container.querySelector("#reader-edit-textarea");
         const hadFocus = Boolean(ta && document.activeElement === ta);
-        const startAnchor = ta ? crdtDoc.anchorForOffset(Number(ta.selectionStart || 0)) : null;
-        const endAnchor = ta ? crdtDoc.anchorForOffset(Number(ta.selectionEnd || 0)) : null;
+        const prevText = ta ? String(ta.value || "") : "";
+        const startAnchor = ta
+          ? crdtDoc.anchorForOffset(utf16ToCodePointOffset(prevText, Number(ta.selectionStart || 0)))
+          : null;
+        const endAnchor = ta
+          ? crdtDoc.anchorForOffset(utf16ToCodePointOffset(prevText, Number(ta.selectionEnd || 0)))
+          : null;
 
         crdtDoc.applyOps(Array.isArray(msg.ops) ? msg.ops : []);
         const nextText = crdtDoc.text();
@@ -316,8 +371,8 @@ export function createCollabController({
             ta.value = nextText;
           }
           if (hadFocus && startAnchor && endAnchor) {
-            const nextStart = crdtDoc.offsetForAnchor(startAnchor);
-            const nextEnd = crdtDoc.offsetForAnchor(endAnchor);
+            const nextStart = codePointToUtf16Offset(nextText, crdtDoc.offsetForAnchor(startAnchor));
+            const nextEnd = codePointToUtf16Offset(nextText, crdtDoc.offsetForAnchor(endAnchor));
             try {
               ta.setSelectionRange(nextStart, nextEnd);
             } catch {
@@ -630,7 +685,7 @@ export function createCollabController({
             });
           });
         } catch (err) {
-          bodyEl.innerHTML = `<span style="color:#f85149;">Failed to load revisions: ${escapeHtml(err?.message || err)}</span>`;
+          bodyEl.innerHTML = `<span style="color:var(--accent-err, var(--status-fail));">Failed to load revisions: ${escapeHtml(err?.message || err)}</span>`;
         }
       },
     });
@@ -692,7 +747,7 @@ export function createCollabController({
                       </div>
                       <div style="display:flex; gap:6px;">
                         <button type="button" class="reader-btn" data-comment-resolve="${escapeHtml(String(c.id))}" data-comment-next="${resolved ? "0" : "1"}">${resolved ? "Reopen" : "Resolve"}</button>
-                        <button type="button" class="reader-btn" data-comment-del="${escapeHtml(String(c.id))}" style="color:#f87171;">Delete</button>
+                        <button type="button" class="reader-btn" data-comment-del="${escapeHtml(String(c.id))}" style="color:var(--accent-err, var(--status-fail));">Delete</button>
                       </div>
                     </div>
                     <div style="white-space:pre-wrap; overflow-wrap:anywhere;">${escapeHtml(c.body || "")}</div>
@@ -735,7 +790,7 @@ export function createCollabController({
               });
             });
           } catch (err) {
-            listEl.innerHTML = `<span style="color:#f85149;">Failed to load comments: ${escapeHtml(err?.message || err)}</span>`;
+            listEl.innerHTML = `<span style="color:var(--accent-err, var(--status-fail));">Failed to load comments: ${escapeHtml(err?.message || err)}</span>`;
           }
         };
 

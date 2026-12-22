@@ -1,14 +1,24 @@
-"""Pure-Python editorial PNG cover generator for LoreLock Studio (zero Pillow/PIL deps)."""
+"""Editorial PNG cover generator for LoreLock Studio (Pillow Unicode TrueType + pure-Python fallback)."""
 
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 import os
+import re
 import struct
+import threading
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff\uff66-\uff9f]")
+_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_ARABIC_RE = re.compile(r"[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]")
+_CJK_CHAR_RE = re.compile(r"[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
 
 COVER_THEMES: dict[str, dict[str, Any]] = {
     "auto": {
@@ -480,6 +490,32 @@ class _FastCanvas:
                         self.fill_rect(px, py, px + s, py + s, rgb, 1.0)
             cursor_x += step
 
+    def to_rgb_bytes(self) -> bytes:
+        """Return tightly packed RGB bytes (height * width * 3) without PNG filter bytes."""
+        row_rgb_len = self.width * 3
+        out = bytearray(self.height * row_rgb_len)
+        for y in range(self.height):
+            src_start = y * self.stride + 1
+            dst_start = y * row_rgb_len
+            out[dst_start : dst_start + row_rgb_len] = self.buf[
+                src_start : src_start + row_rgb_len
+            ]
+        return bytes(out)
+
+    def from_rgb_bytes(self, rgb_bytes: bytes | bytearray) -> None:
+        """Load tightly packed RGB bytes (height * width * 3) back into scanline buffer."""
+        row_rgb_len = self.width * 3
+        expected = self.height * row_rgb_len
+        if len(rgb_bytes) != expected:
+            raise ValueError(f"Expected {expected} RGB bytes, got {len(rgb_bytes)}")
+        for y in range(self.height):
+            src_start = y * row_rgb_len
+            dst_start = y * self.stride
+            self.buf[dst_start] = 0
+            self.buf[dst_start + 1 : dst_start + self.stride] = rgb_bytes[
+                src_start : src_start + row_rgb_len
+            ]
+
     def to_png_bytes(self) -> bytes:
         """Compress scanlines and emit complete PNG bytes."""
         ihdr = struct.pack("!IIBBBBB", self.width, self.height, 8, 2, 0, 0, 0)
@@ -490,6 +526,501 @@ class _FastCanvas:
             + _png_chunk(b"IDAT", compressed)
             + _png_chunk(b"IEND", b"")
         )
+
+
+def _sanitize_unicode(text: str, fallback: str = "") -> str:
+    """Clean control characters and collapse whitespace while preserving full Unicode text."""
+    cleaned = " ".join(_CTRL_CHARS_RE.sub(" ", text or "").split())
+    return cleaned or fallback
+
+
+def _import_pillow() -> tuple[Any, Any, Any] | None:
+    """Import PIL.Image, PIL.ImageDraw, and PIL.ImageFont if Pillow is installed."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # type: ignore[import-not-found]
+
+        return Image, ImageDraw, ImageFont
+    except ImportError:
+        return None
+
+
+def _default_system_font_dirs() -> list[Path]:
+    """Return standard Windows, macOS, and Linux font search directories."""
+    dirs: list[Path] = []
+    windir = os.environ.get("WINDIR", "").strip()
+    if windir:
+        dirs.append(Path(windir) / "Fonts")
+    dirs.append(Path(r"C:\Windows\Fonts"))
+    dirs.extend(
+        [
+            Path("/System/Library/Fonts"),
+            Path("/System/Library/Fonts/Supplemental"),
+            Path("/Library/Fonts"),
+            Path("/usr/share/fonts"),
+            Path("/usr/local/share/fonts"),
+            Path.home() / ".local" / "share" / "fonts",
+            Path.home() / "Library" / "Fonts",
+        ]
+    )
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for d in dirs:
+        key = str(d).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(d)
+    return unique
+
+
+def _font_candidates_for_text(text: str, *, bold: bool = False) -> list[str]:
+    """Order TrueType/OpenType font filenames/subpaths best matching Unicode scripts in `text`."""
+    has_hangul = bool(_HANGUL_RE.search(text))
+    has_kana = bool(_KANA_RE.search(text))
+    has_han = bool(_HAN_RE.search(text))
+    has_arabic = bool(_ARABIC_RE.search(text))
+
+    ko_fonts = (
+        ["malgunbd.ttf", "malgun.ttf", "AppleSDGothicNeo.ttc", "NotoSansCJK-Bold.ttc", "NotoSansCJK-Regular.ttc", "opentype/noto/NotoSansCJK-Regular.ttc", "truetype/noto/NotoSansCJK-Regular.ttc"]
+        if bold
+        else ["malgun.ttf", "malgunbd.ttf", "AppleSDGothicNeo.ttc", "NotoSansCJK-Regular.ttc", "opentype/noto/NotoSansCJK-Regular.ttc", "truetype/noto/NotoSansCJK-Regular.ttc"]
+    )
+    ja_fonts = (
+        ["meiryob.ttc", "meiryo.ttc", "YuGothB.ttc", "YuGothM.ttc", "msgothic.ttc", "Hiragino Sans GB.ttc", "NotoSansCJK-Bold.ttc", "opentype/noto/NotoSansCJK-Regular.ttc"]
+        if bold
+        else ["meiryo.ttc", "meiryob.ttc", "YuGothM.ttc", "YuGothR.ttc", "msgothic.ttc", "Hiragino Sans GB.ttc", "NotoSansCJK-Regular.ttc", "opentype/noto/NotoSansCJK-Regular.ttc"]
+    )
+    zh_fonts = (
+        ["msyhbd.ttc", "msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc", "PingFang.ttc", "Songti.ttc", "Arial Unicode.ttf", "opentype/noto/NotoSansCJK-Bold.ttc", "opentype/noto/NotoSansCJK-Regular.ttc", "truetype/wqy/wqy-zenhei.ttc"]
+        if bold
+        else ["msyh.ttc", "msyh.ttf", "msyhbd.ttc", "simhei.ttf", "simsun.ttc", "PingFang.ttc", "Songti.ttc", "Arial Unicode.ttf", "opentype/noto/NotoSansCJK-Regular.ttc", "truetype/wqy/wqy-zenhei.ttc"]
+    )
+    ar_fonts = (
+        ["segoeuib.ttf", "segoeui.ttf", "arialbd.ttf", "arial.ttf", "tahomabd.ttf", "tahoma.ttf", "GeezaPro.ttc", "Arial Unicode.ttf", "truetype/noto/NotoSansArabic-Bold.ttf", "truetype/noto/NotoSansArabic-Regular.ttf", "truetype/dejavu/DejaVuSans-Bold.ttf", "truetype/dejavu/DejaVuSans.ttf", "truetype/freefont/FreeSansBold.ttf", "truetype/freefont/FreeSans.ttf"]
+        if bold
+        else ["segoeui.ttf", "arial.ttf", "tahoma.ttf", "GeezaPro.ttc", "Arial Unicode.ttf", "truetype/noto/NotoSansArabic-Regular.ttf", "truetype/dejavu/DejaVuSans.ttf", "truetype/freefont/FreeSans.ttf"]
+    )
+    general_fonts = (
+        [
+            "georgiab.ttf",
+            "georgia.ttf",
+            "segoeuib.ttf",
+            "segoeui.ttf",
+            "arialbd.ttf",
+            "arial.ttf",
+            "msyhbd.ttc",
+            "msyh.ttc",
+            "malgunbd.ttf",
+            "malgun.ttf",
+            "meiryo.ttc",
+            "Georgia Bold.ttf",
+            "Georgia.ttf",
+            "Arial Bold.ttf",
+            "Arial.ttf",
+            "Arial Unicode.ttf",
+            "Helvetica.ttc",
+            "truetype/noto/NotoSerif-Bold.ttf",
+            "truetype/noto/NotoSerif-Regular.ttf",
+            "truetype/noto/NotoSans-Bold.ttf",
+            "truetype/noto/NotoSans-Regular.ttf",
+            "truetype/dejavu/DejaVuSerif-Bold.ttf",
+            "truetype/dejavu/DejaVuSerif.ttf",
+            "truetype/dejavu/DejaVuSans-Bold.ttf",
+            "truetype/dejavu/DejaVuSans.ttf",
+            "truetype/liberation/LiberationSerif-Bold.ttf",
+            "truetype/liberation/LiberationSerif-Regular.ttf",
+            "truetype/freefont/FreeSerifBold.ttf",
+            "truetype/freefont/FreeSerif.ttf",
+        ]
+        if bold
+        else [
+            "georgia.ttf",
+            "segoeui.ttf",
+            "arial.ttf",
+            "msyh.ttc",
+            "malgun.ttf",
+            "meiryo.ttc",
+            "Georgia.ttf",
+            "Arial.ttf",
+            "Arial Unicode.ttf",
+            "Helvetica.ttc",
+            "truetype/noto/NotoSerif-Regular.ttf",
+            "truetype/noto/NotoSans-Regular.ttf",
+            "truetype/dejavu/DejaVuSerif.ttf",
+            "truetype/dejavu/DejaVuSans.ttf",
+            "truetype/liberation/LiberationSerif-Regular.ttf",
+            "truetype/freefont/FreeSerif.ttf",
+        ]
+    )
+
+    ordered: list[str] = []
+    if has_hangul:
+        ordered.extend(ko_fonts)
+    if has_kana:
+        ordered.extend(ja_fonts)
+    if has_han:
+        ordered.extend(zh_fonts)
+    if has_arabic:
+        ordered.extend(ar_fonts)
+    ordered.extend(general_fonts)
+    ordered.extend(zh_fonts)
+    ordered.extend(ko_fonts)
+    ordered.extend(ja_fonts)
+    ordered.extend(ar_fonts)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for name in ordered:
+        low = name.lower()
+        if low not in seen:
+            seen.add(low)
+            deduped.append(name)
+    return deduped
+
+
+def _find_unicode_font(
+    text: str = "",
+    *,
+    bold: bool = False,
+    font_dirs: list[Path] | None = None,
+) -> Path | None:
+    """Locate a Unicode-capable system TrueType/OpenType font for `text`."""
+    search_dirs = font_dirs if font_dirs is not None else _default_system_font_dirs()
+    existing_dirs = [d for d in search_dirs if d.is_dir()]
+    if not existing_dirs:
+        return None
+
+    candidates = _font_candidates_for_text(text, bold=bold)
+    for rel_name in candidates:
+        for base_dir in existing_dirs:
+            cand = base_dir / rel_name
+            if cand.is_file():
+                return cand
+            # Also allow flat lookup by basename inside font_dirs
+            if "/" in rel_name:
+                flat = base_dir / Path(rel_name).name
+                if flat.is_file():
+                    return flat
+    return None
+
+
+def _measure_pillow_text(draw: Any, text: str, font: Any) -> tuple[int, int]:
+    """Measure rendered `(width, height)` in pixels for a Pillow font safely."""
+    if not text:
+        return 0, 0
+    try:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        return max(0, int(bbox[2] - bbox[0])), max(1, int(bbox[3] - bbox[1]))
+    except Exception:
+        pass
+    try:
+        bbox = font.getbbox(text)
+        return max(0, int(bbox[2] - bbox[0])), max(1, int(bbox[3] - bbox[1]))
+    except Exception:
+        size = int(getattr(font, "size", 16) or 16)
+        return max(1, int(len(text) * size * 0.6)), max(1, size)
+
+
+def _wrap_unicode_text(
+    text: str,
+    measure_width: Callable[[str], float],
+    max_width: float,
+    max_lines: int = 5,
+) -> list[str]:
+    """Wrap Unicode text cleanly by pixel width (word-aware + CJK char-level fallback)."""
+    cleaned = _sanitize_unicode(text)
+    if not cleaned:
+        return []
+
+    def _split_long_token(token: str, remaining_slots: int) -> list[str]:
+        parts: list[str] = []
+        buf = ""
+        is_cjk = bool(_CJK_CHAR_RE.search(token))
+        for ch in token:
+            cand = buf + ch
+            if buf and measure_width(cand) > max_width:
+                if not is_cjk and len(buf) > 2:
+                    parts.append(buf[:-1] + "-")
+                    buf = buf[-1] + ch
+                else:
+                    parts.append(buf)
+                    buf = ch
+                if len(parts) >= remaining_slots:
+                    return parts
+            else:
+                buf = cand
+        if buf and len(parts) < remaining_slots:
+            parts.append(buf)
+        return parts
+
+    words = cleaned.split(" ")
+    lines: list[str] = []
+    current = ""
+    truncated = False
+
+    for idx, word in enumerate(words):
+        if measure_width(word) > max_width:
+            if current:
+                lines.append(current)
+                current = ""
+                if len(lines) >= max_lines:
+                    truncated = True
+                    break
+            pieces = _split_long_token(word, max_lines - len(lines))
+            if not pieces:
+                truncated = True
+                break
+            lines.extend(pieces[:-1])
+            current = pieces[-1]
+            if len(lines) >= max_lines:
+                truncated = True
+                break
+            continue
+
+        candidate = f"{current} {word}".strip() if current else word
+        if measure_width(candidate) <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+            current = word
+            if len(lines) >= max_lines:
+                truncated = idx < len(words)
+                current = ""
+                break
+
+    if current and len(lines) < max_lines:
+        lines.append(current)
+    elif current:
+        truncated = True
+
+    if truncated and lines:
+        last = lines[-1].rstrip()
+        while len(last) > 1 and measure_width(last + "...") > max_width:
+            last = last[:-1].rstrip()
+        lines[-1] = (last + "...") if last else "..."
+
+    return lines[:max_lines]
+
+
+def _render_cover_pillow(
+    *,
+    palette: dict[str, Any],
+    title: str,
+    author: str,
+    genre: str,
+    zh_title: str,
+    width: int,
+    height: int,
+) -> bytes | None:
+    """Render editorial Unicode book cover via Pillow + TrueType fonts; return None to fall back."""
+    pil_mods = _import_pillow()
+    if pil_mods is None:
+        return None
+    Image, ImageDraw, ImageFont = pil_mods
+
+    safe_title = _sanitize_unicode(title, "Untitled Novel")
+    safe_author = _sanitize_unicode(author, "Unknown")
+    safe_genre = _sanitize_unicode(genre, "TRANSLATED EDITION").upper()
+
+    title_font_path = _find_unicode_font(safe_title, bold=True)
+    author_font_path = _find_unicode_font(safe_author, bold=False) or title_font_path
+    genre_font_path = _find_unicode_font(safe_genre, bold=True) or title_font_path
+    footer_font_path = _find_unicode_font("LORELOCK EDITION", bold=False) or title_font_path
+    if title_font_path is None:
+        return None
+
+    def _load_font(font_path: Path | None, px_size: int) -> Any:
+        target_path = font_path or title_font_path
+        return ImageFont.truetype(str(target_path), max(8, int(px_size)))
+
+    try:
+        # Verify font loading works before drawing
+        _load_font(title_font_path, max(12, width // 14))
+    except Exception:
+        return None
+
+    accent = palette["accent_rgb"]
+    secondary = palette["secondary_rgb"]
+    text_rgb = palette["text_rgb"]
+    muted_rgb = palette["muted_rgb"]
+
+    canvas = _FastCanvas(width, height, palette["top_rgb"], palette["bottom_rgb"])
+    _draw_background_motif(canvas, palette, width, height)
+
+    outer_m = max(10, int(min(width, height) * 0.04))
+    inner_m = outer_m + max(6, int(min(width, height) * 0.018))
+    canvas.draw_rect_outline(
+        outer_m,
+        outer_m,
+        width - outer_m,
+        height - outer_m,
+        accent,
+        thickness=max(1, width // 450),
+        alpha=0.88,
+    )
+    canvas.draw_rect_outline(
+        inner_m,
+        inner_m,
+        width - inner_m,
+        height - inner_m,
+        secondary,
+        thickness=1,
+        alpha=0.72,
+    )
+    c_size = max(4, min(width, height) // 90)
+    for cx, cy in (
+        (inner_m, inner_m),
+        (width - inner_m, inner_m),
+        (inner_m, height - inner_m),
+        (width - inner_m, height - inner_m),
+    ):
+        canvas.draw_diamond(cx, cy, c_size, c_size, accent, alpha=0.92, filled=True)
+
+    # Measure genre pill using Pillow font before drawing box on canvas
+    probe_img = Image.frombytes("RGB", (width, height), canvas.to_rgb_bytes())
+    probe_draw = ImageDraw.Draw(probe_img)
+
+    if len(safe_genre) > 34:
+        safe_genre = safe_genre[:31].rstrip() + "..."
+    max_pill_w = max(40, width - inner_m * 2 - 28)
+    pill_px = max(10, int(round(width / 34)))
+    pill_font = _load_font(genre_font_path, pill_px)
+    pill_text_w, pill_text_h = _measure_pillow_text(probe_draw, safe_genre, pill_font)
+    while pill_text_w > max_pill_w and pill_px > 9:
+        pill_px -= 2
+        pill_font = _load_font(genre_font_path, pill_px)
+        pill_text_w, pill_text_h = _measure_pillow_text(probe_draw, safe_genre, pill_font)
+
+    pill_pad_x = max(12, int(width * 0.032))
+    pill_pad_y = max(7, int(height * 0.012))
+    pill_w = min(width - inner_m * 2 - 12, pill_text_w + pill_pad_x * 2)
+    pill_h = pill_text_h + pill_pad_y * 2
+    pill_x0 = (width - pill_w) // 2
+    pill_y0 = inner_m + max(18, int(height * 0.045))
+    canvas.fill_rect(
+        pill_x0, pill_y0, pill_x0 + pill_w, pill_y0 + pill_h, palette["badge_bg_rgb"], 0.90
+    )
+    canvas.draw_rect_outline(
+        pill_x0, pill_y0, pill_x0 + pill_w, pill_y0 + pill_h, accent, thickness=1, alpha=0.75
+    )
+
+    # Compute title layout
+    usable_w = int(width * 0.80)
+    if len(safe_title) <= 14:
+        title_px = max(18, int(round(width / 10.5)))
+    elif len(safe_title) <= 28:
+        title_px = max(16, int(round(width / 12.8)))
+    else:
+        title_px = max(14, int(round(width / 15.5)))
+
+    title_font = _load_font(title_font_path, title_px)
+    lines = _wrap_unicode_text(
+        safe_title,
+        lambda s: _measure_pillow_text(probe_draw, s, title_font)[0],
+        usable_w,
+        max_lines=5,
+    )
+    while len(lines) > 4 and title_px > 16:
+        title_px = max(14, int(title_px * 0.88))
+        title_font = _load_font(title_font_path, title_px)
+        lines = _wrap_unicode_text(
+            safe_title,
+            lambda s: _measure_pillow_text(probe_draw, s, title_font)[0],
+            usable_w,
+            max_lines=5,
+        )
+
+    line_metrics = [_measure_pillow_text(probe_draw, ln, title_font) for ln in lines]
+    line_h = max([m[1] for m in line_metrics] or [title_px])
+    line_gap = max(8, int(line_h * 0.36))
+    block_h = len(lines) * line_h + max(0, len(lines) - 1) * line_gap
+    title_start_y = max(
+        pill_y0 + pill_h + max(24, int(height * 0.08)),
+        int(height * 0.42) - block_h // 2,
+    )
+
+    # Ornamental divider below title
+    div_y = title_start_y + block_h + max(20, int(height * 0.045))
+    div_half_w = int(width * 0.24)
+    canvas.fill_rect(width // 2 - div_half_w, div_y, width // 2 - 12, div_y + 2, accent, 0.85)
+    canvas.fill_rect(width // 2 + 12, div_y, width // 2 + div_half_w, div_y + 2, accent, 0.85)
+    canvas.draw_diamond(width // 2, div_y + 1, 6, 6, accent, alpha=0.95, filled=True)
+
+    # Author byline
+    byline = f"by {safe_author}"
+    author_px = max(12, int(round(width / 23.0)))
+    author_font = _load_font(author_font_path, author_px)
+    author_w, author_h = _measure_pillow_text(probe_draw, byline, author_font)
+    while author_w > usable_w and author_px > 11:
+        author_px -= 2
+        author_font = _load_font(author_font_path, author_px)
+        author_w, author_h = _measure_pillow_text(probe_draw, byline, author_font)
+    author_y = div_y + max(16, int(height * 0.032))
+
+    # Optional editorial seal stamp
+    if zh_title and zh_title.strip():
+        seal_size = max(24, int(min(width, height) * 0.068))
+        seal_y = min(
+            height - inner_m - max(44, int(height * 0.12)),
+            author_y + author_h + max(28, int(height * 0.055)),
+        )
+        _draw_seal_stamp(canvas, zh_title.strip(), width // 2, seal_y, seal_size, accent)
+
+    # Footer lines on canvas
+    footer = "LORELOCK EDITION"
+    footer_px = max(10, int(round(width / 38.0)))
+    footer_font = _load_font(footer_font_path, footer_px)
+    footer_w, footer_h = _measure_pillow_text(probe_draw, footer, footer_font)
+    footer_y = height - inner_m - max(18, int(height * 0.045)) - footer_h
+    rule_pad = max(10, int(width * 0.03))
+    rule_w = max(16, int(width * 0.08))
+    fx = (width - footer_w) // 2
+    mid_fy = footer_y + footer_h // 2
+    canvas.fill_rect(fx - rule_pad - rule_w, mid_fy, fx - rule_pad, mid_fy + 1, accent, 0.55)
+    canvas.fill_rect(
+        fx + footer_w + rule_pad, mid_fy, fx + footer_w + rule_pad + rule_w, mid_fy + 1, accent, 0.55
+    )
+
+    # Render crisp antialiased Unicode text onto Pillow image backed by canvas RGB
+    img = Image.frombytes("RGB", (width, height), canvas.to_rgb_bytes())
+    draw = ImageDraw.Draw(img)
+
+    # Genre text
+    draw.text(
+        ((width - pill_text_w) // 2, pill_y0 + (pill_h - pill_text_h) // 2),
+        safe_genre,
+        font=pill_font,
+        fill=palette["badge_fg_rgb"],
+    )
+
+    # Title lines with drop shadow
+    sh_off = max(2, title_px // 18)
+    for idx, (line, (lw, _lh)) in enumerate(zip(lines, line_metrics)):
+        lx = (width - lw) // 2
+        ly = title_start_y + idx * (line_h + line_gap)
+        draw.text((lx + sh_off, ly + sh_off), line, font=title_font, fill=(0, 0, 0))
+        draw.text((lx, ly), line, font=title_font, fill=text_rgb)
+
+    # Author text with subtle shadow
+    ax = (width - author_w) // 2
+    a_off = max(1, author_px // 20)
+    draw.text((ax + a_off, author_y + a_off), byline, font=author_font, fill=(0, 0, 0))
+    draw.text((ax, author_y), byline, font=author_font, fill=muted_rgb)
+
+    # Footer text
+    draw.text((fx, footer_y), footer, font=footer_font, fill=accent)
+
+    try:
+        rgb_out = img.tobytes()
+        if isinstance(rgb_out, (bytes, bytearray)) and len(rgb_out) == width * height * 3:
+            canvas.from_rgb_bytes(rgb_out)
+            return canvas.to_png_bytes()
+    except Exception:
+        pass
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def _sanitize_ascii(text: str, fallback: str = "") -> str:
@@ -631,12 +1162,37 @@ def generate_cover_png(
     width: int = 900,
     height: int = 1350,
 ) -> Path:
-    """Generate an editorial RGB PNG book cover purely with Python stdlib."""
+    """Generate an editorial RGB PNG book cover (Unicode Pillow if installed, pure-Python fallback)."""
     if width < 64 or height < 64:
         raise ValueError("Cover dimensions must be at least 64x64 pixels.")
 
     resolved_theme = resolve_theme(theme, genre)
     palette = COVER_THEMES[resolved_theme]
+
+    pillow_png = _render_cover_pillow(
+        palette=palette,
+        title=title,
+        author=author,
+        genre=genre,
+        zh_title=zh_title,
+        width=width,
+        height=height,
+    )
+    if pillow_png is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = output_path.with_name(
+            f"{output_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        try:
+            tmp_path.write_bytes(pillow_png)
+            os.replace(tmp_path, output_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return output_path
 
     canvas = _FastCanvas(width, height, palette["top_rgb"], palette["bottom_rgb"])
     accent = palette["accent_rgb"]
@@ -811,7 +1367,16 @@ def generate_cover_png(
     canvas.draw_text(footer, fx, footer_y, footer_scale, accent)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
-    tmp_path.write_bytes(canvas.to_png_bytes())
-    os.replace(tmp_path, output_path)
+    tmp_path = output_path.with_name(
+        f"{output_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    )
+    try:
+        tmp_path.write_bytes(canvas.to_png_bytes())
+        os.replace(tmp_path, output_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     return output_path

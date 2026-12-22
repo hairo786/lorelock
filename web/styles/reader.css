@@ -73,12 +73,13 @@
   cursor: not-allowed;
 }
 .reader-btn-primary {
-  background: var(--accent-blue, #5c9ce6);
-  border-color: var(--accent-blue, #5c9ce6);
+  background: #1d5bbf;
+  border-color: #1d5bbf;
   color: #ffffff;
 }
 .reader-btn-primary:hover:not(:disabled) {
-  filter: brightness(1.1);
+  background: #174da3;
+  border-color: #174da3;
 }
 .reader-segmented {
   display: inline-flex;
@@ -97,7 +98,7 @@
   cursor: pointer;
 }
 .reader-segmented button.active {
-  background: var(--accent-blue, #5c9ce6);
+  background: #1d5bbf;
   color: #ffffff;
 }
 .reader-font-wrap {
@@ -195,7 +196,7 @@
 }
 .reader-system-box {
   background: var(--reader-box-bg);
-  border-left: 3px solid var(--reader-box-accent);
+  border-inline-start: 3px solid var(--reader-box-accent);
   padding: 0.75em 1em;
   margin: 1.15em 0;
   border-radius: 4px;
@@ -317,7 +318,7 @@
   font-size: 0.72rem;
   font-family: ui-monospace, monospace;
   color: var(--reader-muted);
-  margin-right: 6px;
+  margin-inline-end: 6px;
   user-select: none;
 }
 .reader-edit-grid {
@@ -543,11 +544,12 @@
 }
 .reader-tts-active {
   background: rgba(92, 156, 230, 0.14);
-  box-shadow: -3px 0 0 var(--reader-box-accent, #5c9ce6);
+  border-inline-start: 3px solid var(--reader-box-accent, #5c9ce6);
   border-radius: 4px;
-  padding: 4px 8px;
-  margin-left: -8px;
-  margin-right: -8px;
+  padding-block: 4px;
+  padding-inline: 8px;
+  margin-inline-start: -11px;
+  margin-inline-end: -8px;
   transition: background-color 0.2s ease;
 }
 .reader-lib-list {
@@ -701,22 +703,26 @@
   color: var(--text-primary, #e8ecf4);
   font-size: 0.85rem;
 }
-.reader-stage[dir="rtl"] .reader-prose {
+.reader-stage[dir="rtl"] .reader-prose,
+.reader-split-en[dir="rtl"] {
   direction: rtl;
   text-align: right;
+  font-family: "Amiri", "Noto Naskh Arabic", "Traditional Arabic", Georgia, serif;
 }
 .reader-stage[dir="rtl"] .reader-system-box {
-  border-left: 0;
-  border-right: 3px solid var(--reader-box-accent);
+  font-family: "Noto Naskh Arabic", "Segoe UI", Tahoma, sans-serif;
 }
 .reader-stage[dir="rtl"] .reader-footnotes-card {
   direction: rtl;
   text-align: right;
 }
-.reader-split-en[dir="rtl"],
+.reader-stage[dir="rtl"] .reader-bottom-nav {
+  direction: ltr;
+}
 .reader-edit-textarea[dir="rtl"] {
   direction: rtl;
   text-align: right;
+  font-family: "Amiri", "Noto Naskh Arabic", "Traditional Arabic", "Segoe UI", Tahoma, sans-serif;
 }
 .reader-illustration {
   margin: 1.4em auto;
@@ -846,12 +852,13 @@
   cursor: not-allowed;
 }
 .reader-sel-btn-primary {
-  background: var(--accent-blue, #5c9ce6);
-  border-color: var(--accent-blue, #5c9ce6);
+  background: #1d5bbf;
+  border-color: #1d5bbf;
   color: #ffffff;
 }
 .reader-sel-btn-primary:hover:not(:disabled) {
-  filter: brightness(1.08);
+  background: #174da3;
+  border-color: #174da3;
 }
 .reader-prompt-stats {
   display: flex;

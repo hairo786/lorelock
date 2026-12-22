@@ -126,6 +126,15 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
     """HTTP/1.1 request dispatcher for LoreLock Studio."""
 
     protocol_version = "HTTP/1.1"
+    request_timeout = 30.0
+
+    def setup(self) -> None:
+        """Apply a read/idle socket timeout to prevent Slowloris and stuck keep-alive threads."""
+        try:
+            self.request.settimeout(self.request_timeout)
+        except OSError:
+            pass
+        super().setup()
 
     def log_message(self, format: str, *args: Any) -> None:
         """Suppress noisy stderr access logs unless LORELOCK_HTTP_DEBUG is set."""
@@ -196,6 +205,7 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
         if studio.rate_limiter.enabled:
             allowed, retry_after = studio.rate_limiter.allow(client_ip)
             if not allowed:
+                self.close_connection = True
                 send_bytes(
                     self,
                     429,
@@ -230,6 +240,7 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             req_role = required_role_for_request(match_method, self.path)
             if req_role is not None:
                 if self.current_user is None:
+                    self.close_connection = True
                     if path_only == "/opds" or path_only.startswith("/opds/"):
                         encoded = json.dumps({"error": "Authentication required."}).encode("utf-8")
                         send_bytes(
@@ -246,6 +257,7 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                         send_error_json(self, 401, "Authentication required.")
                     return
                 if not role_allows(str(self.current_user.get("role") or ""), req_role):
+                    self.close_connection = True
                     send_error_json(
                         self,
                         403,
@@ -781,6 +793,10 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Shutting down LoreLock Studio...")
     finally:
+        try:
+            server.shutdown()
+        except Exception:
+            pass
         server.server_close()
     return 0
 

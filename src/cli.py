@@ -1723,7 +1723,10 @@ def _cmd_install_shortcut(_args: argparse.Namespace) -> int:
         print(f"FAIL: Neither {pythonw_path} nor {ps1_path} was found.", file=sys.stderr)
         return 1
 
-    icon_line = f"$sc.IconLocation = '{icon_source}'; " if icon_source else ""
+    escaped_target = target_path.replace("'", "''")
+    escaped_workdir = work_dir.replace("'", "''")
+    escaped_icon = icon_source.replace("'", "''")
+    icon_line = f"$sc.IconLocation = '{escaped_icon}'; " if icon_source else ""
     escaped_args = arguments.replace("'", "''")
 
     ps_script = (
@@ -1731,9 +1734,9 @@ def _cmd_install_shortcut(_args: argparse.Namespace) -> int:
         "$lnkPath = Join-Path $desktop 'LoreLock Studio.lnk'; "
         "$shell = New-Object -ComObject WScript.Shell; "
         "$sc = $shell.CreateShortcut($lnkPath); "
-        f"$sc.TargetPath = '{target_path}'; "
+        f"$sc.TargetPath = '{escaped_target}'; "
         f"$sc.Arguments = '{escaped_args}'; "
-        f"$sc.WorkingDirectory = '{work_dir}'; "
+        f"$sc.WorkingDirectory = '{escaped_workdir}'; "
         "$sc.Description = 'LoreLock Studio Desktop App'; "
         f"{icon_line}"
         "$sc.Save(); "

@@ -7,6 +7,7 @@ from typing import Any
 
 NodeId = tuple[int, str]
 ROOT_ID: NodeId = (0, "")
+MAX_PENDING_OPS = 4096
 
 
 def _norm_id(raw: Any) -> NodeId:
@@ -208,7 +209,10 @@ class RGADocument:
         if node_id in self._by_id:
             return False
         if parent_id != ROOT_ID and parent_id not in self._by_id:
-            if not any(item[0] == node_id for item in self._pending_inserts):
+            if (
+                len(self._pending_inserts) < MAX_PENDING_OPS
+                and not any(item[0] == node_id for item in self._pending_inserts)
+            ):
                 self._pending_inserts.append((node_id, parent_id, char))
             return False
         inserted = self._insert_node_now(node_id, parent_id, char)
@@ -224,7 +228,7 @@ class RGADocument:
                 if pnid == node_id:
                     self._pending_deletes.add(node_id)
                     return True
-            if node_id not in self._pending_deletes:
+            if node_id not in self._pending_deletes and len(self._pending_deletes) < MAX_PENDING_OPS:
                 self._pending_deletes.add(node_id)
                 return True
             return False

@@ -47,6 +47,10 @@ def _compile_search_pattern(
     flags = 0 if case_sensitive else re.IGNORECASE
 
     if use_regex:
+        if len(find_text) > 512:
+            raise ValueError("Regular expression exceeds maximum length of 512 characters.")
+        if re.search(r"\([^)]*[+*][^)]*\)[+*]", find_text):
+            raise ValueError("Nested quantifiers in regular expression are disallowed (ReDoS protection).")
         try:
             compiled = re.compile(find_text, flags)
         except re.error as exc:

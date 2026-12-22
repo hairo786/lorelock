@@ -3,8 +3,11 @@
 import argparse
 import html
 import json
+import os
 import re
 import sys
+import threading
+import urllib.parse
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -14,9 +17,14 @@ from typing import Any
 _SRC_DIR = str(Path(__file__).resolve().parent)
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
+try:
+    import app_paths
+except ImportError:
+    from src import app_paths
 import lang_profiles
 import qa_utils
 
+XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 CHAPTER_HEADING_RE = re.compile(r"^##\s+(.+)$")
 SYSTEM_LINE_RE = re.compile(r"^\[[^\[\]]+\]$")
 SCENE_BREAK_RE = re.compile(r"^(?:\.{3,}|…+|\*{3,}|-{3,}|—{2,})$")
@@ -44,7 +52,7 @@ BOOK_CSS = """body {
   margin: 1.2em auto;
   padding: 0 0.8em;
   max-width: 38em;
-  color: #1f2328;
+  color: inherit;
 }
 
 h1.chapter-title, h1.toc-title {
@@ -61,7 +69,7 @@ p {
 }
 
 .system-box {
-  background-color: #f4f6f8;
+  background-color: rgba(127, 127, 127, 0.12);
   border-left: 3px solid #4a6fa5;
   padding: 0.7em 0.95em;
   margin: 1.05em 0;
@@ -69,6 +77,7 @@ p {
   font-size: 0.92em;
   line-height: 1.45;
   border-radius: 2px;
+  color: inherit;
 }
 
 .system-box p {
@@ -82,12 +91,12 @@ hr.scene-break {
   margin: 1.5em auto;
 }
 
-nav#toc ol {
+nav#toc ol, nav#landmarks ol {
   padding-left: 1.4em;
   line-height: 1.8;
 }
 
-nav#toc a {
+nav#toc a, nav#landmarks a {
   text-decoration: none;
   color: #1f4e8c;
 }
@@ -105,7 +114,8 @@ section.tl-notes {
   padding-top: 0.8em;
   border-top: 1px solid #d0d7de;
   font-size: 0.9em;
-  color: #424a53;
+  color: inherit;
+  opacity: 0.88;
 }
 
 aside.tl-note {
@@ -129,8 +139,43 @@ figure.chapter-illustration img {
 
 figure.chapter-illustration figcaption {
   font-size: 0.85em;
-  color: #57606a;
+  color: inherit;
+  opacity: 0.82;
   margin-top: 0.4em;
+}
+
+@media (prefers-color-scheme: dark) {
+  body {
+    color: inherit;
+    background-color: transparent;
+  }
+
+  h1.chapter-title, h1.toc-title {
+    border-bottom-color: rgba(255, 255, 255, 0.24);
+  }
+
+  .system-box {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: #7aa7e0;
+    color: inherit;
+  }
+
+  hr.scene-break {
+    border-top-color: rgba(255, 255, 255, 0.35);
+  }
+
+  nav#toc a, nav#landmarks a, a.tl-ref {
+    color: #7cb7ff;
+  }
+
+  section.tl-notes {
+    border-top-color: rgba(255, 255, 255, 0.24);
+    color: inherit;
+  }
+
+  figure.chapter-illustration figcaption {
+    color: inherit;
+  }
 }
 """
 
@@ -212,25 +257,158 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def strip_xml_control_chars(text: Any) -> str:
+    """Strip XML 1.0 illegal control characters from any text value."""
+    if text is None:
+        return ""
+    return XML_ILLEGAL_CTRL_RE.sub("", str(text))
+
+
+def _strip_ctrl_preserving_tl_refs(text: str, preserve_refs: bool) -> str:
+    """Strip XML control chars while keeping internal TL footnote placeholders intact."""
+    if not preserve_refs:
+        return strip_xml_control_chars(text)
+    parts = TL_PLACEHOLDER_RE.split(text)
+    cleaned: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 0:
+            cleaned.append(strip_xml_control_chars(part))
+        else:
+            cleaned.append(f"\x00TLREF{part}\x00")
+    return "".join(cleaned)
+
+
+def _format_inline_emphasis_line(line: str) -> str:
+    """Parse ***bold+italic***, **bold**, and *italic* on a single escaped line into balanced XML."""
+    if "*" not in line:
+        return line
+
+    nodes: list[dict[str, Any]] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        if line[i] == "*":
+            start = i
+            while i < n and line[i] == "*":
+                i += 1
+            run_len = i - start
+            prev_ch = line[start - 1] if start > 0 else ""
+            next_ch = line[i] if i < n else ""
+            nodes.append(
+                {
+                    "kind": "delim",
+                    "count": run_len,
+                    "can_open": bool(next_ch) and not next_ch.isspace(),
+                    "can_close": bool(prev_ch) and not prev_ch.isspace(),
+                    "open_tags": [],
+                    "close_tags": [],
+                }
+            )
+        else:
+            start = i
+            while i < n and line[i] != "*":
+                i += 1
+            nodes.append({"kind": "text", "val": line[start:i]})
+
+    active_openers: list[int] = []
+
+    for idx, node in enumerate(nodes):
+        if node["kind"] != "delim":
+            continue
+
+        while node["count"] > 0 and node["can_close"] and active_openers:
+            closer_count = node["count"]
+            opener_pos: int | None = None
+
+            if closer_count >= 2 and closer_count % 2 == 0:
+                for k in range(len(active_openers) - 1, -1, -1):
+                    cand = nodes[active_openers[k]]
+                    if cand["count"] >= 2:
+                        opener_pos = k
+                        break
+            elif closer_count == 1:
+                for k in range(len(active_openers) - 1, -1, -1):
+                    cand = nodes[active_openers[k]]
+                    if cand["count"] % 2 == 1:
+                        opener_pos = k
+                        break
+
+            if opener_pos is None:
+                opener_pos = len(active_openers) - 1
+
+            opener_idx = active_openers[opener_pos]
+            opener = nodes[opener_idx]
+
+            # Choose tag width so ***x*** becomes <strong><em>x</em></strong>
+            # and every matched pair strictly nests inside prior outer pairs.
+            if opener["count"] >= 3 and closer_count >= 3 and (opener["count"] % 2 == 1) and (closer_count % 2 == 1):
+                use = 1
+            elif opener["count"] >= 2 and closer_count >= 2:
+                use = 2
+            else:
+                use = 1
+
+            tag = "strong" if use == 2 else "em"
+            opener["open_tags"].insert(0, f"<{tag}>")
+            node["close_tags"].append(f"</{tag}>")
+            opener["count"] -= use
+            node["count"] -= use
+
+            # Deactivate any unmatched openers strictly between opener_idx and idx
+            # to preserve strict nesting (impossible to emit overlapping tags).
+            if opener["count"] == 0:
+                opener["can_open"] = False
+                del active_openers[opener_pos:]
+            else:
+                del active_openers[opener_pos + 1 :]
+
+        if node["count"] > 0 and node["can_open"]:
+            active_openers.append(idx)
+
+    out: list[str] = []
+    for node in nodes:
+        if node["kind"] == "text":
+            out.append(node["val"])
+        else:
+            if node["close_tags"]:
+                out.append("".join(node["close_tags"]))
+            if node["count"] > 0:
+                out.append("*" * node["count"])
+            if node["open_tags"]:
+                out.append("".join(node["open_tags"]))
+    return "".join(out)
+
+
+def format_inline_emphasis(escaped_text: str) -> str:
+    """Convert ***bold+italic***, **bold**, and *italic* on XML-escaped text without overlap."""
+    if "*" not in escaped_text:
+        return escaped_text
+    if "\n" not in escaped_text:
+        return _format_inline_emphasis_line(escaped_text)
+    return "\n".join(
+        _format_inline_emphasis_line(line) for line in escaped_text.split("\n")
+    )
+
+
 def _format_inline_markup(
     text: str, footnotes: list[dict[str, str]] | None = None
 ) -> str:
-    """Escape XML characters first, convert **bold**/*italics*, and expand TL footnote refs."""
-    escaped = html.escape(text, quote=False)
-    formatted = BOLD_RE.sub(r"<strong>\1</strong>", escaped)
-    formatted = ITALIC_RE.sub(r"<em>\1</em>", formatted)
+    """Strip XML control chars, escape XML, parse balanced emphasis, and expand TL refs."""
+    cleaned = _strip_ctrl_preserving_tl_refs(text, preserve_refs=bool(footnotes))
+    escaped = html.escape(cleaned, quote=False)
+    formatted = format_inline_emphasis(escaped)
     if footnotes:
         def _replace_ref(match: re.Match[str]) -> str:
             idx = int(match.group(1))
             if 0 <= idx < len(footnotes):
                 fn = footnotes[idx]
-                fn_id = html.escape(fn["id"], quote=True)
-                fn_num = html.escape(fn["num"], quote=False)
+                fn_id = html.escape(strip_xml_control_chars(fn["id"]), quote=True)
+                fn_num = html.escape(strip_xml_control_chars(fn["num"]), quote=False)
                 return f'<a epub:type="noteref" href="#{fn_id}" class="tl-ref">[{fn_num}]</a>'
             return ""
 
         formatted = TL_PLACEHOLDER_RE.sub(_replace_ref, formatted)
-    return formatted
+    return strip_xml_control_chars(formatted)
 
 
 def _is_system_line(line: str) -> bool:
@@ -271,7 +449,7 @@ def _prepare_chapter_footnotes(
         return fn_id, num
 
     def _sub_inline(match: re.Match[str]) -> str:
-        note_text = match.group(1).strip()
+        note_text = strip_xml_control_chars(match.group(1)).strip()
         if not note_text:
             return ""
         fn_id, num = _alloc_id()
@@ -279,21 +457,21 @@ def _prepare_chapter_footnotes(
         footnotes.append({"id": fn_id, "num": num, "note": note_text})
         return f"\x00TLREF{token_idx}\x00"
 
-    working_body = INLINE_TL_RE.sub(_sub_inline, body)
+    working_body = INLINE_TL_RE.sub(_sub_inline, strip_xml_control_chars(body))
 
     if isinstance(structured_notes, list):
         for item in structured_notes:
             if not isinstance(item, dict):
                 continue
-            note_text = str(item.get("note", "")).strip()
+            note_text = strip_xml_control_chars(item.get("note", "")).strip()
             if not note_text:
                 continue
-            fn_id, num = _alloc_id(str(item.get("id", "")))
+            fn_id, num = _alloc_id(strip_xml_control_chars(item.get("id", "")))
             token_idx = len(footnotes)
             footnotes.append({"id": fn_id, "num": num, "note": note_text})
             placeholder = f"\x00TLREF{token_idx}\x00"
 
-            anchor = str(item.get("anchor_text", "")).strip()
+            anchor = strip_xml_control_chars(item.get("anchor_text", "")).strip()
             inserted = False
             if anchor:
                 anchor_pat = re.compile(re.escape(anchor), re.IGNORECASE)
@@ -319,9 +497,9 @@ def _render_footnotes_section(footnotes: list[dict[str, str]]) -> str:
         return ""
     lines = ['    <section class="tl-notes" epub:type="footnotes">']
     for fn in footnotes:
-        fn_id = html.escape(fn["id"], quote=True)
-        fn_num = html.escape(fn["num"], quote=False)
-        fn_note = html.escape(fn["note"], quote=False)
+        fn_id = html.escape(strip_xml_control_chars(fn["id"]), quote=True)
+        fn_num = html.escape(strip_xml_control_chars(fn["num"]), quote=False)
+        fn_note = html.escape(strip_xml_control_chars(fn["note"]), quote=False)
         lines.append(
             f'      <aside epub:type="footnote" id="{fn_id}" class="tl-note">'
             f"<p>[{fn_num}] {fn_note}</p></aside>"
@@ -444,8 +622,13 @@ def _extract_heading_and_body(
 ) -> tuple[str, str]:
     """Extract sanitized chapter title and body text from a translated chapter record."""
     index = chapter.get("index", "")
-    source_title = str(chapter.get("source_title", "")).strip()
-    raw = str(chapter.get("translation", "")).replace("\r\n", "\n").replace("\r", "\n").strip()
+    source_title = strip_xml_control_chars(chapter.get("source_title", "")).strip()
+    raw = (
+        strip_xml_control_chars(chapter.get("translation", ""))
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .strip()
+    )
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     target_profile = lang_profiles.get_target_language_profile(resolved_target)
     if raw:
@@ -453,20 +636,22 @@ def _extract_heading_and_body(
             idx_num = int(index) if str(index).strip() != "" else 0
         except (TypeError, ValueError):
             idx_num = 0
-        raw = qa_utils.sanitize_chapter_markdown(
-            raw, idx_num, source_title, target_lang=resolved_target
+        raw = strip_xml_control_chars(
+            qa_utils.sanitize_chapter_markdown(
+                raw, idx_num, source_title, target_lang=resolved_target
+            )
         )
     lines = raw.split("\n") if raw else []
     if lines:
         match = CHAPTER_HEADING_RE.match(lines[0].strip())
         if match:
-            heading = match.group(1).strip()
-            body = "\n".join(lines[1:]).strip()
+            heading = strip_xml_control_chars(match.group(1)).strip()
+            body = strip_xml_control_chars("\n".join(lines[1:])).strip()
             return heading, body
 
     ch_word = target_profile.chapter_word
     fallback_title = f"{ch_word} {index}: {source_title}" if source_title else f"{ch_word} {index}"
-    return fallback_title, raw
+    return strip_xml_control_chars(fallback_title), raw
 
 
 def _render_body_html(
@@ -537,15 +722,23 @@ def _render_body_html(
     return "\n".join(rendered)
 
 
+def _encode_rel_href(rel_path: str) -> str:
+    """Percent-encode each segment of a relative EPUB path."""
+    return "/".join(urllib.parse.quote(seg, safe="") for seg in rel_path.split("/"))
+
+
 def _render_epub_illustrations(illustrations: list[dict[str, Any]] | None) -> str:
     """Render chapter illustration <figure> elements for EPUB XHTML."""
     if not illustrations:
         return ""
     blocks: list[str] = []
     for item in illustrations:
-        href = html.escape(f"../{item['href']}", quote=True)
-        caption = str(item.get("caption") or "").strip()
-        alt_text = html.escape(caption or str(item.get("filename") or "Illustration"), quote=True)
+        raw_href = str(item["href"])
+        encoded_href = raw_href if item.get("href_encoded") else _encode_rel_href(raw_href)
+        href = html.escape(f"../{encoded_href}", quote=True)
+        caption = strip_xml_control_chars(item.get("caption") or "").strip()
+        alt_fallback = strip_xml_control_chars(item.get("filename") or "Illustration")
+        alt_text = html.escape(caption or alt_fallback, quote=True)
         cap_html = (
             f"<figcaption>{html.escape(caption, quote=False)}</figcaption>"
             if caption
@@ -616,10 +809,10 @@ def _build_cover_xhtml(
     *,
     target_lang: str = "en",
 ) -> str:
-    """Build OEBPS/cover.xhtml displaying the book cover as the opening page."""
+    """Build OEBPS/cover.xhtml using Kindle/Kobo/Apple Books full-bleed SVG cover wrapper."""
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     esc_lang = html.escape(resolved_target, quote=True)
-    escaped_title = html.escape(title, quote=False)
+    escaped_title = html.escape(strip_xml_control_chars(title), quote=False)
     escaped_href = html.escape(cover_href, quote=True)
     return f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
@@ -628,15 +821,15 @@ def _build_cover_xhtml(
     <meta charset="utf-8" />
     <title>{escaped_title} - Cover</title>
     <style type="text/css">
-      html, body {{ margin: 0; padding: 0; height: 100%; text-align: center; }}
-      .cover-wrap {{ margin: 0; padding: 0; height: 100%; display: flex; align-items: center; justify-content: center; }}
-      .cover-wrap img {{ max-width: 100%; max-height: 100vh; width: auto; height: auto; display: block; margin: 0 auto; }}
+      @page {{ margin: 0; padding: 0; }}
+      html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; }}
+      svg {{ display: block; width: 100%; height: 100%; }}
     </style>
   </head>
   <body epub:type="cover">
-    <div class="cover-wrap">
-      <img src="{escaped_href}" alt="{escaped_title}" />
-    </div>
+    <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="100%" height="100%" viewBox="0 0 1200 1800" preserveAspectRatio="xMidYMid meet">
+      <image width="1200" height="1800" href="{escaped_href}" />
+    </svg>
   </body>
 </html>
 """
@@ -647,18 +840,29 @@ def _build_nav_xhtml(
     chapter_entries: list[dict[str, str]],
     *,
     target_lang: str = "en",
+    has_cover: bool = False,
 ) -> str:
-    """Build OEBPS/nav.xhtml with clickable EPUB 3 Table of Contents."""
+    """Build OEBPS/nav.xhtml with clickable EPUB 3 Table of Contents and Landmarks."""
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     target_profile = lang_profiles.get_target_language_profile(resolved_target)
     dir_attr = ' dir="rtl"' if target_profile.rtl else ""
     esc_lang = html.escape(resolved_target, quote=True)
-    escaped_title = html.escape(title, quote=False)
+    escaped_title = html.escape(strip_xml_control_chars(title), quote=False)
     items = "\n".join(
         f'        <li><a href="{html.escape(entry["href"], quote=True)}">'
-        f'{html.escape(entry["title"], quote=False)}</a></li>'
+        f'{html.escape(strip_xml_control_chars(entry["title"]), quote=False)}</a></li>'
         for entry in chapter_entries
     )
+    landmark_items: list[str] = []
+    if has_cover:
+        landmark_items.append('        <li><a epub:type="cover" href="cover.xhtml">Cover</a></li>')
+    landmark_items.append('        <li><a epub:type="toc" href="nav.xhtml">Table of Contents</a></li>')
+    if chapter_entries:
+        first_href = html.escape(chapter_entries[0]["href"], quote=True)
+        landmark_items.append(
+            f'        <li><a epub:type="bodymatter" href="{first_href}">Start Reading</a></li>'
+        )
+    landmarks_block = "\n".join(landmark_items)
     return f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{esc_lang}" lang="{esc_lang}"{dir_attr}>
@@ -674,8 +878,58 @@ def _build_nav_xhtml(
 {items}
       </ol>
     </nav>
+    <nav epub:type="landmarks" id="landmarks" hidden="hidden">
+      <h2>Guide</h2>
+      <ol>
+{landmarks_block}
+      </ol>
+    </nav>
   </body>
 </html>
+"""
+
+
+def _build_toc_ncx(
+    book_id: str,
+    title: str,
+    author: str,
+    chapter_entries: list[dict[str, str]],
+) -> str:
+    """Build OEBPS/toc.ncx for EPUB 2 / legacy Kindle and Kobo compatibility."""
+    escaped_uid = html.escape(strip_xml_control_chars(book_id), quote=True)
+    escaped_title = html.escape(strip_xml_control_chars(title), quote=False)
+    escaped_author = html.escape(strip_xml_control_chars(author), quote=False)
+    nav_points: list[str] = []
+    for play_order, entry in enumerate(chapter_entries, start=1):
+        ch_title = html.escape(strip_xml_control_chars(entry["title"]), quote=False)
+        ch_href = html.escape(entry["href"], quote=True)
+        nav_points.append(
+            f'    <navPoint id="navPoint-{play_order}" playOrder="{play_order}">\n'
+            f"      <navLabel>\n"
+            f"        <text>{ch_title}</text>\n"
+            f"      </navLabel>\n"
+            f'      <content src="{ch_href}" />\n'
+            f"    </navPoint>"
+        )
+    nav_map_block = "\n".join(nav_points)
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head>
+    <meta name="dtb:uid" content="{escaped_uid}" />
+    <meta name="dtb:depth" content="1" />
+    <meta name="dtb:totalPageCount" content="0" />
+    <meta name="dtb:maxPageNumber" content="0" />
+  </head>
+  <docTitle>
+    <text>{escaped_title}</text>
+  </docTitle>
+  <docAuthor>
+    <text>{escaped_author}</text>
+  </docAuthor>
+  <navMap>
+{nav_map_block}
+  </navMap>
+</ncx>
 """
 
 
@@ -687,7 +941,7 @@ def _parse_tags(tags: str | list[str] | None) -> list[str]:
     parsed: list[str] = []
     seen: set[str] = set()
     for item in raw_items:
-        cleaned = str(item).strip()
+        cleaned = strip_xml_control_chars(item).strip()
         if cleaned and cleaned.lower() not in seen:
             seen.add(cleaned.lower())
             parsed.append(cleaned)
@@ -708,28 +962,32 @@ def _build_content_opf(
     target_lang: str = "en",
     illustration_items: list[dict[str, str]] | None = None,
 ) -> str:
-    """Build OEBPS/content.opf package document for EPUB 3."""
+    """Build OEBPS/content.opf package document for EPUB 3 with EPUB 2 NCX fallback."""
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     target_profile = lang_profiles.get_target_language_profile(resolved_target)
     esc_lang = html.escape(resolved_target, quote=False)
     esc_lang_attr = html.escape(resolved_target, quote=True)
-    escaped_title = html.escape(title, quote=False)
-    escaped_author = html.escape(author, quote=False)
+    escaped_title = html.escape(strip_xml_control_chars(title), quote=False)
+    escaped_author = html.escape(strip_xml_control_chars(author), quote=False)
+    clean_book_id = strip_xml_control_chars(book_id)
 
     metadata_lines = [
-        f'    <dc:identifier id="bookid">{html.escape(book_id, quote=False)}</dc:identifier>',
+        f'    <dc:identifier id="bookid">{html.escape(clean_book_id, quote=False)}</dc:identifier>',
         f"    <dc:title>{escaped_title}</dc:title>",
         f"    <dc:creator>{escaped_author}</dc:creator>",
         f"    <dc:language>{esc_lang}</dc:language>",
     ]
-    if description and description.strip():
+    clean_desc = strip_xml_control_chars(description).strip() if description else ""
+    if clean_desc:
         metadata_lines.append(
-            f"    <dc:description>{html.escape(description.strip(), quote=False)}</dc:description>"
+            f"    <dc:description>{html.escape(clean_desc, quote=False)}</dc:description>"
         )
     for tag in tags or []:
-        metadata_lines.append(
-            f"    <dc:subject>{html.escape(tag, quote=False)}</dc:subject>"
-        )
+        clean_tag = strip_xml_control_chars(tag).strip()
+        if clean_tag:
+            metadata_lines.append(
+                f"    <dc:subject>{html.escape(clean_tag, quote=False)}</dc:subject>"
+            )
     metadata_lines.append(
         f'    <meta property="dcterms:modified">{modified_iso}</meta>'
     )
@@ -739,11 +997,12 @@ def _build_content_opf(
 
     manifest_items = [
         '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav" />',
+        '    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml" />',
         '    <item id="css" href="styles/book.css" media-type="text/css" />',
     ]
     if cover_href and cover_media_type:
         manifest_items.append(
-            '    <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml" />'
+            '    <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml" properties="svg" />'
         )
         manifest_items.append(
             f'    <item id="cover-image" href="{html.escape(cover_href, quote=True)}" '
@@ -755,7 +1014,11 @@ def _build_content_opf(
             f'href="{html.escape(img_item["href"], quote=True)}" '
             f'media-type="{html.escape(img_item["media_type"], quote=True)}" />'
         )
-    spine_items = ['    <itemref idref="cover-page" />', '    <itemref idref="nav" />'] if (cover_href and cover_media_type) else ['    <itemref idref="nav" />']
+    spine_items = (
+        ['    <itemref idref="cover-page" />', '    <itemref idref="nav" />']
+        if (cover_href and cover_media_type)
+        else ['    <itemref idref="nav" />']
+    )
 
     for entry in chapter_entries:
         item_id = html.escape(entry["id"], quote=True)
@@ -777,7 +1040,7 @@ def _build_content_opf(
   <manifest>
 {manifest_block}
   </manifest>
-  <spine{spine_dir_attr}>
+  <spine toc="ncx"{spine_dir_attr}>
 {spine_block}
   </spine>
 </package>
@@ -825,7 +1088,8 @@ def export_epub(
         cover_bytes = cover_path.read_bytes()
 
     resolved_tags = _parse_tags(tags)
-    resolved_description = description.strip() if description and description.strip() else None
+    clean_desc = strip_xml_control_chars(description).strip() if description else ""
+    resolved_description = clean_desc or None
 
     raw_data = json.loads(in_json.read_text(encoding="utf-8"))
     if isinstance(raw_data, dict):
@@ -843,108 +1107,141 @@ def export_epub(
     illustrations_by_chapter = load_illustrations_manifest(illustrations_dir, in_json)
 
     sorted_chapters = sorted(chapters, key=lambda ch: int(ch.get("index", 0)))
-    resolved_title = _resolve_title(title, out_epub)
-    resolved_author = author.strip() or "Unknown"
+    resolved_title = strip_xml_control_chars(_resolve_title(title, out_epub)).strip() or "Untitled Novel"
+    resolved_author = strip_xml_control_chars(author).strip() or "Unknown"
     book_id = f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_DNS, f'{resolved_title}:{resolved_author}')}"
     modified_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    out_epub = Path(out_epub)
     out_epub.parent.mkdir(parents=True, exist_ok=True)
+    tmp_epub = out_epub.with_name(
+        f"{out_epub.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
 
     chapter_entries: list[dict[str, str]] = []
     used_filenames: set[str] = set()
-    used_image_hrefs: set[str] = {cover_href} if cover_href else set()
+    used_image_archive_paths: set[str] = {cover_href} if cover_href else set()
     written_image_paths: dict[Path, dict[str, str]] = {}
     illustration_items: list[dict[str, str]] = []
 
     css_text = BOOK_CSS + (RTL_CSS if target_profile.rtl else "")
 
-    with zipfile.ZipFile(out_epub, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        # EPUB spec requires `mimetype` to be the very first entry and uncompressed (STORED).
-        mimetype_info = zipfile.ZipInfo("mimetype")
-        mimetype_info.compress_type = zipfile.ZIP_STORED
-        zf.writestr(mimetype_info, b"application/epub+zip")
+    try:
+        with zipfile.ZipFile(tmp_epub, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            # EPUB spec requires `mimetype` to be the very first entry and uncompressed (STORED).
+            mimetype_info = zipfile.ZipInfo("mimetype")
+            mimetype_info.compress_type = zipfile.ZIP_STORED
+            zf.writestr(mimetype_info, b"application/epub+zip")
 
-        zf.writestr("META-INF/container.xml", _build_container_xml().encode("utf-8"))
-        zf.writestr("OEBPS/styles/book.css", css_text.encode("utf-8"))
-        if cover_href and cover_bytes is not None:
-            zf.writestr(f"OEBPS/{cover_href}", cover_bytes)
+            zf.writestr("META-INF/container.xml", _build_container_xml().encode("utf-8"))
+            zf.writestr("OEBPS/styles/book.css", css_text.encode("utf-8"))
+            if cover_href and cover_bytes is not None:
+                zf.writestr(f"OEBPS/{cover_href}", cover_bytes)
+                zf.writestr(
+                    "OEBPS/cover.xhtml",
+                    _build_cover_xhtml(
+                        resolved_title, cover_href, target_lang=resolved_target
+                    ).encode("utf-8"),
+                )
+
+            for pos, chapter in enumerate(sorted_chapters, start=1):
+                idx = int(chapter.get("index", pos))
+                filename = f"chapter_{idx:04d}.xhtml"
+                if filename in used_filenames:
+                    filename = f"chapter_{idx:04d}_{pos:04d}.xhtml"
+                used_filenames.add(filename)
+
+                ch_illustrations: list[dict[str, Any]] = []
+                for ill_pos, raw_ill in enumerate(illustrations_by_chapter.get(idx, []), start=1):
+                    img_path: Path = raw_ill["path"]
+                    if img_path in written_image_paths:
+                        cached = written_image_paths[img_path]
+                        ch_illustrations.append(
+                            {**raw_ill, "href": cached["href"], "href_encoded": True}
+                        )
+                        continue
+
+                    base_name = strip_xml_control_chars(img_path.name)
+                    candidate_name = base_name
+                    candidate_archive = f"images/{candidate_name}"
+                    if candidate_archive in used_image_archive_paths:
+                        candidate_name = f"ch{idx:04d}_{ill_pos:02d}_{base_name}"
+                        candidate_archive = f"images/{candidate_name}"
+                    while candidate_archive in used_image_archive_paths:
+                        candidate_name = f"{len(illustration_items) + 1:04d}_{base_name}"
+                        candidate_archive = f"images/{candidate_name}"
+                    used_image_archive_paths.add(candidate_archive)
+
+                    encoded_href = f"images/{urllib.parse.quote(candidate_name, safe='')}"
+                    img_id = f"img_{len(illustration_items) + 1:04d}"
+                    img_record = {
+                        "id": img_id,
+                        "href": encoded_href,
+                        "media_type": raw_ill["media_type"],
+                    }
+                    written_image_paths[img_path] = img_record
+                    illustration_items.append(img_record)
+                    zf.writestr(f"OEBPS/{candidate_archive}", img_path.read_bytes())
+                    ch_illustrations.append(
+                        {**raw_ill, "href": encoded_href, "href_encoded": True}
+                    )
+
+                heading, xhtml = format_chapter_xhtml(
+                    chapter,
+                    target_lang=resolved_target,
+                    illustrations=ch_illustrations or None,
+                )
+                zf.writestr(f"OEBPS/chapters/{filename}", xhtml.encode("utf-8"))
+                chapter_entries.append(
+                    {
+                        "id": f"ch_{pos:04d}",
+                        "href": f"chapters/{filename}",
+                        "title": heading,
+                    }
+                )
+
             zf.writestr(
-                "OEBPS/cover.xhtml",
-                _build_cover_xhtml(
-                    resolved_title, cover_href, target_lang=resolved_target
+                "OEBPS/nav.xhtml",
+                _build_nav_xhtml(
+                    resolved_title,
+                    chapter_entries,
+                    target_lang=resolved_target,
+                    has_cover=bool(cover_href),
+                ).encode("utf-8"),
+            )
+            zf.writestr(
+                "OEBPS/toc.ncx",
+                _build_toc_ncx(
+                    book_id=book_id,
+                    title=resolved_title,
+                    author=resolved_author,
+                    chapter_entries=chapter_entries,
+                ).encode("utf-8"),
+            )
+            zf.writestr(
+                "OEBPS/content.opf",
+                _build_content_opf(
+                    book_id=book_id,
+                    title=resolved_title,
+                    author=resolved_author,
+                    modified_iso=modified_iso,
+                    chapter_entries=chapter_entries,
+                    cover_href=cover_href,
+                    cover_media_type=cover_media_type,
+                    description=resolved_description,
+                    tags=resolved_tags,
+                    target_lang=resolved_target,
+                    illustration_items=illustration_items,
                 ).encode("utf-8"),
             )
 
-        for pos, chapter in enumerate(sorted_chapters, start=1):
-            idx = int(chapter.get("index", pos))
-            filename = f"chapter_{idx:04d}.xhtml"
-            if filename in used_filenames:
-                filename = f"chapter_{idx:04d}_{pos:04d}.xhtml"
-            used_filenames.add(filename)
-
-            ch_illustrations: list[dict[str, Any]] = []
-            for ill_pos, raw_ill in enumerate(illustrations_by_chapter.get(idx, []), start=1):
-                img_path: Path = raw_ill["path"]
-                if img_path in written_image_paths:
-                    cached = written_image_paths[img_path]
-                    ch_illustrations.append({**raw_ill, "href": cached["href"]})
-                    continue
-
-                base_name = img_path.name
-                candidate_href = f"images/{base_name}"
-                if candidate_href in used_image_hrefs:
-                    candidate_href = f"images/ch{idx:04d}_{ill_pos:02d}_{base_name}"
-                while candidate_href in used_image_hrefs:
-                    candidate_href = f"images/{len(illustration_items) + 1:04d}_{base_name}"
-                used_image_hrefs.add(candidate_href)
-
-                img_id = f"img_{len(illustration_items) + 1:04d}"
-                img_record = {
-                    "id": img_id,
-                    "href": candidate_href,
-                    "media_type": raw_ill["media_type"],
-                }
-                written_image_paths[img_path] = img_record
-                illustration_items.append(img_record)
-                zf.writestr(f"OEBPS/{candidate_href}", img_path.read_bytes())
-                ch_illustrations.append({**raw_ill, "href": candidate_href})
-
-            heading, xhtml = format_chapter_xhtml(
-                chapter,
-                target_lang=resolved_target,
-                illustrations=ch_illustrations or None,
-            )
-            zf.writestr(f"OEBPS/chapters/{filename}", xhtml.encode("utf-8"))
-            chapter_entries.append(
-                {
-                    "id": f"ch_{pos:04d}",
-                    "href": f"chapters/{filename}",
-                    "title": heading,
-                }
-            )
-
-        zf.writestr(
-            "OEBPS/nav.xhtml",
-            _build_nav_xhtml(
-                resolved_title, chapter_entries, target_lang=resolved_target
-            ).encode("utf-8"),
-        )
-        zf.writestr(
-            "OEBPS/content.opf",
-            _build_content_opf(
-                book_id=book_id,
-                title=resolved_title,
-                author=resolved_author,
-                modified_iso=modified_iso,
-                chapter_entries=chapter_entries,
-                cover_href=cover_href,
-                cover_media_type=cover_media_type,
-                description=resolved_description,
-                tags=resolved_tags,
-                target_lang=resolved_target,
-                illustration_items=illustration_items,
-            ).encode("utf-8"),
-        )
+        app_paths.replace_file_with_retry(tmp_epub, out_epub)
+    finally:
+        if tmp_epub.exists():
+            try:
+                tmp_epub.unlink()
+            except OSError:
+                pass
 
     return {
         "out": str(out_epub),

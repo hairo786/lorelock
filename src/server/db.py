@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import sqlite3
@@ -81,15 +82,26 @@ class LoreLockDB:
         self._init_schema()
 
     @contextmanager
+    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        """Open a read-only WAL connection without acquiring the write RLock."""
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA query_only=ON;")
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        """Open a WAL-configured connection inside the instance RLock and close cleanly on exit."""
+        """Open a write connection inside the instance RLock and close cleanly on exit."""
         with self._lock:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(self.db_path), timeout=5.0)
             conn.row_factory = sqlite3.Row
             try:
-                conn.execute("PRAGMA journal_mode=WAL;")
-                conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.execute("PRAGMA foreign_keys=ON;")
                 conn.execute("PRAGMA busy_timeout=5000;")
                 yield conn
@@ -106,6 +118,8 @@ class LoreLockDB:
     def _init_schema(self) -> None:
         """Create tables, FTS5 virtual table, sync triggers, and indexes if missing."""
         with self._transaction() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS books (
@@ -487,11 +501,136 @@ class LoreLockDB:
 
         return {"books": books_synced, "chapters": chapters_synced}
 
+    def sync_single_book(self, slug: str, root_dir: Path | None = None) -> dict[str, int]:
+        """Idempotently sync a single book's chapters from disk into SQLite without scanning the whole workspace."""
+        valid_slug = validate_slug(slug)
+        ws_root = Path(root_dir).resolve() if root_dir is not None else self.root_dir
+        ws_work = resolve_contained_path(ws_root, "work")
+        book_work = resolve_contained_path(ws_work, valid_slug)
+
+        cat_entry: dict[str, Any] = {}
+        raw_catalog = self._read_json_file(ws_root / "catalog.json")
+        catalog_items = (
+            raw_catalog.get("books", [])
+            if isinstance(raw_catalog, dict)
+            else raw_catalog
+        )
+        if isinstance(catalog_items, list):
+            for item in catalog_items:
+                if isinstance(item, dict) and str(item.get("slug", "")).strip() == valid_slug:
+                    cat_entry = dict(item)
+                    break
+
+        raw_chapters_data = self._read_json_file(book_work / "chapters.json")
+        raw_translated_data = self._read_json_file(book_work / "translated.json")
+        raw_list = (
+            raw_chapters_data.get("chapters", [])
+            if isinstance(raw_chapters_data, dict)
+            else raw_chapters_data
+        )
+        raw_by_idx: dict[int, dict[str, Any]] = {}
+        if isinstance(raw_list, list):
+            for ch in raw_list:
+                if isinstance(ch, dict) and "index" in ch:
+                    try:
+                        raw_by_idx[int(ch["index"])] = ch
+                    except (TypeError, ValueError):
+                        continue
+
+        tr_meta: dict[str, Any] = {}
+        tr_list: Any = None
+        if isinstance(raw_translated_data, dict):
+            if isinstance(raw_translated_data.get("metadata"), dict):
+                tr_meta = dict(raw_translated_data["metadata"])
+            tr_list = raw_translated_data.get("chapters", [])
+        elif isinstance(raw_translated_data, list):
+            tr_list = raw_translated_data
+
+        tr_by_idx: dict[int, dict[str, Any]] = {}
+        if isinstance(tr_list, list):
+            for ch in tr_list:
+                if isinstance(ch, dict) and "index" in ch:
+                    try:
+                        tr_by_idx[int(ch["index"])] = ch
+                    except (TypeError, ValueError):
+                        continue
+
+        merged_meta = {**tr_meta, **cat_entry, "slug": valid_slug}
+        source_lang = str(cat_entry.get("source_lang") or tr_meta.get("source_lang") or "zh").strip() or "zh"
+        target_lang = str(cat_entry.get("target_lang") or tr_meta.get("target_lang") or "en").strip() or "en"
+        workspace_id = str(cat_entry.get("workspace_id") or "default").strip() or "default"
+        now = _utc_now_iso()
+        chapters_synced = 0
+
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO books (slug, metadata_json, source_lang, target_lang, workspace_id, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    metadata_json = excluded.metadata_json,
+                    source_lang = excluded.source_lang,
+                    target_lang = excluded.target_lang,
+                    workspace_id = excluded.workspace_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    valid_slug,
+                    json.dumps(merged_meta, ensure_ascii=False),
+                    source_lang,
+                    target_lang,
+                    workspace_id,
+                    now,
+                ),
+            )
+            for idx in sorted(set(raw_by_idx.keys()) | set(tr_by_idx.keys())):
+                raw_ch = raw_by_idx.get(idx, {})
+                tr_ch = tr_by_idx.get(idx, {})
+                raw_title = str(tr_ch.get("source_title") or raw_ch.get("title") or raw_ch.get("source_title") or "")
+                raw_text = str(raw_ch.get("text") or raw_ch.get("raw_text") or "")
+                translation = str(tr_ch.get("translation") or "")
+                en_title = str(tr_ch.get("en_title") or _extract_en_title(translation))
+                qa_status = str(tr_ch.get("qa_status") or ("passed_first_try" if translation else "pending"))
+                qa_issues = tr_ch.get("qa_issues") or []
+                if not isinstance(qa_issues, list):
+                    qa_issues = []
+                conn.execute(
+                    """
+                    INSERT INTO chapters (
+                        slug, chapter_index, raw_title, en_title, raw_text,
+                        translation, qa_status, qa_issues_json,
+                        version, updated_by, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'workspace_sync', ?)
+                    ON CONFLICT(slug, chapter_index) DO UPDATE SET
+                        raw_title = excluded.raw_title,
+                        en_title = excluded.en_title,
+                        raw_text = excluded.raw_text,
+                        translation = excluded.translation,
+                        qa_status = excluded.qa_status,
+                        qa_issues_json = excluded.qa_issues_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        valid_slug,
+                        idx,
+                        raw_title,
+                        en_title,
+                        raw_text,
+                        translation,
+                        qa_status,
+                        json.dumps(qa_issues, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                chapters_synced += 1
+        return {"books": 1, "chapters": chapters_synced}
+
     def get_chapter(self, slug: str, chapter_index: int) -> dict[str, Any] | None:
         """Fetch a single chapter by `(slug, chapter_index)` or return None."""
         valid_slug = validate_slug(slug)
         idx = int(chapter_index)
-        with self._transaction() as conn:
+        with self._read_conn() as conn:
             row = conn.execute(
                 "SELECT * FROM chapters WHERE slug = ? AND chapter_index = ?",
                 (valid_slug, idx),
@@ -885,7 +1024,7 @@ class LoreLockDB:
                 c.en_title,
                 c.qa_status,
                 c.version,
-                snippet(chapters_fts, -1, '<mark>', '</mark>', '...', 24) AS snippet,
+                snippet(chapters_fts, -1, char(1), char(2), '...', 24) AS snippet,
                 bm25(chapters_fts) AS rank
             FROM chapters_fts
             JOIN chapters AS c
@@ -907,21 +1046,25 @@ class LoreLockDB:
         sql += " ORDER BY rank ASC, c.slug ASC, c.chapter_index ASC LIMIT ?"
         params.append(safe_limit)
 
-        with self._transaction() as conn:
+        with self._read_conn() as conn:
             rows = conn.execute(sql, params).fetchall()
-            return [
-                {
-                    "slug": str(row["slug"]),
-                    "chapter_index": int(row["chapter_index"]),
-                    "raw_title": str(row["raw_title"] or ""),
-                    "en_title": str(row["en_title"] or ""),
-                    "qa_status": str(row["qa_status"] or ""),
-                    "version": int(row["version"]),
-                    "snippet": str(row["snippet"] or ""),
-                    "rank": float(row["rank"]),
-                }
-                for row in rows
-            ]
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                safe_snippet = html.escape(str(row["snippet"] or ""), quote=True)
+                safe_snippet = safe_snippet.replace("\x01", "<mark>").replace("\x02", "</mark>")
+                out.append(
+                    {
+                        "slug": str(row["slug"]),
+                        "chapter_index": int(row["chapter_index"]),
+                        "raw_title": str(row["raw_title"] or ""),
+                        "en_title": str(row["en_title"] or ""),
+                        "qa_status": str(row["qa_status"] or ""),
+                        "version": int(row["version"]),
+                        "snippet": safe_snippet,
+                        "rank": float(row["rank"]),
+                    }
+                )
+            return out
 
     def enqueue_offline_job(
         self,

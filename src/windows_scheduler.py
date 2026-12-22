@@ -136,15 +136,18 @@ def build_tracker_task_xml(
         raise ValueError("interval_minutes must be at least 1.")
 
     root = Path(root_dir).resolve()
-    py = (
-        Path(python_exe)
-        if python_exe is not None
-        else resolve_python_executable(root, windowless=True)
-    )
-
-    cli_args = ["-m", "src.cli", "track", "run-once"]
-    if dry_run_flag:
-        cli_args.append("--dry-run")
+    if app_paths.is_frozen() and python_exe is None:
+        py = Path(sys.executable).resolve()
+        cli_args = ["--internal-cli", "factory", "--dry-run" if dry_run_flag else "--check"]
+    else:
+        py = (
+            Path(python_exe)
+            if python_exe is not None
+            else resolve_python_executable(root, windowless=True)
+        )
+        cli_args = ["-m", "src.cli", "factory"]
+        if dry_run_flag:
+            cli_args.append("--dry-run")
 
     start_boundary = datetime.now().replace(microsecond=0).isoformat()
     trigger_xml = (
@@ -159,7 +162,7 @@ def build_tracker_task_xml(
     )
 
     return _render_task_xml(
-        description=f"LoreLock ongoing novel tracker (every {minutes} minutes).",
+        description=f"LoreLock scheduled factory run (every {minutes} minutes).",
         trigger_xml=trigger_xml,
         command=py,
         arguments=_format_cli_args(cli_args),

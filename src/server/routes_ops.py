@@ -546,7 +546,7 @@ class OpsRoutesMixin:
                 reader_api_mod.invalidate_book_cache(self.store.work_dir, slug)
         except Exception:
             pass
-        self.db.sync_from_workspace(self.root_dir)
+        self.db.sync_single_book(slug, self.root_dir)
         send_json(handler, 200, result)
 
     def _handle_profiles_list(self, handler: BaseHTTPRequestHandler, _params: dict[str, str]) -> None:

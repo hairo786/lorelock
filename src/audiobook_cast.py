@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -108,7 +110,14 @@ _PRONOUN_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 
-_QUOTE_SPAN_RE = re.compile(r'"([^"\n]+)"|“([^”\n]+)”|「([^」\n]+)」')
+_QUOTE_SPAN_RE = re.compile(
+    r'"([^"\n]+)"'
+    r"|“([^”\n]+)”"
+    r"|「([^」\n]+)」"
+    r"|『([^』\n]+)』"
+    r"|(?<!\w)'((?!\s)(?:[^'\n]|(?<=\w)'(?=\w))+?(?<!\s))'(?!\w)"
+    r"|(?<!\w)‘((?!\s)(?:[^’\n]|(?<=\w)’(?=\w))+?(?<!\s))’(?!\w)"
+)
 _HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
 _INLINE_TL_RE = re.compile(r"\[TL:\s*[^\[\]]*?\]", re.IGNORECASE)
 _MD_LINK_RE = re.compile(r"\[([^\[\]]+)\]\([^\)\s]+\)")
@@ -120,7 +129,10 @@ _CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
 _SCENE_BREAK_LINE_RE = re.compile(
     r"^\s*(?:\*{3,}|\*\s+\*\s+\*|-{3,}|-\s+-\s+-|_{3,}|\.{3,}|…+|—{2,}|~{3,})\s*$"
 )
-_SYSTEM_LINE_RE = re.compile(r"^\s*\[\s*(system\b[^\]]*)\]\s*(.*)$", re.IGNORECASE)
+_SYSTEM_LINE_RE = re.compile(
+    r"^\s*\[\s*((?:system|quest|skill|status|notification|alert|level\s*up)\b[^\]]*)\]\s*(.*)$",
+    re.IGNORECASE,
+)
 
 # Voice pools per backend, grouped by gender for automatic Story Bible casting.
 VOICE_POOLS: dict[str, dict[str, Any]] = {
@@ -406,6 +418,39 @@ def _match_speaker_in_clause(
     return None
 
 
+def _resolve_pronoun_from_candidates(
+    clause: str,
+    candidates: list[str],
+    genders: dict[str, str],
+) -> str | None:
+    """Resolve `he said` / `she asked` against an ordered list of recent speaker/mention candidates."""
+    if not clause or not candidates:
+        return None
+    m = _PRONOUN_VERB_RE.search(clause)
+    if not m:
+        return None
+    pronoun = m.group("pronoun").lower()
+    expected_gender = "male" if pronoun == "he" else "female"
+
+    unique_candidates: list[str] = []
+    for name in candidates:
+        if name and name not in unique_candidates:
+            unique_candidates.append(name)
+
+    exact = [name for name in unique_candidates if genders.get(name, "unknown") == expected_gender]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None
+
+    compatible = [
+        name for name in unique_candidates if genders.get(name, "unknown") in (expected_gender, "unknown")
+    ]
+    if len(compatible) == 1:
+        return compatible[0]
+    return None
+
+
 def _resolve_pronoun_speaker(
     clause: str,
     context_text: str,
@@ -415,24 +460,12 @@ def _resolve_pronoun_speaker(
     """Resolve `he said` / `she asked` using unambiguous same-paragraph character mentions."""
     if not clause or not context_text or not compiled_chars:
         return None
-    m = _PRONOUN_VERB_RE.search(clause)
-    if not m:
-        return None
-    pronoun = m.group("pronoun").lower()
-    expected_gender = "male" if pronoun == "he" else "female"
-
     mentions = _find_character_mentions(context_text, compiled_chars)
     if not mentions:
         return None
-
-    compatible: list[str] = []
-    for _, _, canonical in mentions:
-        g = genders.get(canonical, "unknown")
-        if g in (expected_gender, "unknown") and canonical not in compatible:
-            compatible.append(canonical)
-    if len(compatible) == 1:
-        return compatible[0]
-    return None
+    return _resolve_pronoun_from_candidates(
+        clause, [canonical for _, _, canonical in mentions], genders
+    )
 
 
 def parse_chapter_script(
@@ -450,15 +483,19 @@ def parse_chapter_script(
     compiled_chars, genders = _compile_character_index(characters)
     segments: list[dict[str, str]] = []
 
-    # Track 2-speaker alternating conversation state across adjacent dialogue paragraphs.
+    # Track 2-speaker alternating conversation state and recent 2 speakers across adjacent paragraphs.
     exchange_speakers: list[str] = []
+    recent_speakers: list[str] = []
+    prev_para_mentions: list[str] = []
     last_speaker: str | None = None
     exchange_ambiguous = False
     narration_gap = 0
 
     def _reset_exchange() -> None:
-        nonlocal exchange_speakers, last_speaker, exchange_ambiguous, narration_gap
+        nonlocal exchange_speakers, recent_speakers, prev_para_mentions, last_speaker, exchange_ambiguous, narration_gap
         exchange_speakers = []
+        recent_speakers = []
+        prev_para_mentions = []
         last_speaker = None
         exchange_ambiguous = False
         narration_gap = 0
@@ -472,6 +509,11 @@ def parse_chapter_script(
             exchange_speakers.append(speaker)
             if len(exchange_speakers) > 2:
                 exchange_ambiguous = True
+        if speaker in recent_speakers:
+            recent_speakers.remove(speaker)
+        recent_speakers.append(speaker)
+        if len(recent_speakers) > 2:
+            recent_speakers.pop(0)
         last_speaker = speaker
 
     raw_blocks = re.split(r"\n\s*\n+", normalized)
@@ -484,7 +526,7 @@ def parse_chapter_script(
         para_buffer: list[str] = []
 
         def _flush_paragraph() -> None:
-            nonlocal narration_gap, last_speaker
+            nonlocal narration_gap, last_speaker, prev_para_mentions
             if not para_buffer:
                 return
             raw_para = " ".join(para_buffer)
@@ -495,6 +537,10 @@ def parse_chapter_script(
             if not cleaned_para:
                 return
 
+            para_mentions = [
+                canonical for _, _, canonical in _find_character_mentions(cleaned_para, compiled_chars)
+            ]
+
             quote_matches = list(_QUOTE_SPAN_RE.finditer(cleaned_para))
             if not quote_matches:
                 segments.append(
@@ -503,6 +549,8 @@ def parse_chapter_script(
                 narration_gap += 1
                 if narration_gap >= 2:
                     _reset_exchange()
+                if para_mentions:
+                    prev_para_mentions = para_mentions
                 return
 
             cursor = 0
@@ -521,7 +569,7 @@ def parse_chapter_script(
                     else len(cleaned_para)
                 )
                 post_text = cleaned_para[q_end:next_q_start].strip()
-                quote_inner = (qm.group(1) or qm.group(2) or qm.group(3) or "").strip()
+                quote_inner = next((g for g in qm.groups() if g is not None), "").strip()
 
                 speaker: str | None = None
                 # 1) Check after the quote first (e.g. '"Hello," Lin Mo said.')
@@ -535,7 +583,7 @@ def parse_chapter_script(
                     speaker = _match_speaker_in_clause(
                         before_window, compiled_chars, is_before_quote=True
                     )
-                # 3) Pronoun + speech verb resolution within the paragraph.
+                # 3) Pronoun + speech verb resolution within paragraph, then across adjacent paragraphs.
                 if speaker is None:
                     before_window = cleaned_para[:q_start].strip()
                     if post_text:
@@ -546,6 +594,25 @@ def parse_chapter_script(
                         speaker = _resolve_pronoun_speaker(
                             before_window, before_window, compiled_chars, genders
                         )
+                    # Cross-paragraph pronoun tracking using last 2 speakers, then previous paragraph mentions.
+                    if speaker is None and recent_speakers:
+                        if post_text:
+                            speaker = _resolve_pronoun_from_candidates(
+                                post_text, recent_speakers, genders
+                            )
+                        if speaker is None and before_window:
+                            speaker = _resolve_pronoun_from_candidates(
+                                before_window, recent_speakers, genders
+                            )
+                    if speaker is None and prev_para_mentions:
+                        if post_text:
+                            speaker = _resolve_pronoun_from_candidates(
+                                post_text, prev_para_mentions, genders
+                            )
+                        if speaker is None and before_window:
+                            speaker = _resolve_pronoun_from_candidates(
+                                before_window, prev_para_mentions, genders
+                            )
                 # 4) Continuation of same speaker in split quote within one paragraph.
                 if speaker is None and para_speaker is not None:
                     speaker = para_speaker
@@ -583,6 +650,8 @@ def parse_chapter_script(
                 segments.append(
                     {"speaker": narrator_id, "kind": "narration", "text": tail_text}
                 )
+            if para_mentions:
+                prev_para_mentions = para_mentions
 
         for raw_line in lines:
             if _SCENE_BREAK_LINE_RE.match(raw_line):
@@ -754,6 +823,8 @@ def tag_dialogue_with_llm(
     only_ambiguous: bool = False,
     chunk_size: int = 80,
     strict: bool = False,
+    max_chunk_retries: int = 2,
+    retry_base_delay: float = 0.25,
     llm_caller: Callable[..., DialogueTagBatch | dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Refine dialogue speaker attributions on segmented scripts using an LLM pass."""
@@ -826,37 +897,51 @@ def tag_dialogue_with_llm(
             "Chapter Segments:\n" + "\n".join(lines)
         )
 
-        try:
-            if llm_caller is not None:
-                raw_resp = llm_caller(
-                    provider=norm_provider,
-                    model=resolved_model,
-                    system_instruction=system_instruction,
-                    prompt=prompt,
-                    target_indices=active_targets,
-                )
-            else:
-                raw_resp = _invoke_tagger_llm(
-                    provider=norm_provider,
-                    model=resolved_model,
-                    system_instruction=system_instruction,
-                    prompt=prompt,
-                )
+        batch: DialogueTagBatch | None = None
+        last_exc: Exception | None = None
+        attempts = max(0, int(max_chunk_retries)) + 1
+        for attempt in range(attempts):
+            try:
+                if llm_caller is not None:
+                    raw_resp = llm_caller(
+                        provider=norm_provider,
+                        model=resolved_model,
+                        system_instruction=system_instruction,
+                        prompt=prompt,
+                        target_indices=active_targets,
+                    )
+                else:
+                    raw_resp = _invoke_tagger_llm(
+                        provider=norm_provider,
+                        model=resolved_model,
+                        system_instruction=system_instruction,
+                        prompt=prompt,
+                    )
 
-            if isinstance(raw_resp, DialogueTagBatch):
-                batch = raw_resp
-            elif isinstance(raw_resp, dict):
-                batch = DialogueTagBatch.model_validate(raw_resp)
-            else:
-                batch = DialogueTagBatch.model_validate_json(str(raw_resp))
-        except Exception as exc:
-            if strict:
-                raise
+                if isinstance(raw_resp, DialogueTagBatch):
+                    batch = raw_resp
+                elif isinstance(raw_resp, dict):
+                    batch = DialogueTagBatch.model_validate(raw_resp)
+                else:
+                    batch = DialogueTagBatch.model_validate_json(str(raw_resp))
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    delay = max(0.0, float(retry_base_delay)) * (2 ** attempt)
+                    if delay > 0:
+                        time.sleep(min(10.0, delay + random.uniform(0.0, delay * 0.25)))
+
+        if batch is None:
+            if strict and last_exc is not None:
+                raise last_exc
             print(
-                f"Warning: LLM dialogue tagger failed ({exc}); keeping heuristic speaker attributions.",
+                f"Warning: LLM dialogue tagger failed on chunk {start}-{end} ({last_exc}); "
+                "keeping heuristic speaker attributions for this chunk.",
                 file=sys.stderr,
             )
-            return copied
+            continue
 
         active_set = set(active_targets)
         for tag in batch.tags:
@@ -894,15 +979,38 @@ def _script_cache_fingerprint(
     only_ambiguous: bool,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint for LLM-tagged chapter script caching."""
-    char_keys = sorted(
-        str(c.get("en") or c.get("zh") or "").strip()
-        for c in (characters or [])
-        if isinstance(c, dict) and str(c.get("en") or c.get("zh") or "").strip()
-    )
+    char_entries: list[dict[str, Any]] = []
+    for c in characters or []:
+        if not isinstance(c, dict):
+            continue
+        en_name = str(c.get("en") or "").strip()
+        zh_name = str(c.get("zh") or "").strip()
+        canonical = en_name or zh_name
+        if not canonical:
+            continue
+        raw_aliases = c.get("aliases")
+        aliases = sorted(
+            {
+                str(a or "").strip()
+                for a in (raw_aliases if isinstance(raw_aliases, list) else [])
+                if str(a or "").strip()
+            }
+        )
+        char_entries.append(
+            {
+                "name": canonical,
+                "en": en_name,
+                "zh": zh_name,
+                "aliases": aliases,
+                "gender": str(c.get("gender") or "unknown").strip().lower(),
+                "role": str(c.get("role") or "").strip(),
+            }
+        )
+    char_entries.sort(key=lambda item: (item["name"].lower(), item["zh"], item["en"]))
     payload = json.dumps(
         {
             "text": chapter_text,
-            "chars": char_keys,
+            "chars": char_entries,
             "provider": provider,
             "model": model,
             "only_ambiguous": bool(only_ambiguous),
@@ -1168,7 +1276,7 @@ def build_ambient_mix_command(
             "[chime][voice]concat=n=2:v=0:a=1[voiced];"
             f"[1:a]volume={vol},afade=t=in:st=0:d={fade},"
             "aresample=44100,aformat=channel_layouts=stereo[amb];"
-            "[voiced][amb]amix=inputs=2:duration=first:dropout_transition=2[out]"
+            "[voiced][amb]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[out]"
         )
         cmd.extend(["-filter_complex", filter_complex, "-map", "[out]"])
     elif ambient_audio is not None:
@@ -1183,8 +1291,10 @@ def build_ambient_mix_command(
             ]
         )
         filter_complex = (
-            f"[1:a]volume={vol},afade=t=in:st=0:d={fade}[amb];"
-            "[0:a][amb]amix=inputs=2:duration=first:dropout_transition=2[out]"
+            "[0:a]aresample=44100,aformat=channel_layouts=stereo[voice];"
+            f"[1:a]volume={vol},afade=t=in:st=0:d={fade},"
+            "aresample=44100,aformat=channel_layouts=stereo[amb];"
+            "[voice][amb]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[out]"
         )
         cmd.extend(["-filter_complex", filter_complex, "-map", "[out]"])
     elif intro_chime:
@@ -1222,6 +1332,7 @@ def mix_ambient_audio(
     intro_chime: bool = False,
     fade_seconds: float = 1.5,
     ffmpeg_path: str | None = None,
+    timeout: int | float = 300,
 ) -> Path:
     """Apply optional ambient background loop and/or intro chime to `voice_audio`."""
     voice_path = Path(voice_audio)
@@ -1263,21 +1374,27 @@ def mix_ambient_audio(
             intro_chime=intro_chime,
             fade_seconds=fade_seconds,
         )
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            **app_paths.subprocess_no_window_kwargs(),
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+                **app_paths.subprocess_no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"ffmpeg timed out after {timeout}s during ambient audio mixing."
+            ) from exc
         if proc.returncode != 0 or not tmp_out.is_file():
             stderr_tail = (proc.stderr or proc.stdout or "").strip()[-800:]
             raise RuntimeError(
                 f"ffmpeg failed during ambient audio mixing (exit {proc.returncode}): {stderr_tail}"
             )
-        os.replace(tmp_out, out_file)
+        app_paths.replace_file_with_retry(tmp_out, out_file)
         return out_file
     finally:
         if tmp_out.exists():

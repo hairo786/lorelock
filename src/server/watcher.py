@@ -175,8 +175,15 @@ class InboxWatcher:
                     continue
 
                 try:
-                    stat = candidate.stat()
-                    if stat.st_size <= 0:
+                    stat1 = candidate.stat()
+                    if stat1.st_size <= 0:
+                        continue
+                    # Brief stability check to avoid ingesting files still mid-copy
+                    import time as _t
+
+                    _t.sleep(0.05)
+                    stat2 = candidate.stat()
+                    if stat2.st_size != stat1.st_size or stat2.st_mtime_ns != stat1.st_mtime_ns:
                         continue
                     raw_bytes = candidate.read_bytes()
                 except OSError:

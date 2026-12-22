@@ -7,7 +7,9 @@ import {
   apiGet,
   apiPost,
   apiPut,
+  closeModal,
   escapeHtml,
+  showModal,
   showToast,
 } from "../api.js";
 
@@ -45,10 +47,39 @@ const PROVIDER_CARDS = [
 ];
 
 const CALQUE_LANGS = [
-  { id: "zh", label: "Chinese (ZH)", placeholderTerm: "画蛇添足", placeholderGuide: "overdo it / ruin by adding flourishes" },
-  { id: "ja", label: "Japanese (JA)", placeholderTerm: "仕方ない", placeholderGuide: "it can't be helped / had no choice" },
-  { id: "ko", label: "Korean (KO)", placeholderTerm: "상태창", placeholderGuide: "Status Window" },
+  {
+    id: "zh",
+    label: "Chinese (ZH)",
+    shortName: "Chinese",
+    sourceTermLabel: "Chinese idiom",
+    placeholderTerm: "画蛇添足",
+    placeholderGuide: "overdo it / ruin by adding flourishes",
+  },
+  {
+    id: "ja",
+    label: "Japanese (JA)",
+    shortName: "Japanese",
+    sourceTermLabel: "Japanese expression",
+    placeholderTerm: "仕方ない",
+    placeholderGuide: "it can't be helped / had no choice",
+  },
+  {
+    id: "ko",
+    label: "Korean (KO)",
+    shortName: "Korean",
+    sourceTermLabel: "Korean expression",
+    placeholderTerm: "상태창",
+    placeholderGuide: "Status Window",
+  },
 ];
+
+function isSafeAuthorizeUrl(url) {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/")) return !trimmed.startsWith("//");
+  return trimmed.startsWith("https://") || trimmed.startsWith("http://");
+}
 
 function normalizeProvidersResponse(res) {
   const providerStates = {
@@ -169,7 +200,7 @@ export async function render(container) {
   let lastResetTokenInfo = null;
   let authBusy = false;
 
-  // v6.0 System, Security, Database & Offline state
+  // v6.0 System, Security & Database state
   let tlsState = null;
   let tlsHostnamesInput = "";
   let tlsBusy = false;
@@ -179,9 +210,6 @@ export async function render(container) {
   let winSchedulerBusy = false;
   let dbStatus = null;
   let dbSyncBusy = false;
-  let offlineStatus = null;
-  let offlineQueue = null;
-  let offlineBusy = false;
 
   let activeSettingsTab = "ai"; // "ai" | "calques" | "system"
   let calquesLoaded = false;
@@ -195,6 +223,10 @@ export async function render(container) {
   let savingCalques = false;
   let runningSmokeFor = "";
 
+  function getActiveCalqueLangMeta() {
+    return CALQUE_LANGS.find((l) => l.id === activeCalqueLang) || CALQUE_LANGS[0];
+  }
+
   function getFilteredCalques() {
     const q = calqueSearch.trim().toLowerCase();
     if (!q) return calqueEntries;
@@ -207,6 +239,7 @@ export async function render(container) {
     const tbody = container.querySelector("#calque-table-body");
     const countEl = container.querySelector("#calque-count");
     const dirtyBadge = container.querySelector("#calque-dirty-badge");
+    const activeLangMeta = getActiveCalqueLangMeta();
     if (dirtyBadge) {
       dirtyBadge.style.display = calqueDirty ? "inline-flex" : "none";
     }
@@ -240,7 +273,8 @@ export async function render(container) {
                 class="input calque-key-input"
                 data-entry-id="${row.id}"
                 value="${escapeHtml(row.key)}"
-                aria-label="Chinese idiom"
+                aria-label="${escapeHtml(activeLangMeta.sourceTermLabel)}"
+                placeholder="${escapeHtml(activeLangMeta.placeholderTerm)}"
                 style="width:100%; font-weight:600;"
               />
             </td>
@@ -251,6 +285,7 @@ export async function render(container) {
                 data-entry-id="${row.id}"
                 value="${escapeHtml(row.value)}"
                 aria-label="Natural English guidance"
+                placeholder="${escapeHtml(activeLangMeta.placeholderGuide)}"
                 style="width:100%;"
               />
             </td>
@@ -436,12 +471,13 @@ export async function render(container) {
   }
 
   async function saveAllCalques() {
+    const activeLangMeta = getActiveCalqueLangMeta();
     const dict = {};
     for (const row of calqueEntries) {
       const k = row.key.trim();
       const v = row.value.trim();
       if (!k) {
-        showToast("All anti-calque rules must have a non-empty Chinese idiom key.", "warning");
+        showToast(`All anti-calque rules must have a non-empty ${activeLangMeta.sourceTermLabel} key.`, "warning");
         return;
       }
       if (!v) {
@@ -449,7 +485,7 @@ export async function render(container) {
         return;
       }
       if (Object.prototype.hasOwnProperty.call(dict, k)) {
-        showToast(`Duplicate idiom key "${k}" found. Please keep keys unique.`, "warning");
+        showToast(`Duplicate ${activeLangMeta.sourceTermLabel} key "${k}" found. Please keep keys unique.`, "warning");
         return;
       }
       dict[k] = v;
@@ -520,6 +556,10 @@ export async function render(container) {
       ]);
       if (aborted) return;
       authStatus = st || authStatus;
+      if (typeof window !== "undefined") {
+        window.__LORELOCK_AUTH__ = authStatus;
+        window.dispatchEvent(new CustomEvent("lorelock:auth-changed", { detail: authStatus }));
+      }
       if (wsRes && Array.isArray(wsRes.workspaces)) {
         workspacesList = wsRes.workspaces;
       }
@@ -549,11 +589,17 @@ export async function render(container) {
   }
 
   async function loadV6SystemData() {
-    const [oidcRes] = await Promise.allSettled([
+    const [oidcRes, tlsRes, winRes, dbRes] = await Promise.allSettled([
       apiGet("/api/auth/oidc/config"),
+      apiGet("/api/security/tls"),
+      apiGet("/api/scheduler/windows"),
+      apiGet("/api/db/status"),
     ]);
     if (aborted) return;
     oidcConfig = settleResult(oidcRes);
+    tlsState = settleResult(tlsRes);
+    winSchedulerState = settleResult(winRes);
+    dbStatus = settleResult(dbRes);
   }
 
   function formatSizeBytes(bytes) {
@@ -596,7 +642,7 @@ export async function render(container) {
         <div style="color:var(--text-muted, #94a3b8); display:flex; flex-wrap:wrap; gap:0.75rem;">
           ${enabled && oidcConfig.redirect_uri ? `<span>Redirect URI: <code>${escapeHtml(oidcConfig.redirect_uri)}</code></span>` : "<span>Set <code>LORELOCK_OIDC_*</code> env vars to enable OIDC login.</span>"}
           <span>Trusted Proxy Header: <code>${trusted ? escapeHtml(oidcConfig.trusted_header_name || "enabled") : "off"}</code></span>
-          ${enabled && oidcConfig.authorize_endpoint ? `<a href="${escapeHtml(oidcConfig.authorize_endpoint)}" style="color:var(--accent-gold, #fbbf24);">Sign in with SSO &rarr;</a>` : ""}
+          ${enabled && isSafeAuthorizeUrl(oidcConfig.authorize_endpoint) ? `<a href="${escapeHtml(oidcConfig.authorize_endpoint.trim())}" style="color:var(--accent-gold);">Sign in with SSO &rarr;</a>` : ""}
         </div>
       </div>
     `;
@@ -966,7 +1012,6 @@ export async function render(container) {
                   ["Chapters", counts.chapters],
                   ["Revisions", counts.revisions],
                   ["Comments", counts.comments],
-                  ["Offline Queue", counts.offline_queue],
                 ]
                   .map(
                     ([k, v]) => `
@@ -981,85 +1026,6 @@ export async function render(container) {
               <div style="display:flex; justify-content:flex-end; margin-top:auto;">
                 <button type="button" class="btn btn-primary" id="v6-db-sync-btn" ${dbSyncBusy ? "disabled" : ""}>
                   ${dbSyncBusy ? "Syncing..." : "Sync Workspace -> SQLite FTS5"}
-                </button>
-              </div>
-            `
-        }
-      </div>
-    `;
-  }
-
-  function renderOfflineCard() {
-    const err = offlineStatus?._error && offlineQueue?._error;
-    const endpoints = Array.isArray(offlineStatus?.local_endpoints) ? offlineStatus.local_endpoints : [];
-    const ttsEngines = Array.isArray(offlineStatus?.offline_tts_engines) ? offlineStatus.offline_tts_engines : [];
-    const queueItems = Array.isArray(offlineQueue?.items) ? offlineQueue.items : [];
-    const pendingCount =
-      offlineQueue && !offlineQueue._error && typeof offlineQueue.count === "number"
-        ? queueItems.filter((i) => i?.status === "queued").length || offlineQueue.count
-        : offlineStatus?.pending_offline_queue ?? 0;
-
-    return `
-      <div class="card" style="display:flex; flex-direction:column; gap:0.75rem;">
-        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
-          <div>
-            <h3 style="margin:0; font-size:1rem;">Offline &amp; Local AI Readiness</h3>
-            <p style="margin:0.15rem 0 0; font-size:0.8rem; color:var(--text-muted, #94a3b8);">
-              Local OpenAI-compatible LLMs, offline TTS engines, and deferred job queue.
-            </p>
-          </div>
-          ${
-            err
-              ? `<span class="badge badge-muted">Unavailable</span>`
-              : `<span class="badge ${offlineStatus?.offline_ready ? "badge-pass" : "badge-muted"}">${offlineStatus?.local_llm_ready ? "Local LLM Ready" : offlineStatus?.offline_tts_ready ? "Offline TTS Ready" : "Cloud Only"}</span>`
-          }
-        </div>
-        ${
-          err
-            ? renderUnavailableNotice(offlineStatus, "Offline readiness unavailable.")
-            : `
-              <div style="display:flex; flex-direction:column; gap:0.4rem;">
-                <div style="font-size:0.78rem; font-weight:600;">Local LLM Endpoints</div>
-                ${
-                  endpoints.length === 0
-                    ? `<div style="font-size:0.78rem; color:var(--text-muted, #94a3b8);">No local endpoints probed yet.</div>`
-                    : endpoints
-                        .map((ep) => {
-                          const models = Array.isArray(ep.models) ? ep.models : [];
-                          return `
-                            <div style="padding:0.4rem 0.6rem; border-radius:6px; background:var(--bg-elevated, rgba(15,23,42,0.5)); border:1px solid var(--border-subtle, #334155); font-size:0.77rem;">
-                              <div style="display:flex; justify-content:space-between; align-items:center; gap:0.4rem;">
-                                <span><strong>${escapeHtml(ep.name || "local")}</strong> <code class="font-mono">${escapeHtml(ep.base_url || "")}</code></span>
-                                <span class="badge ${ep.reachable ? "badge-pass" : "badge-muted"}">${ep.reachable ? `Online (${escapeHtml(String(ep.latency_ms ?? 0))}ms)` : "Offline"}</span>
-                              </div>
-                              ${
-                                ep.reachable
-                                  ? `<div style="margin-top:0.2rem; color:var(--text-muted, #94a3b8);">Models: ${models.length ? models.slice(0, 6).map((m) => `<code>${escapeHtml(m)}</code>`).join(", ") + (models.length > 6 ? ` +${models.length - 6} more` : "") : "none listed"}</div>`
-                                  : ""
-                              }
-                            </div>
-                          `;
-                        })
-                        .join("")
-                }
-              </div>
-
-              <div style="display:flex; flex-wrap:wrap; gap:0.4rem; align-items:center; font-size:0.78rem;">
-                <strong>Offline TTS:</strong>
-                ${
-                  ttsEngines.length
-                    ? ttsEngines.map((e) => `<span class="badge badge-info">${escapeHtml(e.id || e.label)}</span>`).join("")
-                    : `<span style="color:var(--text-muted, #94a3b8);">None detected</span>`
-                }
-                <span class="badge ${pendingCount > 0 ? "badge-warn" : "badge-muted"}" style="margin-left:auto;">Pending Queue: ${escapeHtml(String(pendingCount))}</span>
-              </div>
-
-              <div style="display:flex; flex-wrap:wrap; justify-content:flex-end; gap:0.5rem; margin-top:auto;">
-                <button type="button" class="btn btn-secondary" id="v6-offline-probe-btn" ${offlineBusy ? "disabled" : ""}>
-                  ${offlineBusy ? "Working..." : "Re-Probe Local LLMs"}
-                </button>
-                <button type="button" class="btn btn-primary" id="v6-offline-flush-btn" ${offlineBusy ? "disabled" : ""}>
-                  Flush Offline Queue
                 </button>
               </div>
             `
@@ -1098,9 +1064,7 @@ export async function render(container) {
           <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap:1rem;">
             ${PROVIDER_CARDS.map((card) => {
               const state = providerStates[card.id] || { configured: false, masked: "" };
-              const badgeStyle = state.configured
-                ? "background:rgba(16,185,129,0.16); color:#34d399; border:1px solid rgba(16,185,129,0.4);"
-                : "background:rgba(100,116,139,0.18); color:#94a3b8; border:1px solid rgba(100,116,139,0.35);";
+              const badgeClass = state.configured ? "badge-pass" : "badge-muted";
               const isSaving = savingProviderId === card.id;
               const isRemoving = removingProviderId === card.id;
               const isTesting = runningSmokeFor === card.id;
@@ -1110,7 +1074,7 @@ export async function render(container) {
                   <div>
                     <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
                       <h3 style="margin:0; font-size:1rem;">${escapeHtml(card.name)}</h3>
-                      <span class="badge" style="${badgeStyle}">
+                      <span class="badge ${badgeClass}">
                         ${state.configured ? "Configured" : "Not Configured"}
                       </span>
                     </div>
@@ -1247,7 +1211,7 @@ export async function render(container) {
     if (calquesLoading && !calquesLoaded) {
       return `<div class="card">Loading Anti-Calque dictionary...</div>`;
     }
-    const activeLangMeta = CALQUE_LANGS.find((l) => l.id === activeCalqueLang) || CALQUE_LANGS[0];
+    const activeLangMeta = getActiveCalqueLangMeta();
     return `
         <!-- Anti-Calque Dictionary Editor -->
         <div class="card">
@@ -1257,8 +1221,8 @@ export async function render(container) {
               <span id="calque-count" style="font-size:0.82rem; color:var(--text-muted, #94a3b8);"></span>
               <span
                 id="calque-dirty-badge"
-                class="badge"
-                style="display:${calqueDirty ? "inline-flex" : "none"}; background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.4);"
+                class="badge badge-warn"
+                style="display:${calqueDirty ? "inline-flex" : "none"};"
               >
                 Unsaved changes
               </span>
@@ -1273,6 +1237,8 @@ export async function render(container) {
               (lang) => `
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected="${activeCalqueLang === lang.id ? "true" : "false"}"
                   class="tab-btn ${activeCalqueLang === lang.id ? "active" : ""}"
                   data-calque-lang="${lang.id}"
                 >
@@ -1291,11 +1257,11 @@ export async function render(container) {
                 class="input"
                 type="text"
                 value="${escapeHtml(calqueSearch)}"
-                placeholder="Filter by source idiom or English guidance..."
+                placeholder="Filter by ${escapeHtml(activeLangMeta.sourceTermLabel)} or English guidance..."
               />
             </div>
             <div>
-              <label for="calque-new-idiom" style="font-size:0.8rem;">Source Idiom / Term (${escapeHtml(activeCalqueLang.toUpperCase())})</label>
+              <label for="calque-new-idiom" style="font-size:0.8rem;">${escapeHtml(activeLangMeta.shortName)} Idiom / Term (${escapeHtml(activeCalqueLang.toUpperCase())})</label>
               <input
                 id="calque-new-idiom"
                 class="input"
@@ -1323,7 +1289,7 @@ export async function render(container) {
             <table>
               <thead>
                 <tr>
-                  <th>Source Idiom / Term</th>
+                  <th>${escapeHtml(activeLangMeta.shortName)} Idiom / Term</th>
                   <th>Natural English Guidance</th>
                   <th style="text-align:right;">Action</th>
                 </tr>
@@ -1343,7 +1309,7 @@ export async function render(container) {
         : activeSettingsTab === "system"
         ? systemLoading && !systemLoaded
           ? `<div class="card">Loading Security &amp; System diagnostics...</div>`
-          : renderAuthSection()
+          : `${renderAuthSection()}${renderV6SystemSection()}`
         : renderAiSection();
 
     container.innerHTML = `
@@ -1358,9 +1324,9 @@ export async function render(container) {
             </div>
           </div>
           <div class="tabs" role="tablist" aria-label="Settings Sections" style="margin-top:0.85rem; display:flex; gap:0.45rem; flex-wrap:wrap;">
-            <button type="button" role="tab" class="tab-btn ${activeSettingsTab === "ai" ? "active" : ""}" data-settings-tab="ai">AI &amp; Defaults</button>
-            <button type="button" role="tab" class="tab-btn ${activeSettingsTab === "calques" ? "active" : ""}" data-settings-tab="calques">Anti-Calques</button>
-            <button type="button" role="tab" class="tab-btn ${activeSettingsTab === "system" ? "active" : ""}" data-settings-tab="system">Security &amp; System</button>
+            <button type="button" role="tab" aria-selected="${activeSettingsTab === "ai" ? "true" : "false"}" class="tab-btn ${activeSettingsTab === "ai" ? "active" : ""}" data-settings-tab="ai">AI &amp; Defaults</button>
+            <button type="button" role="tab" aria-selected="${activeSettingsTab === "calques" ? "true" : "false"}" class="tab-btn ${activeSettingsTab === "calques" ? "active" : ""}" data-settings-tab="calques">Anti-Calques</button>
+            <button type="button" role="tab" aria-selected="${activeSettingsTab === "system" ? "true" : "false"}" class="tab-btn ${activeSettingsTab === "system" ? "active" : ""}" data-settings-tab="system">Security &amp; System</button>
           </div>
         </div>
 
@@ -1485,8 +1451,9 @@ export async function render(container) {
     const addRule = () => {
       const k = newIdiom.trim();
       const v = newGuidance.trim();
+      const activeLangMeta = getActiveCalqueLangMeta();
       if (!k || !v) {
-        showToast("Enter both a Chinese idiom and English guidance.", "warning");
+        showToast(`Enter both a ${activeLangMeta.sourceTermLabel} and English guidance.`, "warning");
         return;
       }
       const existing = calqueEntries.find((item) => item.key.trim() === k);
@@ -1519,9 +1486,34 @@ export async function render(container) {
     container.querySelectorAll("[data-calque-lang]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const lang = btn.getAttribute("data-calque-lang");
-        if (lang && lang !== activeCalqueLang) {
+        if (!lang || lang === activeCalqueLang) return;
+        if (!calqueDirty) {
           loadCalquesForLang(lang);
+          return;
         }
+        const currentMeta = getActiveCalqueLangMeta();
+        const targetMeta = CALQUE_LANGS.find((l) => l.id === lang);
+        showModal({
+          title: "Discard Unsaved Calque Changes?",
+          bodyHtml: `
+            <div style="display:flex; flex-direction:column; gap:12px;">
+              <p style="margin:0; font-size:0.9rem;">
+                You have unsaved edits in the <strong>${escapeHtml(currentMeta.label)}</strong> anti-calque dictionary.
+                Switch to <strong>${escapeHtml(targetMeta?.label || lang.toUpperCase())}</strong> and discard those edits?
+              </p>
+              <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+                <button type="button" class="btn btn-secondary btn-sm" data-modal-close="1">Keep Editing</button>
+                <button type="button" class="btn btn-danger btn-sm" id="calque-discard-confirm-btn">Discard &amp; Switch</button>
+              </div>
+            </div>
+          `,
+          onMount: (modalEl) => {
+            modalEl.querySelector("#calque-discard-confirm-btn")?.addEventListener("click", () => {
+              closeModal();
+              loadCalquesForLang(lang);
+            });
+          },
+        });
       });
     });
 
@@ -1560,8 +1552,7 @@ export async function render(container) {
       authBusy = true;
       renderView();
       try {
-        const apiMod = await import("../api.js");
-        await apiMod.apiPut("/api/auth/config", { auth_enabled: checked });
+        await apiPut("/api/auth/config", { auth_enabled: checked });
         await reloadAuthState();
         showToast(`Authentication ${checked ? "enabled" : "disabled"}.`, "success");
       } catch (err) {
@@ -1588,18 +1579,44 @@ export async function render(container) {
     });
 
     container.querySelectorAll(".auth-delete-user").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const uname = btn.getAttribute("data-username");
-        if (!uname) return;
-        try {
-          const apiMod = await import("../api.js");
-          await apiMod.apiDelete(`/api/auth/users/${encodeURIComponent(uname)}`);
-          await reloadAuthState();
-          showToast(`Deleted user ${uname}.`, "success");
-          renderView();
-        } catch (err) {
-          showToast(`Delete failed: ${err?.message || err}`, "error");
-        }
+        if (!uname || authBusy) return;
+        showModal({
+          title: "Delete User Account?",
+          bodyHtml: `
+            <div style="display:flex; flex-direction:column; gap:12px;">
+              <p style="margin:0; font-size:0.9rem;">
+                Permanently delete user <strong class="font-mono">${escapeHtml(uname)}</strong> and revoke their active sessions and API tokens?
+              </p>
+              <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+                <button type="button" class="btn btn-secondary btn-sm" data-modal-close="1">Cancel</button>
+                <button type="button" class="btn btn-danger btn-sm" id="settings-confirm-del-user">Delete User</button>
+              </div>
+            </div>
+          `,
+          onMount: (modalEl) => {
+            const confirmBtn = modalEl.querySelector("#settings-confirm-del-user");
+            confirmBtn?.addEventListener("click", async () => {
+              confirmBtn.disabled = true;
+              confirmBtn.textContent = "Deleting...";
+              authBusy = true;
+              try {
+                await apiDelete(`/api/auth/users/${encodeURIComponent(uname)}`);
+                closeModal();
+                await reloadAuthState();
+                showToast(`Deleted user ${uname}.`, "success");
+              } catch (err) {
+                showToast(`Delete failed: ${err?.message || err}`, "error");
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = "Delete User";
+              } finally {
+                authBusy = false;
+                if (!aborted) renderView();
+              }
+            });
+          },
+        });
       });
     });
 
@@ -1638,22 +1655,44 @@ export async function render(container) {
     });
 
     container.querySelectorAll(".ws-delete-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const wsId = btn.getAttribute("data-ws-id");
-        if (!wsId) return;
-        authBusy = true;
-        renderView();
-        try {
-          const apiMod = await import("../api.js");
-          await apiMod.apiDelete(`/api/workspaces/${encodeURIComponent(wsId)}`);
-          await reloadAuthState();
-          showToast(`Deleted workspace "${wsId}" (reassigned to default).`, "success");
-        } catch (err) {
-          showToast(`Workspace delete failed: ${err?.message || err}`, "error");
-        } finally {
-          authBusy = false;
-          renderView();
-        }
+        if (!wsId || authBusy) return;
+        showModal({
+          title: "Delete Workspace?",
+          bodyHtml: `
+            <div style="display:flex; flex-direction:column; gap:12px;">
+              <p style="margin:0; font-size:0.9rem;">
+                Delete workspace <strong class="font-mono">${escapeHtml(wsId)}</strong>? Books and users assigned to it will be moved to <code>default</code>.
+              </p>
+              <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+                <button type="button" class="btn btn-secondary btn-sm" data-modal-close="1">Cancel</button>
+                <button type="button" class="btn btn-danger btn-sm" id="settings-confirm-del-ws">Delete Workspace</button>
+              </div>
+            </div>
+          `,
+          onMount: (modalEl) => {
+            const confirmBtn = modalEl.querySelector("#settings-confirm-del-ws");
+            confirmBtn?.addEventListener("click", async () => {
+              confirmBtn.disabled = true;
+              confirmBtn.textContent = "Deleting...";
+              authBusy = true;
+              try {
+                await apiDelete(`/api/workspaces/${encodeURIComponent(wsId)}`);
+                closeModal();
+                await reloadAuthState();
+                showToast(`Deleted workspace "${wsId}" (reassigned to default).`, "success");
+              } catch (err) {
+                showToast(`Workspace delete failed: ${err?.message || err}`, "error");
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = "Delete Workspace";
+              } finally {
+                authBusy = false;
+                if (!aborted) renderView();
+              }
+            });
+          },
+        });
       });
     });
 
@@ -1855,54 +1894,6 @@ export async function render(container) {
         }
       }
     });
-
-    container.querySelector("#v6-offline-probe-btn")?.addEventListener("click", async () => {
-      offlineBusy = true;
-      renderView();
-      try {
-        const [offRes, qRes] = await Promise.allSettled([
-          apiGet("/api/offline/status?probe=1"),
-          apiGet("/api/offline/queue"),
-        ]);
-        if (aborted) return;
-        offlineStatus = settleResult(offRes);
-        offlineQueue = settleResult(qRes);
-        showToast("Re-probed local LLM endpoints and offline readiness.", "success");
-      } catch (err) {
-        if (!aborted) showToast(`Probe failed: ${err?.message || err}`, "error");
-      } finally {
-        if (!aborted) {
-          offlineBusy = false;
-          renderView();
-        }
-      }
-    });
-
-    container.querySelector("#v6-offline-flush-btn")?.addEventListener("click", async () => {
-      offlineBusy = true;
-      renderView();
-      try {
-        const flushRes = await apiPost("/api/offline/queue/flush", {});
-        if (aborted) return;
-        const [offRes, qRes] = await Promise.allSettled([
-          apiGet("/api/offline/status?probe=0"),
-          apiGet("/api/offline/queue"),
-        ]);
-        if (aborted) return;
-        offlineStatus = settleResult(offRes);
-        offlineQueue = settleResult(qRes);
-        const dispatched = flushRes?.dispatched ?? 0;
-        const failed = flushRes?.failed ?? 0;
-        showToast(`Flushed offline queue: ${dispatched} dispatched, ${failed} failed.`, failed > 0 ? "warning" : "success");
-      } catch (err) {
-        if (!aborted) showToast(`Queue flush failed: ${err?.message || err}`, "error");
-      } finally {
-        if (!aborted) {
-          offlineBusy = false;
-          renderView();
-        }
-      }
-    });
   }
 
   container.innerHTML = `<div class="card">Loading settings...</div>`;
@@ -1922,7 +1913,7 @@ export async function render(container) {
       container.innerHTML = `
         <div class="card">
           <h2>Settings</h2>
-          <p style="color:#f87171;">Failed to load settings: ${escapeHtml(err?.message || err)}</p>
+          <p style="color:var(--accent-err, var(--status-fail));">Failed to load settings: ${escapeHtml(err?.message || err)}</p>
         </div>
       `;
     }

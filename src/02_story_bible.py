@@ -216,13 +216,55 @@ def resolve_chapters_source_lang(
     return lang_profiles.detect_source_language(sample)
 
 
-def build_system_instruction(source_lang: str = "zh") -> str:
+def _target_lang_prompt_suffix(target_lang: str = "en", *, mode: str = "extract") -> str:
+    """Return explicit target-language guidance when building a non-English Story Bible."""
+    resolved = lang_profiles.normalize_target_lang(target_lang)
+    if resolved == "en":
+        return ""
+    t_prof = lang_profiles.get_target_language_profile(resolved)
+    if mode == "recap":
+        return (
+            f"\n\n[TARGET LANGUAGE OVERRIDE: {t_prof.name} ({t_prof.native_name})]\n"
+            f"Write every chapter recap strictly in natural {t_prof.name} ({t_prof.native_name}), NOT English. "
+            f"Use the canonical {t_prof.name} character names from the locked Story Bible.\n"
+            f"Target style guidance: {t_prof.style_guidance}"
+        )
+    if mode == "collision":
+        return (
+            f"\n\n[TARGET LANGUAGE OVERRIDE: {t_prof.name} ({t_prof.native_name})]\n"
+            f"All `en` and `new_en` values in this Story Bible represent canonical {t_prof.name} ({t_prof.native_name}) "
+            f"renderings (the JSON key remains `en` for schema compatibility). Produce every `new_en` in natural "
+            f"{t_prof.name}, ensuring every distinct source term has a unique case-insensitive {t_prof.name} rendering.\n"
+            f"Target style guidance: {t_prof.style_guidance}"
+        )
+    if mode == "lint":
+        return (
+            f"\n\n[TARGET LANGUAGE OVERRIDE: {t_prof.name} ({t_prof.native_name})]\n"
+            f"All `en` and `new_en` values in this Story Bible represent canonical {t_prof.name} ({t_prof.native_name}) "
+            f"renderings (the JSON key remains `en` for schema compatibility). Keep every refined term natural and "
+            f"idiomatic in {t_prof.name}.\n"
+            f"Target style guidance: {t_prof.style_guidance}"
+        )
+    return (
+        f"\n\n[TARGET LANGUAGE OVERRIDE: {t_prof.name} ({t_prof.native_name})]\n"
+        f"Produce ALL canonical target renderings stored in the JSON `en` field (for characters, hierarchy tiers, "
+        f"and lore_entries), as well as `naming_rules`, `address_notes`, `usage_note`, and `chapter_recaps`, "
+        f"strictly in natural {t_prof.name} ({t_prof.native_name}) rather than English (the JSON key remains `en` "
+        f"purely for schema compatibility).\n"
+        f"- Every distinct source term across hierarchies and lore_entries MUST receive a unique case-insensitive "
+        f"{t_prof.name} rendering.\n"
+        f"- Target style guidance: {t_prof.style_guidance}"
+    )
+
+
+def build_system_instruction(source_lang: str = "zh", target_lang: str = "en") -> str:
     """Build Pass 1 Story Bible extraction system instruction for the active language."""
     profile = lang_profiles.get_language_profile(source_lang)
+    suffix = _target_lang_prompt_suffix(target_lang, mode="extract")
     if profile.code == "zh":
-        return SYSTEM_INSTRUCTION
+        return SYSTEM_INSTRUCTION + suffix
     if profile.code == "en":
-        return (
+        base = (
             "You are a senior English web novel developmental and continuity editor auditing an existing English translation or rough machine translation (MTL).\n\n"
             "Read the provided English novel chapters carefully and build a unified, publication-ready Story Bible to normalize drifting spellings and terminology:\n\n"
             "First, identify this specific novel's:\n"
@@ -243,12 +285,13 @@ def build_system_instruction(source_lang: str = "zh") -> str:
             "- Every distinct entity across hierarchies and lore_entries MUST receive a distinct canonical English rendering (`en`, case-insensitive). Unify drifted/MTL variants of the same entity onto one canonical `en` name.\n"
             "- Do not skip any chapter index in chapter_recaps."
         )
+        return base + suffix
     generic_ex = (
         "`力`, `世界`, `魔力` vs `魔力覚醒`, `SSSランクスキル`"
         if profile.code == "ja"
         else "`힘`, `세계`, `마력` vs `S급 마력 각성`, `SSS급 특성`"
     )
-    return (
+    base = (
         f"You are a senior {profile.name}-to-English web novel localization editor.\n\n"
         f"Read the provided {profile.name} novel chapters carefully and build a genre-agnostic, localization-ready Story Bible:\n\n"
         "First, identify this specific novel's:\n"
@@ -268,15 +311,17 @@ def build_system_instruction(source_lang: str = "zh") -> str:
         f"- Every distinct {profile.name} term across hierarchies and lore_entries MUST receive a distinct English translation (case-insensitive). Never reuse the exact same English term for two different {profile.name} terms.\n"
         "- Do not skip any chapter index in chapter_recaps."
     )
+    return base + suffix
 
 
-def build_delta_system_instruction(source_lang: str = "zh") -> str:
+def build_delta_system_instruction(source_lang: str = "zh", target_lang: str = "en") -> str:
     """Build Pass 1 rolling delta extraction system instruction for the active language."""
     profile = lang_profiles.get_language_profile(source_lang)
+    suffix = _target_lang_prompt_suffix(target_lang, mode="extract")
     if profile.code == "zh":
-        return DELTA_SYSTEM_INSTRUCTION
+        return DELTA_SYSTEM_INSTRUCTION + suffix
     if profile.code == "en":
-        return (
+        base = (
             "You are a senior English web novel developmental and continuity editor extending an existing Story Bible for the next batch of rough/translated chapters.\n\n"
             "You will be given:\n"
             "(a) The locked Story Bible context (note: `zh` holds the raw/variant spelling and `en` holds the canonical polished rendering):\n"
@@ -302,12 +347,13 @@ def build_delta_system_instruction(source_lang: str = "zh") -> str:
             "5. Critical consistency rule: Every newly added term across new_hierarchies and new_lore_entries MUST receive a distinct canonical English rendering (case-insensitive) that does not collide with any already-locked English term or other new term.\n"
             "6. Do not skip any chapter index from the current batch in chapter_recaps."
         )
+        return base + suffix
     generic_ex = (
         "`力`, `世界`, `魔力` vs `魔力覚醒`"
         if profile.code == "ja"
         else "`힘`, `세계`, `마력` vs `S급 마력 각성`"
     )
-    return (
+    base = (
         f"You are a senior {profile.name}-to-English web novel localization editor extending an existing Story Bible for the next batch of chapters.\n\n"
         "You will be given:\n"
         "(a) The locked Story Bible context (note: `zh` holds the source-language term):\n"
@@ -332,15 +378,17 @@ def build_delta_system_instruction(source_lang: str = "zh") -> str:
         f"5. Critical consistency rule: Every newly added {profile.name} term across new_hierarchies and new_lore_entries MUST receive a distinct English translation (case-insensitive) that does not collide with any already-locked English term or other new term.\n"
         "6. Do not skip any chapter index from the current batch in chapter_recaps."
     )
+    return base + suffix
 
 
-def build_collision_instruction(source_lang: str = "zh") -> str:
+def build_collision_instruction(source_lang: str = "zh", target_lang: str = "en") -> str:
     """Build collision-resolution system instruction for the active language."""
     profile = lang_profiles.get_language_profile(source_lang)
+    suffix = _target_lang_prompt_suffix(target_lang, mode="collision")
     if profile.code == "zh":
-        return COLLISION_INSTRUCTION
+        return COLLISION_INSTRUCTION + suffix
     if profile.code == "en":
-        return (
+        base = (
             "You are a senior English web novel continuity editor resolving terminology collisions in a Story Bible.\n\n"
             "You may receive three types of collisions (where `zh` holds the raw/variant text term and `en` holds the canonical polished rendering):\n"
             "1. Distinct entities sharing the same case-insensitive canonical `en` rendering across hierarchies and lore_entries -> assign a distinct, clear `new_en` to the colliding term(s).\n"
@@ -351,7 +399,8 @@ def build_collision_instruction(source_lang: str = "zh") -> str:
             "- None of your `new_en` values collide with `existing_english_terms` unless unifying an exact same `zh` conflict.\n"
             "Only return fixes for entries that need to be changed."
         )
-    return (
+        return base + suffix
+    base = (
         f"You are a senior {profile.name}-to-English web novel localization editor resolving terminology collisions.\n\n"
         "You may receive three types of collisions (where `zh` holds the source-language term):\n"
         f"1. Distinct {profile.name} terms sharing the same case-insensitive English translation across hierarchies and lore_entries -> assign a distinct, natural, lore-accurate `new_en` to the colliding term(s).\n"
@@ -362,15 +411,17 @@ def build_collision_instruction(source_lang: str = "zh") -> str:
         "- None of your `new_en` values collide with `existing_english_terms` unless unifying an exact same `zh` conflict.\n"
         "Only return fixes for entries that need to be changed."
     )
+    return base + suffix
 
 
-def build_lint_system_instruction(source_lang: str = "zh") -> str:
+def build_lint_system_instruction(source_lang: str = "zh", target_lang: str = "en") -> str:
     """Build Pass 1.5 Story Bible linter instruction for the active language."""
     profile = lang_profiles.get_language_profile(source_lang)
+    suffix = _target_lang_prompt_suffix(target_lang, mode="lint")
     if profile.code == "zh":
-        return LINT_SYSTEM_INSTRUCTION
+        return LINT_SYSTEM_INSTRUCTION + suffix
     if profile.code == "en":
-        return (
+        base = (
             "You are a senior English web novel continuity editor performing a conservative Story Bible quality lint pass.\n\n"
             "You will receive ONLY the high-risk slice of the Story Bible (where `zh` holds the raw/variant source spelling and `en` holds the canonical polished term):\n"
             "- `lore_entries` with short raw keys or long 3+ word `en` phrases\n"
@@ -385,7 +436,8 @@ def build_lint_system_instruction(source_lang: str = "zh") -> str:
             "d) Clean base character `en` names in `refine_characters`: forbid relational descriptors and unprompted honorific prefixes when the base entry is just a personal name.\n\n"
             "Never introduce a canonical `en` term that already exists for a different entity."
         )
-    return (
+        return base + suffix
+    base = (
         f"You are a senior {profile.name}-to-English web novel localization editor performing a conservative Story Bible quality lint pass.\n\n"
         "You will receive ONLY the high-risk slice of the Story Bible (note: `zh` holds the source-language term):\n"
         "- `lore_entries` with `len(zh) <= 2` or `len(en.split()) >= 3`\n"
@@ -400,42 +452,49 @@ def build_lint_system_instruction(source_lang: str = "zh") -> str:
         "d) Clean base character `en` names in `refine_characters`: forbid relational descriptors and unprompted honorific prefixes when `zh` is just the personal name; prefer natural English title order when a title IS part of `zh`.\n\n"
         f"Never introduce an English term that already exists for a different {profile.name} term."
     )
+    return base + suffix
 
 
-def build_recap_backfill_instruction(source_lang: str = "zh") -> str:
+def build_recap_backfill_instruction(source_lang: str = "zh", target_lang: str = "en") -> str:
     """Build recap backfill instruction for the active language."""
     profile = lang_profiles.get_language_profile(source_lang)
+    suffix = _target_lang_prompt_suffix(target_lang, mode="recap")
     if profile.code == "zh":
-        return RECAP_BACKFILL_INSTRUCTION
+        return RECAP_BACKFILL_INSTRUCTION + suffix
     if profile.code == "en":
-        return (
+        base = (
             "You are a senior English web novel developmental editor.\n\n"
             "For EVERY chapter index provided in the input, write a concise 2-sentence English recap focusing on who is present and the exact ending state.\n"
             "Use any locked canonical character names provided so character references stay consistent. Do not skip any chapter index."
         )
-    return (
+        return base + suffix
+    base = (
         f"You are a senior {profile.name}-to-English web novel localization editor.\n\n"
         "For EVERY chapter index provided in the input, write a concise 2-sentence English recap focusing on who is present and the exact ending state.\n"
         "Use any locked character English names provided so character references stay consistent. Do not skip any chapter index."
     )
+    return base + suffix
 
 
-def build_single_recap_instruction(source_lang: str = "zh") -> str:
+def build_single_recap_instruction(source_lang: str = "zh", target_lang: str = "en") -> str:
     """Build single-chapter recap instruction for the active language."""
     profile = lang_profiles.get_language_profile(source_lang)
+    suffix = _target_lang_prompt_suffix(target_lang, mode="recap")
     if profile.code == "zh":
-        return SINGLE_RECAP_INSTRUCTION
+        return SINGLE_RECAP_INSTRUCTION + suffix
     if profile.code == "en":
-        return (
+        base = (
             "You are a senior English web novel developmental editor.\n\n"
             "Write a concise 2-sentence English recap of the provided chapter, focusing on who is present and the exact ending state.\n"
             "Output ONLY the 2-sentence English recap text with no headings, bullets, or commentary."
         )
-    return (
+        return base + suffix
+    base = (
         f"You are a senior {profile.name}-to-English web novel localization editor.\n\n"
         f"Write a concise 2-sentence English recap of the provided {profile.name} novel chapter, focusing on who is present and the exact ending state.\n"
         "Output ONLY the 2-sentence English recap text with no headings, bullets, or commentary."
     )
+    return base + suffix
 
 
 class WorldProfile(BaseModel):
@@ -561,13 +620,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=list(llm_client.PROVIDERS),
         default="gemini",
-        help='LLM provider backend: "gemini" (default), "deepseek", "local", "anthropic", or "openrouter".',
+        help='LLM provider backend: "gemini" (default), "deepseek", "local", "anthropic", "openrouter", or "openai".',
     )
     parser.add_argument(
         "--base-url",
         type=str,
         default=None,
-        help="Optional API base URL override for deepseek/local/anthropic/openrouter providers.",
+        help="Optional API base URL override for deepseek/local/anthropic/openrouter/openai providers.",
     )
     parser.add_argument(
         "--batch-size",
@@ -633,6 +692,13 @@ def build_parser() -> argparse.ArgumentParser:
         help='Source novel language: "auto" (default) or any supported source code.',
     )
     parser.add_argument(
+        "--target-lang",
+        type=lang_profiles.normalize_target_lang,
+        choices=list(lang_profiles.SUPPORTED_TARGET_LANGS),
+        default="en",
+        help='Target translation language for canonical Story Bible renderings (default: "en").',
+    )
+    parser.add_argument(
         "--glossary-pack",
         type=str,
         default=None,
@@ -647,16 +713,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _extract_tokens(response: types.GenerateContentResponse) -> tuple[int, int, int]:
-    """Extract (input, output, thought) token counts from a Gemini response."""
-    usage = response.usage_metadata
-    if usage is None:
-        return 0, 0, 0
-    return (
-        usage.prompt_token_count or 0,
-        usage.candidates_token_count or 0,
-        usage.thoughts_token_count or 0,
-    )
+def _extract_tokens(response: types.GenerateContentResponse) -> tuple[int, ...]:
+    """Extract (input, output, thought[, cached_input]) token counts from a Gemini response."""
+    usage = llm_client.extract_gemini_usage(response)
+    if usage["cached_input"] > 0:
+        return (usage["input"], usage["output"], usage["thought"], usage["cached_input"])
+    return (usage["input"], usage["output"], usage["thought"])
 
 
 def _format_chapters_prompt(chapters: list[dict]) -> str:
@@ -703,18 +765,25 @@ def _create_gemini_client(service_tier: str = "standard") -> genai.Client:
 
 
 def _is_retryable_gemini_error(exc: Exception) -> bool:
-    """Return True for transient 429/503 (sheddable Flex capacity) or network/timeout errors."""
+    """Return True for transient 429/500/502/503/504 (sheddable Flex capacity) or network/timeout errors."""
+    retry_codes = (429, 500, 502, 503, 504)
     if isinstance(exc, genai_errors.APIError):
         code = getattr(exc, "code", None)
         status = str(getattr(exc, "status", "") or "").upper()
         msg = str(exc).upper()
-        if code in (429, 503):
+        if code in retry_codes:
             return True
-        if "429" in msg or "503" in msg or "RESOURCE_EXHAUSTED" in status or "UNAVAILABLE" in status:
+        if (
+            any(str(c) in msg for c in retry_codes)
+            or "RESOURCE_EXHAUSTED" in status
+            or "UNAVAILABLE" in status
+            or "INTERNAL" in status
+            or "DEADLINE_EXCEEDED" in status
+        ):
             return True
         return False
     status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    if status_code in (429, 503):
+    if status_code in retry_codes:
         return True
     return isinstance(exc, (TimeoutError, ConnectionError, OSError))
 
@@ -963,12 +1032,19 @@ def chunk_chapters(
     return [chapters[i : i + batch_size] for i in range(0, len(chapters), batch_size)]
 
 
-def save_story_bible(bible: StoryBible, out_path: Path) -> None:
+def save_story_bible(
+    bible: StoryBible,
+    out_path: Path,
+    *,
+    target_lang: str = "en",
+) -> None:
     """Atomically write the Story Bible JSON checkpoint to disk."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    payload = bible.model_dump()
+    payload["target_lang"] = lang_profiles.normalize_target_lang(target_lang)
     with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(bible.model_dump(), ensure_ascii=False, indent=2) + "\n")
+        fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     os.replace(tmp_path, out_path)
 
 
@@ -1047,8 +1123,16 @@ def _format_delta_prompt(bible: StoryBible, batch_chapters: list[dict]) -> str:
     return "\n".join(parts)
 
 
-def _usage_to_tuple(usage: dict[str, int]) -> tuple[int, int, int]:
-    """Convert llm_client usage dict to (input, output, thought) tuple."""
+def _usage_to_tuple(usage: dict[str, int]) -> tuple[int, ...]:
+    """Convert llm_client usage dict to (input, output, thought[, cached_input]) tuple."""
+    cached = int(usage.get("cached_input", 0))
+    if cached > 0:
+        return (
+            int(usage.get("input", 0)),
+            int(usage.get("output", 0)),
+            int(usage.get("thought", 0)),
+            cached,
+        )
     return (
         int(usage.get("input", 0)),
         int(usage.get("output", 0)),
@@ -1077,9 +1161,10 @@ def extract_story_bible(
     service_tier: str = "standard",
     source_lang: str = "zh",
     seed_glossary_prompt: str = "",
-) -> tuple[StoryBible, tuple[int, int, int]]:
+    target_lang: str = "en",
+) -> tuple[StoryBible, tuple[int, ...]]:
     """Run Pass 1 Story Bible extraction with ThinkingLevel.HIGH (or provider thinking)."""
-    sys_inst = build_system_instruction(source_lang) + _parallel_recap_note(skip_recaps)
+    sys_inst = build_system_instruction(source_lang, target_lang) + _parallel_recap_note(skip_recaps)
     prompt = _format_chapters_prompt(chapters)
     if seed_glossary_prompt and seed_glossary_prompt.strip():
         prompt = f"{seed_glossary_prompt.strip()}\n\n{prompt}"
@@ -1105,7 +1190,7 @@ def extract_story_bible(
             system_instruction=sys_inst,
             prompt=prompt,
             schema_cls=StoryBible,
-            enable_thinking=(provider != "openrouter"),
+            enable_thinking=(provider not in ("openrouter", "openai")),
         )
         return bible, _usage_to_tuple(usage)
 
@@ -1147,9 +1232,10 @@ def extract_story_bible_delta(
     skip_recaps: bool = False,
     service_tier: str = "standard",
     source_lang: str = "zh",
-) -> tuple[StoryBibleDelta, tuple[int, int, int]]:
+    target_lang: str = "en",
+) -> tuple[StoryBibleDelta, tuple[int, ...]]:
     """Run Pass 1 delta extraction for subsequent batches with configurable thinking level."""
-    sys_inst = build_delta_system_instruction(source_lang) + _parallel_recap_note(skip_recaps)
+    sys_inst = build_delta_system_instruction(source_lang, target_lang) + _parallel_recap_note(skip_recaps)
     prompt = _format_delta_prompt(bible, batch_chapters)
 
     if provider == "anthropic":
@@ -1168,7 +1254,7 @@ def extract_story_bible_delta(
         oai_client = llm_client.get_openai_client(provider, base_url=base_url)
         enable_thinking = (
             False
-            if provider == "openrouter"
+            if provider in ("openrouter", "openai")
             else (True if provider == "local" else (thinking_level == types.ThinkingLevel.HIGH))
         )
         delta, usage = llm_client.call_openai_json(
@@ -1341,9 +1427,10 @@ def resolve_collisions(
     base_url: str | None = None,
     service_tier: str = "standard",
     source_lang: str = "zh",
-) -> tuple[int, int, tuple[int, int, int]]:
+    target_lang: str = "en",
+) -> tuple[int, int, tuple[int, ...]]:
     """Run one targeted cleanup call to disambiguate colliding English terms."""
-    sys_inst = build_collision_instruction(source_lang)
+    sys_inst = build_collision_instruction(source_lang, target_lang)
     existing_en = sorted(
         {
             item["en"]
@@ -1669,9 +1756,10 @@ def lint_story_bible(
     base_url: str | None = None,
     service_tier: str = "standard",
     source_lang: str = "zh",
-) -> tuple[dict[str, int], tuple[int, int, int]]:
+    target_lang: str = "en",
+) -> tuple[dict[str, int], tuple[int, ...]]:
     """Run Pass 1.5 automated linter on the high-risk slice."""
-    sys_inst = build_lint_system_instruction(source_lang)
+    sys_inst = build_lint_system_instruction(source_lang, target_lang)
     payload, allowed_lore_zh, allowed_short_aliases, allowed_char_zh = _extract_lint_slice(
         bible
     )
@@ -1766,9 +1854,10 @@ def backfill_missing_recaps(
     base_url: str | None = None,
     service_tier: str = "standard",
     source_lang: str = "zh",
-) -> tuple[list[ChapterRecap], tuple[int, int, int]]:
+    target_lang: str = "en",
+) -> tuple[list[ChapterRecap], tuple[int, ...]]:
     """Run a lightweight call to backfill missing chapter recaps."""
-    sys_inst = build_recap_backfill_instruction(source_lang)
+    sys_inst = build_recap_backfill_instruction(source_lang, target_lang)
     batch_blob = "\n".join(f"{ch['title']}\n{ch['text']}" for ch in missing_chapters)
     matched_chars = [
         f"{c.zh.strip()}={c.en.strip()}"
@@ -1876,11 +1965,12 @@ def _generate_single_chapter_recap(
     base_url: str | None,
     service_tier: str = "standard",
     source_lang: str = "zh",
-) -> tuple[int, str, tuple[int, int, int]]:
+    target_lang: str = "en",
+) -> tuple[int, str, tuple[int, ...]]:
     """Generate a 2-sentence non-thinking recap for one chapter."""
     idx = int(chapter["index"])
     prompt = f"=== CHAPTER {idx}: {chapter['title']} ===\n{chapter['text']}"
-    sys_inst = build_single_recap_instruction(source_lang)
+    sys_inst = build_single_recap_instruction(source_lang, target_lang)
 
     if provider == "anthropic":
         ant_client = llm_client.get_anthropic_client(base_url=base_url)
@@ -1934,7 +2024,8 @@ def generate_parallel_recaps(
     max_workers: int = 6,
     service_tier: str = "standard",
     source_lang: str = "zh",
-) -> tuple[dict[int, str], tuple[int, int, int]]:
+    target_lang: str = "en",
+) -> tuple[dict[int, str], tuple[int, ...]]:
     """Run a fast concurrent non-thinking recap pass and checkpoint results."""
     recaps = dict(existing_recaps)
     missing = [ch for ch in chapters if int(ch["index"]) not in recaps]
@@ -1948,6 +2039,7 @@ def generate_parallel_recaps(
     in_tok = 0
     out_tok = 0
     thought_tok = 0
+    cached_tok = 0
     with ThreadPoolExecutor(max_workers=min(max_workers, len(missing))) as executor:
         futures = [
             executor.submit(
@@ -1958,17 +2050,21 @@ def generate_parallel_recaps(
                 base_url,
                 service_tier,
                 source_lang,
+                target_lang,
             )
             for ch in missing
         ]
         for future in as_completed(futures):
-            idx, text, (c_in, c_out, c_thought) = future.result()
+            idx, text, toks = future.result()
             recaps[idx] = text
-            in_tok += c_in
-            out_tok += c_out
-            thought_tok += c_thought
+            in_tok += int(toks[0]) if len(toks) > 0 else 0
+            out_tok += int(toks[1]) if len(toks) > 1 else 0
+            thought_tok += int(toks[2]) if len(toks) > 2 else 0
+            cached_tok += int(toks[3]) if len(toks) > 3 else 0
             _save_recaps_cache(recaps, cache_path)
 
+    if cached_tok > 0:
+        return recaps, (in_tok, out_tok, thought_tok, cached_tok)
     return recaps, (in_tok, out_tok, thought_tok)
 
 
@@ -1980,13 +2076,17 @@ def _compute_pass1_cost_usd(
     provider: str = "gemini",
     model: str | None = None,
     service_tier: str = "standard",
+    cached_tok: int = 0,
 ) -> float:
-    """Estimate Pass 1 USD cost using provider rates and Gemini Flex 50% discount."""
+    """Estimate Pass 1 USD cost using provider rates, cached discounts, and Gemini Flex 50% discount."""
     if provider == "local":
         return 0.0
+    c_in = min(max(0, int(in_tok)), max(0, int(cached_tok)))
+    u_in = max(0, int(in_tok) - c_in)
     if provider == "deepseek":
         return round(
-            (in_tok / 1_000_000) * llm_client.DEEPSEEK_INPUT_COST_PER_M
+            (u_in / 1_000_000) * llm_client.DEEPSEEK_INPUT_COST_PER_M
+            + (c_in / 1_000_000) * llm_client.DEEPSEEK_CACHED_INPUT_COST_PER_M
             + ((out_tok + thought_tok) / 1_000_000) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M,
             6,
         )
@@ -1994,14 +2094,33 @@ def _compute_pass1_cost_usd(
         return round(
             llm_client.estimate_openrouter_cost(
                 model,
-                {"input": in_tok, "output": out_tok, "thought": thought_tok},
+                {
+                    "input": in_tok,
+                    "output": out_tok,
+                    "thought": thought_tok,
+                    "cached_input": c_in,
+                },
+            ),
+            6,
+        )
+    if provider == "openai":
+        return round(
+            llm_client.estimate_openai_cost(
+                model,
+                {
+                    "input": in_tok,
+                    "output": out_tok,
+                    "thought": thought_tok,
+                    "cached_input": c_in,
+                },
             ),
             6,
         )
     if provider == "anthropic":
         rates = llm_client.get_anthropic_pricing(model)
         return round(
-            (in_tok / 1_000_000) * rates["input"]
+            (u_in / 1_000_000) * rates["input"]
+            + (c_in / 1_000_000) * rates["cache_read"]
             + (out_tok / 1_000_000) * rates["output"],
             6,
         )
@@ -2010,11 +2129,13 @@ def _compute_pass1_cost_usd(
         gemini_pricer = getattr(llm_client, "get_gemini_pricing", None)
         if callable(gemini_pricer):
             g_in, g_out = gemini_pricer(model)
+    cached_mult = float(getattr(llm_client, "GEMINI_CACHED_INPUT_MULTIPLIER", 0.25))
     multiplier = FLEX_DISCOUNT if service_tier == "flex" else 1.0
     return round(
         multiplier
         * (
-            (in_tok / 1_000_000) * g_in
+            (u_in / 1_000_000) * g_in
+            + (c_in / 1_000_000) * (g_in * cached_mult)
             + ((out_tok + thought_tok) / 1_000_000) * g_out
         ),
         6,
@@ -2074,9 +2195,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     source_lang = resolve_chapters_source_lang(chapters, args.source_lang)
-    lang_kw: dict[str, object] = (
-        {"source_lang": source_lang} if source_lang != "zh" else {}
+    target_lang = lang_profiles.normalize_target_lang(
+        getattr(args, "target_lang", "en")
     )
+    lang_kw: dict[str, object] = {}
+    if source_lang != "zh":
+        lang_kw["source_lang"] = source_lang
+    if target_lang != "en":
+        lang_kw["target_lang"] = target_lang
 
     combined_seed: dict | None = None
     seed_prompt = ""
@@ -2150,7 +2276,8 @@ def main(argv: list[str] | None = None) -> int:
     in_tok = 0
     out_tok = 0
     thought_tok = 0
-    tokens_by_model: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    cached_tok = 0
+    tokens_by_model: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
     ran_any_batch = False
     seed_modified = False
 
@@ -2167,16 +2294,21 @@ def main(argv: list[str] | None = None) -> int:
         ):
             seed_modified = True
 
-    def _record_tokens(model_name: str, usage_tuple: tuple[int, int, int]) -> None:
-        nonlocal in_tok, out_tok, thought_tok
-        u_in, u_out, u_thought = usage_tuple
+    def _record_tokens(model_name: str, usage_tuple: tuple[int, ...]) -> None:
+        nonlocal in_tok, out_tok, thought_tok, cached_tok
+        u_in = int(usage_tuple[0]) if len(usage_tuple) > 0 else 0
+        u_out = int(usage_tuple[1]) if len(usage_tuple) > 1 else 0
+        u_thought = int(usage_tuple[2]) if len(usage_tuple) > 2 else 0
+        u_cached = int(usage_tuple[3]) if len(usage_tuple) > 3 else 0
         in_tok += u_in
         out_tok += u_out
         thought_tok += u_thought
+        cached_tok += u_cached
         bucket = tokens_by_model[model_name]
         bucket[0] += u_in
         bucket[1] += u_out
         bucket[2] += u_thought
+        bucket[3] += u_cached
 
     precomputed_recaps: dict[int, str] = {}
     if parallel_recaps:
@@ -2382,7 +2514,7 @@ def main(argv: list[str] | None = None) -> int:
             _record_tokens(args.model, bf_tokens)
 
         ran_any_batch = True
-        save_story_bible(bible, out_path)
+        save_story_bible(bible, out_path, target_lang=target_lang)
         print(
             f"Checkpoint saved after batch {batch_num}/{len(batches)}: "
             f"{len(bible.chapter_recaps)} recaps total."
@@ -2473,7 +2605,7 @@ def main(argv: list[str] | None = None) -> int:
     if bible.model_dump() != before_sanitize:
         needs_final_save = True
     if needs_final_save:
-        save_story_bible(bible, out_path)
+        save_story_bible(bible, out_path, target_lang=target_lang)
 
     if recaps_cache_path.exists():
         all_chapter_indices = {int(ch["index"]) for ch in chapters}
@@ -2516,8 +2648,9 @@ def main(argv: list[str] | None = None) -> int:
                 provider=args.provider,
                 model=m_name,
                 service_tier=effective_service_tier,
+                cached_tok=m_cached,
             )
-            for m_name, (m_in, m_out, m_thought) in tokens_by_model.items()
+            for m_name, (m_in, m_out, m_thought, m_cached) in tokens_by_model.items()
         )
     else:
         est_cost = _compute_pass1_cost_usd(
@@ -2527,6 +2660,7 @@ def main(argv: list[str] | None = None) -> int:
             provider=args.provider,
             model=args.model,
             service_tier=effective_service_tier,
+            cached_tok=cached_tok,
         )
     tier_suffix = (
         f", service_tier={effective_service_tier}"
@@ -2535,7 +2669,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"Estimated cost: ${est_cost:.4f} USD (provider={args.provider}{tier_suffix})")
     if anchor_model is not None and tokens_by_model:
-        for m_name, (m_in, m_out, m_thought) in tokens_by_model.items():
+        for m_name, (m_in, m_out, m_thought, _m_cached) in tokens_by_model.items():
             if m_name == effective_anchor_model and m_name == args.model:
                 role = "anchor+worker"
             elif m_name == effective_anchor_model:

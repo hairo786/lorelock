@@ -2,12 +2,28 @@
 
 from __future__ import annotations
 
+import re
 import socket
 import urllib.parse
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 from xml.sax.saxutils import escape, quoteattr
+
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _clean_xml(value: Any) -> str:
+    """Strip XML 1.0 illegal control characters before XML escaping."""
+    return _XML_CTRL_RE.sub("", str(value or ""))
+
+
+def _xml_escape(value: Any) -> str:
+    return escape(_clean_xml(value))
+
+
+def _xml_quoteattr(value: Any) -> str:
+    return quoteattr(_clean_xml(value))
 
 OPDS_NAV_MIME = "application/atom+xml;profile=opds-catalog;kind=navigation"
 OPDS_ACQ_MIME = "application/atom+xml;profile=opds-catalog;kind=acquisition"
@@ -71,6 +87,16 @@ def _extract_book_fields(book: dict[str, Any]) -> dict[str, Any] | None:
     )
     author = str(meta.get("author") or book.get("author") or "Unknown").strip() or "Unknown"
     genre = str(meta.get("genre") or book.get("genre") or "Unknown").strip() or "Unknown"
+    target_lang = (
+        str(
+            meta.get("target_lang")
+            or book.get("target_lang")
+            or meta.get("language")
+            or book.get("language")
+            or "en"
+        ).strip()
+        or "en"
+    )
     updated_at = str(book.get("updated_at") or "").strip() or _utc_now_iso()
 
     custom_summary = str(
@@ -98,6 +124,7 @@ def _extract_book_fields(book: dict[str, Any]) -> dict[str, Any] | None:
         "zh_title": zh_title,
         "author": author,
         "genre": genre,
+        "target_lang": target_lang,
         "summary": summary,
         "updated_at": updated_at,
     }
@@ -215,16 +242,16 @@ def render_opds_acquisition(
         lines.extend(
             [
                 "  <entry>",
-                f"    <id>{escape('urn:lorelock:book:' + info['slug'])}</id>",
-                f"    <title>{escape(info['en_title'])}</title>",
-                f"    <updated>{escape(info['updated_at'])}</updated>",
-                f"    <author><name>{escape(info['author'])}</name></author>",
-                "    <dc:language>en</dc:language>",
-                f'    <category term={quoteattr(info["genre"])} label={quoteattr(info["genre"])}/>',
-                f'    <summary type="text">{escape(info["summary"])}</summary>',
-                f'    <link rel="http://opds-spec.org/acquisition" type={quoteattr(EPUB_MIME)} href={quoteattr(epub_href)}/>',
-                f'    <link rel="http://opds-spec.org/image" type="image/png" href={quoteattr(cover_href)}/>',
-                f'    <link rel="http://opds-spec.org/image/thumbnail" type="image/png" href={quoteattr(cover_href)}/>',
+                f"    <id>{_xml_escape('urn:lorelock:book:' + info['slug'])}</id>",
+                f"    <title>{_xml_escape(info['en_title'])}</title>",
+                f"    <updated>{_xml_escape(info['updated_at'])}</updated>",
+                f"    <author><name>{_xml_escape(info['author'])}</name></author>",
+                f"    <dc:language>{_xml_escape(info['target_lang'])}</dc:language>",
+                f'    <category term={_xml_quoteattr(info["genre"])} label={_xml_quoteattr(info["genre"])}/>',
+                f'    <summary type="text">{_xml_escape(info["summary"])}</summary>',
+                f'    <link rel="http://opds-spec.org/acquisition" type={_xml_quoteattr(EPUB_MIME)} href={_xml_quoteattr(epub_href)}/>',
+                f'    <link rel="http://opds-spec.org/image" type="image/png" href={_xml_quoteattr(cover_href)}/>',
+                f'    <link rel="http://opds-spec.org/image/thumbnail" type="image/png" href={_xml_quoteattr(cover_href)}/>',
                 "  </entry>",
             ]
         )
