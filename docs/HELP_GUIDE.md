@@ -21,7 +21,7 @@ Welcome to **LoreLock Studio**! This plain-English guide walks you through insta
 
 ## 1. Installing LoreLock on Windows
 
-1. Go to the [GitHub Releases](https://github.com/hairo786/lorelock/releases) page and download **`LoreLockStudio-v1.3.0-Windows.zip`**.
+1. Go to the [GitHub Releases](https://github.com/hairo786/lorelock/releases) page and download **`LoreLockStudio-v1.3.1-Windows.zip`**.
 2. Right-click the downloaded ZIP file and choose **Extract All…** (do **not** run files directly from inside the compressed ZIP preview).
 3. Open the extracted folder and double-click **`Install-LoreLock.bat`**.
    - The installer copies the app to `%LOCALAPPDATA%\LoreLock\App` and creates **LoreLock Studio** shortcuts on your **Desktop** and **Start Menu**.
@@ -33,9 +33,9 @@ Because LoreLock Studio is a free-for-personal-use, community tool without a pai
 - Click **More info** → **Run anyway**.
 - Want to double-check your download wasn't altered? Download the `.sha256` file from the same release and run in PowerShell:
   ```powershell
-  Get-FileHash .\LoreLockStudio-v1.3.0-Windows.zip -Algorithm SHA256
+  Get-FileHash .\LoreLockStudio-v1.3.1-Windows.zip -Algorithm SHA256
   ```
-  Compare the printed hash with the contents of `LoreLockStudio-v1.3.0-Windows.zip.sha256`.
+  Compare the printed hash with the contents of `LoreLockStudio-v1.3.1-Windows.zip.sha256`.
 
 ---
 

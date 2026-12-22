@@ -17,7 +17,7 @@ Instead of translating one chapter at a time (where character names, titles, and
 
 ## Download & Install (Windows — 1 Minute)
 
-1. Download **`LoreLockStudio-v1.3.0-Windows.zip`** from the [Releases](https://github.com/hairo786/lorelock/releases) page.
+1. Download **`LoreLockStudio-v1.3.1-Windows.zip`** from the [Releases](https://github.com/hairo786/lorelock/releases) page.
 2. Right-click the ZIP file → **Extract All…**
 3. Open the extracted folder and double-click **`Install-LoreLock.bat`**.
    - This installs the app cleanly into `%LOCALAPPDATA%\LoreLock\App` and adds **LoreLock Studio** shortcuts to your **Desktop** and **Start Menu**.
@@ -26,7 +26,7 @@ Instead of translating one chapter at a time (where character names, titles, and
 
 > **Windows SmartScreen note:** Because LoreLock is a free-for-personal-use, unsigned desktop app, Windows Defender SmartScreen may show *"Windows protected your PC"* on first run. Click **More info → Run anyway**. You can also verify the download integrity against the `.sha256` file included in the release:
 > ```powershell
-> Get-FileHash .\LoreLockStudio-v1.3.0-Windows.zip -Algorithm SHA256
+> Get-FileHash .\LoreLockStudio-v1.3.1-Windows.zip -Algorithm SHA256
 > ```
 
 ---
@@ -129,9 +129,9 @@ New to LoreLock or API keys? Read the step-by-step plain-English guide:
    Get-ChildItem web\js -Recurse -Filter *.js | ForEach-Object { node --check $_.FullName }
    ```
 
-5. **Build the Windows portable ZIP (`dist\LoreLockStudio-v1.3.0-Windows.zip`):**
+5. **Build the Windows portable ZIP (`dist\LoreLockStudio-v1.3.1-Windows.zip`):**
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "1.3.0"
+   powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "1.3.1"
    ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for contribution and security guidelines.

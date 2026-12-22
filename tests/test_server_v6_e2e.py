@@ -184,7 +184,7 @@ class ServerV6E2ETests(unittest.TestCase):
 
             st, hdrs, health = self._request(https_opener, base, "GET", "/api/health")
             self.assertEqual(st, 200)
-            self.assertEqual(health["version"], "1.3.0")
+            self.assertEqual(health["version"], "1.3.1")
             self.assertTrue(health["tls_enabled"])
             self.assertEqual(health["scheme"], "https")
             self.assertTrue(health["db_wal"])
