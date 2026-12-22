@@ -76,9 +76,15 @@ jobs:
       - name: Build Inno Setup Windows Installer (when ISCC available)
         shell: pwsh
         run: |
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if ($iscc) {
-            & $iscc.Source "/DMyAppVersion=${{ steps.meta.outputs.version }}" scripts/LoreLockStudio.iss
+          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+          $isccExe = if ($isccCmd) { $isccCmd.Source } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" } else { "" }
+          if ($isccExe) {
+            & $isccExe "/DMyAppVersion=${{ steps.meta.outputs.version }}" scripts/LoreLockStudio.iss
+            $setupExe = "dist/LoreLockStudio-v${{ steps.meta.outputs.version }}-Setup.exe"
+            if (Test-Path $setupExe) {
+              $hash = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  LoreLockStudio-v${{ steps.meta.outputs.version }}-Setup.exe" | Set-Content -Path "$setupExe.sha256" -Encoding ascii
+            }
           } else {
             Write-Host "Inno Setup (iscc) not present on runner; skipping optional Setup.exe."
           }
@@ -100,6 +106,9 @@ jobs:
           tag_name: v${{ steps.meta.outputs.version }}
           name: LoreLock Studio v${{ steps.meta.outputs.version }}
           generate_release_notes: true
+          fail_on_unmatched_files: false
           files: |
             dist/LoreLockStudio-v${{ steps.meta.outputs.version }}-Windows.zip
             dist/LoreLockStudio-v${{ steps.meta.outputs.version }}-Windows.zip.sha256
+            dist/LoreLockStudio-v${{ steps.meta.outputs.version }}-Setup.exe
+            dist/LoreLockStudio-v${{ steps.meta.outputs.version }}-Setup.exe.sha256

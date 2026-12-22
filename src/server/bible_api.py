@@ -13,7 +13,12 @@ import uuid
 import warnings
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal
+
+try:
+    from typing_extensions import TypedDict
+except ImportError:  # pragma: no cover
+    from typing import TypedDict
 
 from pydantic import BaseModel, Field, ValidationError
 
