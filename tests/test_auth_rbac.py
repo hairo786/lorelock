@@ -152,9 +152,10 @@ class TestAuthAndRbac(unittest.TestCase):
         self.assertEqual(required_role_for_request("POST", "/api/jobs"), "editor")
         self.assertEqual(required_role_for_request("POST", "/api/acquire/import"), "editor")
         self.assertEqual(required_role_for_request("PUT", "/api/calques"), "editor")
-        self.assertEqual(required_role_for_request("POST", "/api/library/sync"), "editor")
+        self.assertEqual(required_role_for_request("POST", "/api/bundles/import"), "editor")
 
         # Admin routes
+        self.assertEqual(required_role_for_request("POST", "/api/library/sync"), "admin")
         self.assertEqual(required_role_for_request("GET", "/api/settings/providers"), "admin")
         self.assertEqual(required_role_for_request("PUT", "/api/settings/providers"), "admin")
         self.assertEqual(required_role_for_request("GET", "/api/auth/users"), "admin")

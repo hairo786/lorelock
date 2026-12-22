@@ -43,6 +43,16 @@ DEEPSEEK_INPUT_COST_PER_M = 0.15
 DEEPSEEK_CACHED_INPUT_COST_PER_M = 0.003
 DEEPSEEK_OUTPUT_COST_PER_M = 0.60
 
+GEMINI_3_8_FLASH_INPUT_COST_PER_M = 0.75
+GEMINI_3_8_FLASH_OUTPUT_COST_PER_M = 3.75
+GEMINI_3_8_FLASH_STANDARD_INPUT_COST_PER_M = 1.50
+GEMINI_3_8_FLASH_STANDARD_OUTPUT_COST_PER_M = 7.50
+GEMINI_3_8_FLASH_LITE_INPUT_COST_PER_M = 0.25
+GEMINI_3_8_FLASH_LITE_OUTPUT_COST_PER_M = 1.50
+GEMINI_PRO_INPUT_COST_PER_M = 1.25
+GEMINI_PRO_OUTPUT_COST_PER_M = 10.00
+GEMINI_3_8_STANDARD_EFFECTIVE_DATE = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
 OPENROUTER_DEFAULT_INPUT_COST_PER_M = 0.75
 OPENROUTER_DEFAULT_OUTPUT_COST_PER_M = 3.75
 OPENROUTER_HEADERS: dict[str, str] = {
@@ -50,7 +60,8 @@ OPENROUTER_HEADERS: dict[str, str] = {
     "X-Title": "LoreLock Studio",
 }
 
-ANTHROPIC_PROSE_MAX_TOKENS = 8192
+ANTHROPIC_PROSE_MAX_TOKENS = 16384
+ANTHROPIC_PROSE_RETRY_MAX_TOKENS = 32768
 ANTHROPIC_JSON_MAX_TOKENS = 32768
 ANTHROPIC_STREAMING_TOKEN_THRESHOLD = 16384
 ANTHROPIC_JSON_RETRY_MAX_TOKENS = 65536
@@ -88,6 +99,16 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
         "cache_read": 0.10,
         "batch_cache_read": 0.05,
     },
+    "claude-sonnet-5-6": {
+        "input": 2.00,
+        "output": 10.00,
+        "batch_input": 1.00,
+        "batch_output": 5.00,
+        "cache_write": 2.50,
+        "batch_cache_write": 1.25,
+        "cache_read": 0.10,
+        "batch_cache_read": 0.05,
+    },
     "claude-opus-5-5": {
         "input": 4.00,
         "output": 20.00,
@@ -95,8 +116,18 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
         "batch_output": 10.00,
         "cache_write": 5.00,
         "batch_cache_write": 2.50,
-        "cache_read": 0.40,
-        "batch_cache_read": 0.20,
+        "cache_read": 0.20,
+        "batch_cache_read": 0.10,
+    },
+    "claude-opus-5-6": {
+        "input": 4.00,
+        "output": 20.00,
+        "batch_input": 2.00,
+        "batch_output": 10.00,
+        "cache_write": 5.00,
+        "batch_cache_write": 2.50,
+        "cache_read": 0.20,
+        "batch_cache_read": 0.10,
     },
 }
 
@@ -107,6 +138,7 @@ OPENAI_CONNECT_TIMEOUT_SECONDS = 15.0
 OPENAI_SDK_MAX_RETRIES = 1
 
 THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_UNMATCHED_CLOSE_THINK_RE = re.compile(r"^.*</think>", re.DOTALL | re.IGNORECASE)
 FENCE_START_RE = re.compile(r"^```[a-zA-Z0-9_-]*\n")
 FENCE_END_RE = re.compile(r"\n```$")
 
@@ -222,35 +254,78 @@ def _set_cached_deepseek_think_mode(
         _CLIENT_THINK_MODES.setdefault(cid, {})[(model, json_mode)] = mode
 
 
+def get_gemini_pricing(
+    model: str | None = None,
+    *,
+    as_of: datetime | None = None,
+) -> tuple[float, float]:
+    """Return (input_per_1m, output_per_1m) USD pricing for a Gemini model.
+
+    Supports `gemini-3.8-flash-lite` ($0.25/$1.50), `pro` ($1.25/$10.00), `2.5` ($0.30/$1.20),
+    and date-aware `gemini-3.8-flash` ($0.75/$3.75 through Dec 2026; $1.50/$7.50 standard
+    effective Jan 1, 2027 UTC).
+    """
+    lower = (model or "").strip().lower()
+    if "flash-lite" in lower or "flash_lite" in lower or "lite" in lower:
+        return GEMINI_3_8_FLASH_LITE_INPUT_COST_PER_M, GEMINI_3_8_FLASH_LITE_OUTPUT_COST_PER_M
+    if "pro" in lower:
+        return GEMINI_PRO_INPUT_COST_PER_M, GEMINI_PRO_OUTPUT_COST_PER_M
+    if "2.5" in lower:
+        return 0.30, 1.20
+    now_dt = as_of if as_of is not None else datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    if now_dt >= GEMINI_3_8_STANDARD_EFFECTIVE_DATE:
+        return (
+            GEMINI_3_8_FLASH_STANDARD_INPUT_COST_PER_M,
+            GEMINI_3_8_FLASH_STANDARD_OUTPUT_COST_PER_M,
+        )
+    return GEMINI_3_8_FLASH_INPUT_COST_PER_M, GEMINI_3_8_FLASH_OUTPUT_COST_PER_M
+
+
 def get_openrouter_pricing(model: str | None) -> tuple[float, float]:
     """Return (input_per_1m, output_per_1m) USD pricing for an OpenRouter model."""
     lower = (model or "").strip().lower()
     if not lower:
         return OPENROUTER_DEFAULT_INPUT_COST_PER_M, OPENROUTER_DEFAULT_OUTPUT_COST_PER_M
     if "haiku" in lower:
-        if "5.5" in lower or "5-5" in lower:
+        if any(ver in lower for ver in ("5.5", "5-5", "5.6", "5-6")):
             return 0.10, 0.50
         return 1.00, 5.00
     if "sonnet" in lower:
-        if "5.5" in lower or "5-5" in lower:
+        if any(ver in lower for ver in ("5.5", "5-5", "5.6", "5-6")):
             return 2.00, 10.00
         return 3.00, 15.00
     if "opus" in lower:
-        if "5.5" in lower or "5-5" in lower:
+        if any(ver in lower for ver in ("5.5", "5-5", "5.6", "5-6")):
             return 4.00, 20.00
         return 15.00, 75.00
     if "gemini" in lower:
+        if "flash-lite" in lower or "flash_lite" in lower or "lite" in lower:
+            return GEMINI_3_8_FLASH_LITE_INPUT_COST_PER_M, GEMINI_3_8_FLASH_LITE_OUTPUT_COST_PER_M
         if "pro" in lower:
             return 1.25, 10.00
         if "2.5" in lower:
             return 0.30, 1.20
         return 0.75, 3.75
     if "deepseek" in lower:
+        if "v4-pro" in lower or "v4.pro" in lower or "v4_pro" in lower or ("v4" in lower and "pro" in lower):
+            return 0.66, 1.98
         if "r1" in lower or "reasoner" in lower:
             return 0.55, 2.19
         if "v4.1" in lower or "v4-1" in lower or "flash" in lower:
             return 0.10, 0.40
         return 0.27, 1.10
+    if "gpt-5" in lower or "gpt5" in lower:
+        if "nano" in lower:
+            return 0.05, 0.40
+        if "mini" in lower:
+            return 0.25, 2.00
+        return 1.25, 10.00
+    if "gpt-4o" in lower:
+        if "mini" in lower:
+            return 0.15, 0.60
+        return 2.50, 10.00
     return OPENROUTER_DEFAULT_INPUT_COST_PER_M, OPENROUTER_DEFAULT_OUTPUT_COST_PER_M
 
 
@@ -404,8 +479,10 @@ def build_strict_json_schema(schema_cls: type[BaseModel]) -> dict[str, Any]:
 
 
 def strip_thinking_and_fences(raw_text: str) -> str:
-    """Remove <think> blocks, normalize line endings, and strip outer markdown fences."""
+    """Remove <think> blocks (including prompt-injected prefix up to </think>) and outer markdown fences."""
     text = THINK_TAG_RE.sub("", raw_text or "")
+    if "</think>" in text.lower():
+        text = _UNMATCHED_CLOSE_THINK_RE.sub("", text, count=1)
     text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if text.startswith("```"):
         text = FENCE_START_RE.sub("", text, count=1)
@@ -625,6 +702,16 @@ def call_openai_json(
             )
         except Exception as exc:
             if _is_bad_request_error(exc):
+                err_lower = _collect_error_text(exc).lower()
+                is_think_param_error = provider == "deepseek" and (
+                    "thinking" in err_lower or "reasoning_effort" in err_lower
+                )
+                if not use_json_object_fallback and not is_think_param_error:
+                    return _run_once(
+                        think_flag,
+                        deepseek_think_mode=deepseek_think_mode,
+                        use_json_object_fallback=True,
+                    )
                 if provider == "deepseek" and deepseek_think_mode == "thinking":
                     return _run_once(
                         think_flag,
@@ -811,12 +898,16 @@ class AnthropicRefusalError(RuntimeError):
 
 
 def get_anthropic_pricing(model: str | None) -> dict[str, float]:
-    """Return per-1M-token USD pricing for a Claude 5.5 model family."""
-    lower = (model or "").lower()
+    """Return per-1M-token USD pricing for a Claude 5.5 / 5.6 model family."""
+    lower = (model or "").strip().lower()
     if "haiku" in lower:
         return ANTHROPIC_PRICING["claude-haiku-5-5"]
     if "opus" in lower:
+        if "5-6" in lower or "5.6" in lower:
+            return ANTHROPIC_PRICING["claude-opus-5-6"]
         return ANTHROPIC_PRICING["claude-opus-5-5"]
+    if "5-6" in lower or "5.6" in lower:
+        return ANTHROPIC_PRICING["claude-sonnet-5-6"]
     return ANTHROPIC_PRICING["claude-sonnet-5-5"]
 
 
@@ -983,7 +1074,21 @@ def call_anthropic_prose(
     max_tokens: int = ANTHROPIC_PROSE_MAX_TOKENS,
     cached_context: str | None = None,
 ) -> tuple[str, dict[str, int]]:
-    """Call Claude 5.5 for prose translation, surgery, or recaps with Prompt Caching."""
+    """Call Claude 5.5/5.6 for prose translation, surgery, or recaps with Prompt Caching."""
+
+    def _dispatch_prose(req_params: dict[str, Any]) -> Any:
+        stream_fn = getattr(client.messages, "stream", None)
+        if (
+            int(req_params.get("max_tokens", 0)) > ANTHROPIC_STREAMING_TOKEN_THRESHOLD
+            and callable(stream_fn)
+        ):
+            def _run_stream(**kw: Any) -> Any:
+                with stream_fn(**kw) as stream:
+                    return stream.get_final_message()
+
+            return _call_anthropic_with_backoff(_run_stream, **req_params)
+        return _call_anthropic_with_backoff(client.messages.create, **req_params)
+
     params = build_anthropic_prose_params(
         model=model,
         system_instruction=system_instruction,
@@ -992,7 +1097,7 @@ def call_anthropic_prose(
         cached_context=cached_context,
     )
     try:
-        resp = _call_anthropic_with_backoff(client.messages.create, **params)
+        resp = _dispatch_prose(params)
     except Exception as exc:
         if is_anthropic_content_filter_error(exc):
             raise AnthropicRefusalError(
@@ -1002,13 +1107,66 @@ def call_anthropic_prose(
         raise
     usage = extract_anthropic_usage(resp)
     text = strip_thinking_and_fences(extract_anthropic_text(resp))
+    stop_reason = _read_field(resp, "stop_reason")
 
-    if _read_field(resp, "stop_reason") == "refusal":
+    if stop_reason == "refusal":
         raise AnthropicRefusalError(
             "Anthropic prose request refused (stop_reason='refusal').",
             usage=usage,
             text=text,
         )
+
+    if stop_reason == "max_tokens":
+        if int(max_tokens) < ANTHROPIC_PROSE_RETRY_MAX_TOKENS:
+            print(
+                f"[Anthropic Warning] Prose response truncated at max_tokens={max_tokens} ({model}); "
+                f"retrying once at max_tokens={ANTHROPIC_PROSE_RETRY_MAX_TOKENS}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            retry_params = build_anthropic_prose_params(
+                model=model,
+                system_instruction=system_instruction,
+                prompt=prompt,
+                max_tokens=ANTHROPIC_PROSE_RETRY_MAX_TOKENS,
+                cached_context=cached_context,
+            )
+            try:
+                retry_resp = _dispatch_prose(retry_params)
+            except Exception as exc:
+                if is_anthropic_content_filter_error(exc):
+                    raise AnthropicRefusalError(
+                        f"Anthropic prose retry blocked by content filtering policy (HTTP 400): {exc}",
+                        usage=usage,
+                        reason="http_400_content_filter",
+                    ) from exc
+                raise
+            retry_usage = extract_anthropic_usage(retry_resp)
+            usage = _merge_usage(usage, retry_usage)
+            retry_text = strip_thinking_and_fences(extract_anthropic_text(retry_resp))
+            retry_stop = _read_field(retry_resp, "stop_reason")
+            if retry_stop == "refusal":
+                raise AnthropicRefusalError(
+                    "Anthropic prose retry refused (stop_reason='refusal').",
+                    usage=usage,
+                    text=retry_text,
+                )
+            if retry_stop == "max_tokens":
+                print(
+                    f"[Anthropic Warning] Prose response still truncated at "
+                    f"max_tokens={ANTHROPIC_PROSE_RETRY_MAX_TOKENS} ({model}).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if retry_text:
+                text = retry_text
+        else:
+            print(
+                f"[Anthropic Warning] Prose response truncated at max_tokens={max_tokens} ({model}).",
+                file=sys.stderr,
+                flush=True,
+            )
+
     if not text:
         raise RuntimeError("Model returned an empty prose response.")
     return text, usage

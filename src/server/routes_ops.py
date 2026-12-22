@@ -55,7 +55,12 @@ from .route_helpers import (
     _rebuild_translated_md,
     _try_delegate,
 )
-from .security import LOOPBACK_HOSTS, resolve_client_ip
+from .security import (
+    LOOPBACK_HOSTS,
+    resolve_client_ip,
+    resolve_direct_peer_ip,
+    validate_outbound_base_url,
+)
 from .store import (
     DEFAULT_WORKSPACE_ID,
     atomic_write_json,
@@ -189,10 +194,41 @@ class OpsRoutesMixin:
                 for k, v in payload.items()
                 if k not in ("job_type", "type", "slug", "options")
             }
+        clean_type = str(job_type or "").strip().lower()
+        user = getattr(handler, "current_user", None)
+        is_admin = (not self.auth.is_enabled()) or (
+            isinstance(user, dict) and role_allows(str(user.get("role") or ""), "admin")
+        )
+
+        raw_base_url = options.get("base_url")
+        if raw_base_url is not None and str(raw_base_url).strip():
+            if not is_admin:
+                raise ForbiddenError(
+                    "Only administrators can specify a custom provider base_url."
+                )
+            prov_name = str(options.get("provider") or "").strip().lower()
+            options["base_url"] = validate_outbound_base_url(
+                str(raw_base_url),
+                allow_private=(prov_name == "local"),
+            )
+
         target_slug = str(slug or options.get("slug") or "").strip()
+        if clean_type == "factory" and not target_slug and not is_admin:
+            raise ForbiddenError(
+                "Only administrators can run a multi-workspace factory job."
+            )
+        if clean_type == "repair_batch":
+            raw_slugs = options.get("slugs")
+            slug_items = (
+                [s.strip() for s in raw_slugs.split(",") if s.strip()]
+                if isinstance(raw_slugs, str)
+                else [str(s).strip() for s in (raw_slugs or []) if str(s).strip()]
+            )
+            for item_slug in slug_items:
+                self._assert_book_access(handler, item_slug)
         if target_slug:
             valid_slug = validate_slug(target_slug)
-            if str(job_type or "").strip().lower() == "fetch":
+            if clean_type == "fetch":
                 target_ws = self._resolve_write_workspace(
                     handler, options.get("workspace_id") or options.get("workspace")
                 )
@@ -290,6 +326,10 @@ class OpsRoutesMixin:
             raise ValueError("Provider test payload must be a JSON object.")
         api_key = payload.get("api_key")
         base_url = payload.get("base_url")
+        if base_url is not None and str(base_url).strip():
+            base_url = validate_outbound_base_url(
+                str(base_url), allow_private=(provider == "local")
+            )
         model = payload.get("model")
         smoke_mod = self._import_module("00_smoke_test")
         result = smoke_mod.test_provider_connection(
@@ -665,6 +705,14 @@ class OpsRoutesMixin:
         raw_slug = str(fields.get("slug") or get_query_param(q, "slug") or Path(safe_name).stem).lower()
         cleaned_slug = re.sub(r"[^a-z0-9_-]+", "_", raw_slug).strip("_-")[:48] or "ocr_book"
         slug = validate_slug(cleaned_slug)
+        req_workspace = fields.get("workspace_id") or fields.get("workspace") or get_query_param(q, "workspace")
+        if (
+            self.store.work_book_dir(slug).exists()
+            or self.store.raw_book_dir(slug).exists()
+            or any(e["slug"] == slug for e in self.store.list_catalog())
+        ):
+            self._assert_book_access(handler, slug)
+        target_ws = self._resolve_write_workspace(handler, req_workspace)
         provider = str(fields.get("provider") or get_query_param(q, "provider") or "gemini").strip()
         model = str(fields.get("model") or get_query_param(q, "model") or "").strip() or None
         source_lang = str(fields.get("source_lang") or get_query_param(q, "source_lang") or "auto").strip()
@@ -683,6 +731,7 @@ class OpsRoutesMixin:
                 model=model,
                 mode=mode,
             )
+        self.db.set_book_workspace(slug, target_ws)
         send_json(handler, 201, result)
 
     def _handle_book_illustrations_list(
@@ -696,10 +745,16 @@ class OpsRoutesMixin:
             try:
                 loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, list):
-                    items = loaded
+                    items = [i for i in loaded if isinstance(i, dict)]
+                elif isinstance(loaded, dict):
+                    raw_list = loaded.get("illustrations")
+                    if not isinstance(raw_list, list):
+                        raw_list = loaded.get("pages")
+                    if isinstance(raw_list, list):
+                        items = [dict(i) for i in raw_list if isinstance(i, dict)]
             except (OSError, json.JSONDecodeError):
                 items = []
-        elif ill_dir.is_dir():
+        if not items and ill_dir.is_dir():
             for p in sorted(ill_dir.iterdir()):
                 if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
                     items.append({"chapter_index": 0, "filename": p.name, "alt": p.stem})
@@ -716,7 +771,20 @@ class OpsRoutesMixin:
         slug = self._assert_book_access(handler, params["slug"])
         ill_dir = resolve_contained_path(self.store.work_book_dir(slug), "illustrations")
         rel_name = Path(params["filename"]).name
-        if not serve_static_file(handler, ill_dir, rel_name, cache_control="public, max-age=3600"):
+        is_svg = Path(rel_name).suffix.lower() == ".svg"
+        extra_hdrs = (
+            {"Content-Security-Policy": "sandbox; default-src 'none'"}
+            if is_svg
+            else None
+        )
+        if not serve_static_file(
+            handler,
+            ill_dir,
+            rel_name,
+            download_name=rel_name if is_svg else None,
+            cache_control="private, max-age=3600",
+            extra_headers=extra_hdrs,
+        ):
             raise FileNotFoundError(f"Illustration not found: {rel_name!r}")
 
     def _handle_audiobook_cast_get(
@@ -929,13 +997,26 @@ class OpsRoutesMixin:
             raise ValueError("Target folder escapes workspace root.")
         resolved_target.mkdir(parents=True, exist_ok=True)
 
-        client_ip = resolve_client_ip(handler, trust_proxy=self.trust_proxy)
+        direct_ip = resolve_direct_peer_ip(handler)
         opened = False
-        if not dry_run and os.name == "nt" and client_ip in ("127.0.0.1", "::1", "localhost"):
-            startfile = getattr(os, "startfile", None)
-            if callable(startfile):
-                startfile(str(resolved_target))
+        if not dry_run and direct_ip in LOOPBACK_HOSTS:
+            if os.name == "nt":
+                startfile = getattr(os, "startfile", None)
+                if callable(startfile):
+                    startfile(str(resolved_target))
+                    opened = True
+            elif sys.platform == "darwin":
+                import subprocess as _sp
+
+                _sp.Popen(["open", str(resolved_target)])
                 opened = True
+            else:
+                import shutil as _sh
+                import subprocess as _sp
+
+                if _sh.which("xdg-open"):
+                    _sp.Popen(["xdg-open", str(resolved_target)])
+                    opened = True
 
         send_json(
             handler,

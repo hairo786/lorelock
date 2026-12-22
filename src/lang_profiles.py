@@ -422,7 +422,7 @@ _ZH_PROFILE = LanguageProfile(
     source_char_re=re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]"),
     leak_char_re=re.compile(r"[\u4e00-\u9fff]"),
     chapter_header_re=re.compile(
-        r"^(?:正文[ \t\u3000]+)?"
+        r"^(?:#{1,6}[ \t]+)?(?:正文[ \t\u3000]+)?"
         r"(?:"
         r"第[0-9０-９零〇一二三四五六七八九十百千万两]+[章节回卷](?:$|[ \t\u3000:：、.\-—–·].*|[^\s，。！？；“”\"']{1,30}$)"
         r"|"
@@ -494,7 +494,7 @@ _JA_PROFILE = LanguageProfile(
     source_char_re=re.compile(r"[\u3040-\u30ff\uff66-\uff9f\u3400-\u4dbf\u4e00-\u9fff]"),
     leak_char_re=re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]"),
     chapter_header_re=re.compile(
-        r"^(?:第[0-9０-９〇一二三四五六七八九十百千万]+[話章幕部編回](?:$|[ \t\u3000:：、.\-—–·].*)"
+        r"^(?:#{1,6}[ \t]+)?(?:第[0-9０-９〇一二三四五六七八九十百千万]+[話章幕部編回](?:$|[ \t\u3000:：、.\-—–·].*)"
         r"|(?:プロローグ|エピローグ|序章|終章|幕間|番外編?)(?:$|[ \t\u3000:：、.\-—–·].*)"
         r"|(?:Chapter|Episode)\s+\d+(?:$|[ \t:：.\-—–].*))$"
     ),
@@ -564,7 +564,7 @@ _KO_PROFILE = LanguageProfile(
     ),
     leak_char_re=re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u4e00-\u9fff]"),
     chapter_header_re=re.compile(
-        r"^(?:제?[0-9０-９]+[화장회편부권막](?:$|[ \t\u3000:：、.\-—–·].*)"
+        r"^(?:#{1,6}[ \t]+)?(?:제?[0-9０-９]+[화장회편부권막](?:$|[ \t\u3000:：、.\-—–·].*)"
         r"|(?:프롤로그|에필로그|외전|서막|작가의\s*말)(?:$|[ \t\u3000:：、.\-—–·].*)"
         r"|(?:Chapter|Episode)\s+\d+(?:$|[ \t:：.\-—–].*))$"
     ),
@@ -624,7 +624,7 @@ _KO_PROFILE = LanguageProfile(
 _NEVER_MATCH_RE = re.compile(r"(?!)")
 
 _EURO_CHAPTER_HEADER_RE = re.compile(
-    r"^(?:"
+    r"^(?:#{1,6}[ \t]+)?(?:"
     r"(?:Chapter|Chapitre|Cap[ií]tulo|Kapitel|Capitolo|Глава|الفصل|Bab|Ch[uư][oơ]ng)\s+[0-9IVXLCDM]+(?:$|[ \t:：.\-—–].*)"
     r"|(?:Prologue|Epilogue|Pr[oó]logo|Ep[ií]logo|[EÉ]pilogue|Prolog|Epilog|Пролог|Эпилог|المقدمة|الخاتمة|Lời\s+mở\s+đầu)(?:$|[ \t:：.\-—–].*)"
     r")$",
@@ -1009,17 +1009,21 @@ def detect_source_language(text: str) -> str:
     kana = len(_KANA_RE.findall(text))
     han = len(_HAN_RE.findall(text))
     cjk_total = hangul + kana + han
-    if cjk_total > 0:
+
+    cyrillic = len(_CYRILLIC_RE.findall(text))
+    arabic = len(_ARABIC_RE.findall(text))
+    latin_chars = len(_LATIN_CHAR_RE.findall(text))
+    alpha_total = cyrillic + arabic + latin_chars
+
+    if cjk_total > 0 and (
+        alpha_total == 0 or (cjk_total / (cjk_total + alpha_total)) >= 0.15
+    ):
         if (hangul / cjk_total) >= 0.15:
             return "ko"
         if (kana / cjk_total) >= 0.12:
             return "ja"
         return "zh"
 
-    cyrillic = len(_CYRILLIC_RE.findall(text))
-    arabic = len(_ARABIC_RE.findall(text))
-    latin_chars = len(_LATIN_CHAR_RE.findall(text))
-    alpha_total = cyrillic + arabic + latin_chars
     if alpha_total == 0:
         return "zh"
     if (cyrillic / alpha_total) >= 0.20:
@@ -1028,7 +1032,7 @@ def detect_source_language(text: str) -> str:
         return "ar"
 
     words = [w.lower() for w in _LATIN_WORD_RE.findall(text)]
-    if len(words) < 12:
+    if not words:
         return "zh"
 
     scores: dict[str, int] = {code: 0 for code in _LATIN_STOPWORDS}
@@ -1040,9 +1044,14 @@ def detect_source_language(text: str) -> str:
         scores["vi"] += 3
 
     best_code = max(scores, key=lambda c: scores[c])
-    if scores[best_code] >= 2:
+    if len(words) < 12:
+        if scores[best_code] >= 1:
+            return best_code
+        return "zh"
+
+    if scores[best_code] >= 1:
         return best_code
-    return "zh"
+    return "en"
 
 
 def get_language_profile(lang: str | None) -> LanguageProfile:

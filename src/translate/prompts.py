@@ -501,19 +501,24 @@ def build_chapter_context(
     scout_notes: list[dict[str, Any]] | None = None,
     *,
     source_lang: str = "auto",
+    target_lang: str = "en",
     next_chapter_preview: str | None = None,
 ) -> dict[str, Any]:
     """Pre-filter Story Bible context, calques, lookahead preview, and subtext scout notes."""
     source_blob = f"{chapter['title']}\n{chapter['text']}"
     index = int(chapter["index"])
     resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
+    resolved_target = lang_profiles.normalize_target_lang(target_lang)
 
     world_profile = bible.get("world_profile", {})
     prev_recap = recap_by_index.get(index - 1)
     matched = match_bible_entries(source_blob, bible)
-    calque_map = (
-        load_calques(source_lang=resolved_lang) if calques is None else calques
-    )
+    if calques is not None:
+        calque_map = calques
+    elif resolved_target == "en":
+        calque_map = load_calques(source_lang=resolved_lang)
+    else:
+        calque_map = {}
     matched_calques = [
         {"zh": zh, "guidance": guide}
         for zh, guide in calque_map.items()
@@ -825,6 +830,7 @@ def build_chapter_prompt_preview(
         calques=calques,
         scout_notes=scout_notes,
         source_lang=resolved_lang,
+        target_lang=resolved_target,
         next_chapter_preview=next_preview,
     )
     system_instruction = build_system_instruction(resolved_lang, resolved_target)

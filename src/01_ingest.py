@@ -28,6 +28,7 @@ TRAILING_PROMO_PATTERNS = list(_ZH_PROFILE.trailing_promo_patterns)
 AUTHOR_NOTE_HEADER_RE = _ZH_PROFILE.author_note_header_re
 
 QUOTED_SEGMENT_RE = re.compile(r"[“「『\"][^”」』\"]+[”」』\"]")
+MD_HEADING_PREFIX_RE = re.compile(r"^#{1,6}[ \t]+")
 
 _COMMON_KO_SYLLABLES = frozenset("다이은는가을를의에고하서로지어한그있것수보")
 
@@ -56,9 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--source-lang",
         type=lang_profiles.normalize_source_lang,
-        choices=["auto", "zh", "ja", "ko"],
+        choices=["auto", *lang_profiles.SUPPORTED_SOURCE_LANGS],
         default="auto",
-        help='Source novel language: "auto" (default), "zh", "ja", or "ko".',
+        help='Source novel language: "auto" (default) or any supported source code.',
     )
     return parser
 
@@ -366,7 +367,7 @@ def split_chapters(
         if stripped and len(stripped) <= 100 and chapter_header_re.match(stripped):
             if current_title is not None:
                 sections.append((current_title, current_lines))
-            current_title = stripped
+            current_title = MD_HEADING_PREFIX_RE.sub("", stripped).strip()
             current_lines = []
         elif current_title is not None:
             current_lines.append(line)

@@ -82,6 +82,8 @@ const TARGET_LANGUAGES = [
   { code: "ar", label: "Arabic (العربية)" },
 ];
 
+const RTL_LANGS = new Set(["ar", "he", "fa", "ur"]);
+
 function deriveSlug(rawTitle, filename) {
   const base = String(rawTitle || filename || "novel")
     .replace(/\.[a-z0-9]{1,8}$/i, "")
@@ -284,7 +286,7 @@ export async function openCoverAndExportModal(slug, bookMeta = {}, onUpdated = n
             id="sm-cov-img"
             src="/api/books/${slugEnc}/cover?auto=1&t=${cacheBust}"
             alt="${escapeHtml(titleVal)}"
-            onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';"
+            data-cover-fallback="1"
           />
           <div class="sm-cover-fallback" style="display:none; width:100%; height:100%; font-size:24px;">
             ${escapeHtml(titleVal.slice(0, 2).toUpperCase())}
@@ -337,6 +339,10 @@ export async function openCoverAndExportModal(slug, bookMeta = {}, onUpdated = n
     size: "lg",
     onMount: (modalEl) => {
       const imgEl = modalEl.querySelector("#sm-cov-img");
+      imgEl?.addEventListener("error", () => {
+        imgEl.style.display = "none";
+        if (imgEl.nextElementSibling) imgEl.nextElementSibling.style.display = "flex";
+      });
       const fileEl = modalEl.querySelector("#sm-cov-file");
       const uploadBtn = modalEl.querySelector("#sm-cov-upload-btn");
       const genBtn = modalEl.querySelector("#sm-cov-gen-btn");
@@ -874,6 +880,7 @@ export async function render(container, params = {}) {
   let disposed = false;
   let activeStream = null;
   let storeUnsub = null;
+  let extraCleanup = null;
 
   function closeStream() {
     if (activeStream) {
@@ -892,6 +899,10 @@ export async function render(container, params = {}) {
     if (typeof storeUnsub === "function") {
       storeUnsub();
       storeUnsub = null;
+    }
+    if (typeof extraCleanup === "function") {
+      extraCleanup();
+      extraCleanup = null;
     }
   };
 
@@ -939,12 +950,74 @@ export async function render(container, params = {}) {
       if (disposed) return;
     }
 
+    let lastBooksSnap = "";
+    let lastJobsSnap = "";
+    let pendingHomePaint = false;
+    let homeFocusFlushTimer = null;
+
+    const buildStatusPillHtml = (b, isTranslating) => {
+      const slugEnc = encodeURIComponent(b.slug);
+      return isTranslating
+        ? `<span class="sm-status-pill is-busy">Translating…</span>`
+        : b.needsRepair
+        ? `<a href="#/audit/${slugEnc}" class="sm-status-pill" style="background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.4); text-decoration:none;" title="Inspect or repair issues">Needs Repair${
+            b.criticalIssues > 0 ? ` (${formatNumber(b.criticalIssues)})` : ""
+          } ↗</a>`
+        : b.hasTranslated
+        ? `<span class="sm-status-pill is-done">Translated${
+            b.chaptersCount ? ` · ${formatNumber(b.chaptersCount)} ch` : ""
+          }</span>`
+        : `<span class="sm-status-pill is-ready">Ready to translate</span>`;
+    };
+
+    const computeHomeSnapshots = (st) => {
+      const books = normalizeDashboardBooks(st?.dashboard);
+      const activeJobs = (st?.jobs || []).filter(isJobActive);
+      const activeBySlug = new Set(activeJobs.map((j) => j.slug).filter(Boolean));
+      const booksSnap = JSON.stringify(
+        books.map((b) => [
+          b.slug,
+          b.enTitle,
+          b.zhTitle,
+          b.status,
+          b.chaptersCount,
+          b.hasTranslated,
+          b.hasEpub,
+          b.needsRepair,
+          b.criticalIssues,
+        ])
+      );
+      const jobsSnap = Array.from(activeBySlug).sort().join(",");
+      return { books, activeBySlug, booksSnap, jobsSnap };
+    };
+
+    const isFocusedInHomeForm = () => {
+      const active = document.activeElement;
+      if (!active || !host.contains(active)) return false;
+      const tag = String(active.tagName || "").toUpperCase();
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(active.isContentEditable);
+    };
+
+    const updateJobStatusBadgesOnly = (books, activeBySlug) => {
+      const bySlug = new Map(books.map((b) => [b.slug, b]));
+      host.querySelectorAll("[data-sm-status-slot]").forEach((slot) => {
+        const bSlug = slot.getAttribute("data-sm-status-slot");
+        const book = bSlug ? bySlug.get(bSlug) : null;
+        if (!book) return;
+        const nextHtml = buildStatusPillHtml(book, activeBySlug.has(bSlug));
+        if (slot.innerHTML !== nextHtml) {
+          slot.innerHTML = nextHtml;
+        }
+      });
+    };
+
     const paint = () => {
       if (disposed) return;
       const state = store.getState();
-      const books = normalizeDashboardBooks(state.dashboard);
-      const activeJobs = (state.jobs || []).filter(isJobActive);
-      const activeBySlug = new Set(activeJobs.map((j) => j.slug).filter(Boolean));
+      const { books, activeBySlug, booksSnap, jobsSnap } = computeHomeSnapshots(state);
+      lastBooksSnap = booksSnap;
+      lastJobsSnap = jobsSnap;
+      pendingHomePaint = false;
       const needsKey = !hasAnyConfiguredKey(provData.providers);
 
       const q = searchQuery.trim().toLowerCase();
@@ -1153,17 +1226,7 @@ export async function render(container, params = {}) {
                           b.zhTitle.trim().toLowerCase() !== b.slug.trim().toLowerCase();
                         const initials = escapeHtml((displayTitle || b.slug).slice(0, 2).toUpperCase());
                         const savedCh = savedChBySlug.get(b.slug) || 0;
-                        const statusPill = isTranslating
-                          ? `<span class="sm-status-pill is-busy">Translating…</span>`
-                          : b.needsRepair
-                          ? `<a href="#/audit/${slugEnc}" class="sm-status-pill" style="background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.4); text-decoration:none;" title="Inspect or repair issues">Needs Repair${
-                              b.criticalIssues > 0 ? ` (${formatNumber(b.criticalIssues)})` : ""
-                            } ↗</a>`
-                          : b.hasTranslated
-                          ? `<span class="sm-status-pill is-done">Translated${
-                              b.chaptersCount ? ` · ${formatNumber(b.chaptersCount)} ch` : ""
-                            }</span>`
-                          : `<span class="sm-status-pill is-ready">Ready to translate</span>`;
+                        const statusPill = buildStatusPillHtml(b, isTranslating);
 
                         return `
                           <article class="sm-book-card">
@@ -1179,7 +1242,7 @@ export async function render(container, params = {}) {
                                   class="sm-cover-img"
                                   src="/api/books/${slugEnc}/cover?auto=1"
                                   alt="${escapeHtml(displayTitle)}"
-                                  onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';"
+                                  data-cover-fallback="1"
                                 />
                                 <div class="sm-cover-fallback" style="display:none;">${initials}</div>
                               </button>
@@ -1190,7 +1253,7 @@ export async function render(container, params = {}) {
                                     ? `<div class="sm-book-orig" title="${escapeHtml(b.zhTitle)}">${escapeHtml(b.zhTitle)}</div>`
                                     : ""
                                 }
-                                ${statusPill}
+                                <span data-sm-status-slot="${escapeHtml(b.slug)}">${statusPill}</span>
                               </div>
                             </div>
                             <div class="sm-book-footer">
@@ -1242,6 +1305,17 @@ export async function render(container, params = {}) {
       `;
 
       // Wire home events
+      host.querySelectorAll('img[data-cover-fallback="1"]').forEach((img) => {
+        img.addEventListener(
+          "error",
+          () => {
+            img.style.display = "none";
+            if (img.nextElementSibling) img.nextElementSibling.style.display = "flex";
+          },
+          { once: true }
+        );
+      });
+
       host.querySelector("#sm-banner-key-btn")?.addEventListener("click", () => {
         openSimpleApiKeysModal((next) => {
           provData = next;
@@ -1468,8 +1542,51 @@ export async function render(container, params = {}) {
     };
 
     paint();
-    storeUnsub = store.subscribe(() => {
-      if (!disposed) paint();
+
+    const onHomeFocusOut = () => {
+      if (!pendingHomePaint || disposed || importing) return;
+      if (homeFocusFlushTimer) window.clearTimeout(homeFocusFlushTimer);
+      homeFocusFlushTimer = window.setTimeout(() => {
+        homeFocusFlushTimer = null;
+        if (!disposed && pendingHomePaint && !importing && !isFocusedInHomeForm()) {
+          paint();
+        }
+      }, 250);
+    };
+    host.addEventListener("focusout", onHomeFocusOut);
+    extraCleanup = () => {
+      if (homeFocusFlushTimer) {
+        window.clearTimeout(homeFocusFlushTimer);
+        homeFocusFlushTimer = null;
+      }
+      host.removeEventListener("focusout", onHomeFocusOut);
+    };
+
+    storeUnsub = store.subscribe((nextState) => {
+      if (disposed) return;
+      const { books, activeBySlug, booksSnap, jobsSnap } = computeHomeSnapshots(nextState);
+      const booksChanged = booksSnap !== lastBooksSnap;
+      const jobsChanged = jobsSnap !== lastJobsSnap;
+      if (!booksChanged && !jobsChanged) return;
+
+      if (importing || isFocusedInHomeForm()) {
+        if (jobsChanged || booksChanged) {
+          updateJobStatusBadgesOnly(books, activeBySlug);
+          lastJobsSnap = jobsSnap;
+        }
+        if (booksChanged) {
+          pendingHomePaint = true;
+        }
+        return;
+      }
+
+      if (!booksChanged && jobsChanged) {
+        updateJobStatusBadgesOnly(books, activeBySlug);
+        lastJobsSnap = jobsSnap;
+        return;
+      }
+
+      paint();
     });
   }
 
@@ -1583,7 +1700,7 @@ export async function render(container, params = {}) {
     if (!bodyEl) return;
 
     if (activeTab === "read") {
-      await renderReadTab(bodyEl, slug);
+      await renderReadTab(bodyEl, slug, bookDetail);
     } else if (activeTab === "glossary") {
       await renderGlossaryTab(bodyEl, slug, bookDetail, provData);
     } else {
@@ -2079,6 +2196,7 @@ export async function render(container, params = {}) {
             model: selectedModel,
             source_lang: "auto",
             target_lang: targetLang,
+            batch: Boolean(batchMode),
             service_tier: batchMode ? "flex" : "standard",
             auto_cover: true,
             workers: 4,
@@ -2132,7 +2250,7 @@ export async function render(container, params = {}) {
   // =========================================================================
   // SUBTAB 2: Read (Clean Single-Column + Side-by-Side + Simple Edit)
   // =========================================================================
-  async function renderReadTab(bodyEl, slug) {
+  async function renderReadTab(bodyEl, slug, bookDetail = null) {
     bodyEl.innerHTML = `<div class="card" style="padding:24px; text-align:center;">Loading chapters…</div>`;
 
     let chapters = [];
@@ -2225,8 +2343,20 @@ export async function render(container, params = {}) {
     let chapterData = null;
     let draftText = "";
     let saving = false;
+    let chapterReqSeq = 0;
     const chapterCache = new Map();
     const SIMPLE_CACHE_MAX = 15;
+
+    const isRtlTarget = () => {
+      const rawLang =
+        chapterData?.target_lang ||
+        bookDetail?.target_lang ||
+        bookDetail?.meta?.target_lang ||
+        bookDetail?.translated_meta?.target_lang ||
+        "en";
+      const code = String(rawLang || "en").trim().toLowerCase().split(/[-_]/)[0];
+      return RTL_LANGS.has(code);
+    };
 
     const putChapterCache = (idx, data) => {
       const key = Number(idx);
@@ -2249,21 +2379,23 @@ export async function render(container, params = {}) {
     };
 
     const loadChapter = async (idx, { forceReload = false } = {}) => {
-      currentIndex = Number(idx);
+      const reqSeq = ++chapterReqSeq;
+      const targetIdx = Number(idx);
+      currentIndex = targetIdx;
       editMode = false;
       try {
-        window.localStorage.setItem(`lorelock.simple.ch.${slug}`, String(currentIndex));
+        window.localStorage.setItem(`lorelock.simple.ch.${slug}`, String(targetIdx));
       } catch {
         // ignore
       }
-      apiPut(`/api/library/${encodeURIComponent(slug)}`, { current_chapter: currentIndex }).catch(
+      apiPut(`/api/library/${encodeURIComponent(slug)}`, { current_chapter: targetIdx }).catch(
         () => {}
       );
 
-      const cached = !forceReload ? chapterCache.get(currentIndex) : null;
+      const cached = !forceReload ? chapterCache.get(targetIdx) : null;
       if (cached) {
         chapterData = cached;
-        if (!disposed) {
+        if (!disposed && reqSeq === chapterReqSeq) {
           paint();
           prefetchNextChapter(chapterData?.next_index);
         }
@@ -2275,19 +2407,22 @@ export async function render(container, params = {}) {
         surface.innerHTML = `<div style="text-align:center; padding:32px;">Loading chapter…</div>`;
       }
       try {
-        chapterData = await apiGet(
-          `/api/books/${encodeURIComponent(slug)}/chapters/${encodeURIComponent(currentIndex)}`
+        const fetched = await apiGet(
+          `/api/books/${encodeURIComponent(slug)}/chapters/${encodeURIComponent(targetIdx)}`
         );
-        if (chapterData) putChapterCache(currentIndex, chapterData);
+        if (disposed || reqSeq !== chapterReqSeq) return;
+        chapterData = fetched;
+        if (chapterData) putChapterCache(targetIdx, chapterData);
       } catch (err) {
+        if (disposed || reqSeq !== chapterReqSeq) return;
         chapterData = {
-          index: currentIndex,
+          index: targetIdx,
           translation: "",
           raw_text: "",
           error: err?.message || "Could not load chapter.",
         };
       }
-      if (!disposed) {
+      if (!disposed && reqSeq === chapterReqSeq) {
         paint();
         prefetchNextChapter(chapterData?.next_index);
       }
@@ -2299,6 +2434,8 @@ export async function render(container, params = {}) {
       const nextIdx = chapterData?.next_index;
       const trText = String(chapterData?.translation || "");
       const rawText = String(chapterData?.raw_text || "");
+      const rtl = isRtlTarget();
+      const rtlAttrs = rtl ? ' dir="rtl" style="direction:rtl; text-align:right;"' : "";
 
       bodyEl.innerHTML = `
         <div class="sm-stack" style="gap:14px;">
@@ -2353,7 +2490,7 @@ export async function render(container, params = {}) {
                         </button>
                       </div>
                     </div>
-                    <textarea id="sm-edit-textarea" class="textarea sm-reader-textarea">${escapeHtml(draftText)}</textarea>
+                    <textarea id="sm-edit-textarea" class="textarea sm-reader-textarea"${rtlAttrs}>${escapeHtml(draftText)}</textarea>
                   </div>
                 `
                 : sideBySide
@@ -2367,14 +2504,14 @@ export async function render(container, params = {}) {
                           : `<p class="text-muted">Original text is not available for this chapter.</p>`
                       }
                     </div>
-                    <div class="sm-reader-pane">
+                    <div class="sm-reader-pane"${rtlAttrs}>
                       <div class="sm-reader-pane-label">Translation</div>
                       ${renderParagraphsHtml(trText)}
                     </div>
                   </div>
                 `
                 : `
-                  <article class="sm-reader-single">
+                  <article class="sm-reader-single"${rtlAttrs}>
                     ${renderParagraphsHtml(trText)}
                   </article>
                 `
@@ -2673,8 +2810,20 @@ export async function render(container, params = {}) {
                 find_text,
                 replace_text,
               });
-              const matches = Number(res?.total_matches ?? res?.matches ?? res?.count ?? 0);
-              const chs = Number(res?.chapters_affected ?? res?.chapter_count ?? 0);
+              const matches = Number(
+                res?.total_matches ??
+                  (Array.isArray(res?.matches)
+                    ? res.matches.reduce((sum, m) => sum + Number(m?.count ?? m?.matches ?? 1), 0)
+                    : res?.matches) ??
+                  res?.count ??
+                  0
+              );
+              const chs = Number(
+                res?.chapters_matched ??
+                  res?.chapters_affected ??
+                  res?.chapter_count ??
+                  (Array.isArray(res?.matches) ? res.matches.length : 0)
+              );
               if (prevEl) {
                 prevEl.textContent = `Found ${formatNumber(matches)} match(es) across ${formatNumber(chs)} chapter(s).`;
               }

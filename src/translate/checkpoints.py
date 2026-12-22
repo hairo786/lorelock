@@ -164,9 +164,14 @@ def _compute_provider_tokens_cost(
             (t_in / 1_000_000) * 0.50
             + ((t_out + t_thought) / 1_000_000) * 1.50
         )
+    g_in, g_out = _in_cost, _out_cost
+    if _in_cost == INPUT_COST_PER_M and _out_cost == OUTPUT_COST_PER_M:
+        gemini_pricer = getattr(_llm, "get_gemini_pricing", None)
+        if callable(gemini_pricer):
+            g_in, g_out = gemini_pricer(model)
     return (
-        (t_in / 1_000_000) * _in_cost
-        + ((t_out + t_thought) / 1_000_000) * _out_cost
+        (t_in / 1_000_000) * g_in
+        + ((t_out + t_thought) / 1_000_000) * g_out
     )
 
 def _compute_cost_usd(
@@ -272,14 +277,20 @@ def _compute_cost_usd(
         s_out = max(0, int(toks.get("output", 0)) - b_out)
         s_thought = max(0, int(toks.get("thought", 0)) - b_thought)
 
+        g_in, g_out = _in_cost, _out_cost
+        if _in_cost == INPUT_COST_PER_M and _out_cost == OUTPUT_COST_PER_M:
+            gemini_pricer = getattr(_llm, "get_gemini_pricing", None)
+            if callable(gemini_pricer):
+                g_in, g_out = gemini_pricer(model)
+
         sync_multiplier = _flex_disc if service_tier == "flex" else 1.0
         sync_cost = sync_multiplier * (
-            (s_in / 1_000_000) * _in_cost
-            + ((s_out + s_thought) / 1_000_000) * _out_cost
+            (s_in / 1_000_000) * g_in
+            + ((s_out + s_thought) / 1_000_000) * g_out
         )
         batch_cost = _batch_disc * (
-            (b_in / 1_000_000) * _in_cost
-            + ((b_out + b_thought) / 1_000_000) * _out_cost
+            (b_in / 1_000_000) * g_in
+            + ((b_out + b_thought) / 1_000_000) * g_out
         )
         total_cost += sync_cost + batch_cost
     return round(total_cost, 6)

@@ -600,5 +600,172 @@ class PublicHygieneStaticTests(unittest.TestCase):
                     self.assertNotIn(token, text, f"Forbidden token {token!r} in {path}")
 
 
+class Sprint1SecurityRegressionTests(unittest.TestCase):
+    def test_dockerignore_excludes_secrets_and_workspace_dirs(self) -> None:
+        dockerignore = REPO_ROOT / ".dockerignore"
+        self.assertTrue(dockerignore.is_file())
+        text = dockerignore.read_text(encoding="utf-8")
+        for pat in (".env", ".git/", ".venv/", "work/", "raw/", "library/", "tools/", "debug.log"):
+            self.assertIn(pat, text)
+
+    def test_csp_has_no_unsafe_inline_script_src(self) -> None:
+        from server.security import build_security_headers
+
+        csp = build_security_headers(is_https=False)["Content-Security-Policy"]
+        self.assertIn("script-src 'self';", csp)
+        self.assertNotIn("script-src 'self' 'unsafe-inline'", csp)
+
+    def test_reverse_proxy_https_origin_port_443_allowed(self) -> None:
+        ok, reason = validate_request_origin_and_host(
+            _fake_handler(
+                {
+                    "Host": "lorelock.example.com",
+                    "Origin": "https://lorelock.example.com",
+                    "X-Forwarded-Proto": "https",
+                }
+            ),
+            bind_host="0.0.0.0",
+            bind_port=8765,
+            trust_proxy=True,
+            method="POST",
+            path="/api/auth/login",
+        )
+        self.assertTrue(ok, reason)
+
+    def test_xff_spoofed_leftmost_loopback_blocked(self) -> None:
+        from server.security import resolve_client_ip, resolve_direct_peer_ip
+
+        handler = SimpleNamespace(
+            client_address=("10.0.0.5", 44321),
+            headers={"X-Forwarded-For": "127.0.0.1, 198.51.100.77, 10.0.0.5"},
+        )
+        self.assertEqual(resolve_client_ip(handler, trust_proxy=True), "198.51.100.77")
+        self.assertEqual(resolve_direct_peer_ip(handler), "10.0.0.5")
+
+    def test_library_sync_blocks_web_dir_and_workspace_subdirs(self) -> None:
+        from server.library_api import _validate_sync_target_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "web").mkdir()
+            (root / "work" / "_tls").mkdir(parents=True)
+            for forbidden in (root / "web", root / "work" / "_tls", root / "src" / "sub"):
+                with self.assertRaises(ValueError):
+                    _validate_sync_target_dir(root, str(forbidden))
+
+    def test_outbound_base_url_validator_blocks_metadata_and_bad_schemes(self) -> None:
+        from server.security import validate_outbound_base_url
+
+        for bad in (
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://user:pass@example.com/v1",
+            "http://127.0.0.1:8080/v1",
+        ):
+            with self.assertRaises(ValueError):
+                validate_outbound_base_url(bad, allow_private=False)
+        self.assertEqual(
+            validate_outbound_base_url("http://127.0.0.1:8080/v1", allow_private=True),
+            "http://127.0.0.1:8080/v1",
+        )
+
+    def test_editor_cannot_override_job_base_url_or_sync_library(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "raw" / "_inbox").mkdir(parents=True, exist_ok=True)
+            (root / "work" / "book_a").mkdir(parents=True, exist_ok=True)
+            (root / "library").mkdir(parents=True, exist_ok=True)
+            (root / "catalog.json").write_text(
+                json.dumps([{"slug": "book_a", "en_title": "Book A", "workspace_id": "default"}]),
+                encoding="utf-8",
+            )
+            (root / "calques.json").write_text("{}\n", encoding="utf-8")
+            (root / "work" / "book_a" / "chapters.json").write_text(
+                json.dumps([{"index": 1, "title": "Ch 1", "text": "正文", "hanzi_count": 2}]),
+                encoding="utf-8",
+            )
+            auth = AuthStore(root, require_auth=True)
+            auth.setup_initial_admin("admin", "AdminPass99!")
+            auth.create_user("ed1", "EditorPass99!", role="editor")
+            ed_tok, _ = auth.create_session(auth.authenticate("ed1", "EditorPass99!"))
+
+            with LoreLockServer(root_dir=root, host="127.0.0.1", port=0, require_auth=True) as srv:
+                base = f"http://127.0.0.1:{srv.port}"
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                headers = {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {ed_tok}",
+                    "Origin": base,
+                }
+                # Editor base_url override -> 403
+                req = urllib.request.Request(
+                    f"{base}/api/jobs",
+                    data=json.dumps(
+                        {
+                            "job_type": "bible",
+                            "slug": "book_a",
+                            "options": {"provider": "deepseek", "base_url": "https://evil.example/v1"},
+                        }
+                    ).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+
+                # Editor /api/library/sync -> 403 (admin-only)
+                req2 = urllib.request.Request(
+                    f"{base}/api/library/sync",
+                    data=json.dumps({"target_dir": str(root.parent / "sync_out")}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    opener.open(req2, timeout=5)
+                self.assertEqual(ctx2.exception.code, 403)
+
+    def test_illustrations_dict_manifest_and_svg_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "raw" / "_inbox").mkdir(parents=True, exist_ok=True)
+            (root / "work" / "ill_book" / "illustrations").mkdir(parents=True, exist_ok=True)
+            (root / "library").mkdir(parents=True, exist_ok=True)
+            (root / "catalog.json").write_text(
+                json.dumps([{"slug": "ill_book", "en_title": "Ill Book"}]),
+                encoding="utf-8",
+            )
+            (root / "calques.json").write_text("{}\n", encoding="utf-8")
+            ill_dir = root / "work" / "ill_book" / "illustrations"
+            (ill_dir / "fig1.svg").write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+                encoding="utf-8",
+            )
+            (ill_dir / "illustrations_manifest.json").write_text(
+                json.dumps({"version": 1, "illustrations": [{"chapter_index": 1, "filename": "fig1.svg", "alt": "Fig 1"}]}),
+                encoding="utf-8",
+            )
+
+            with LoreLockServer(root_dir=root, host="127.0.0.1", port=0) as srv:
+                base = f"http://127.0.0.1:{srv.port}"
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"{base}/api/books/ill_book/illustrations", timeout=5) as r:
+                    listing = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(listing["count"], 1)
+                self.assertEqual(listing["illustrations"][0]["filename"], "fig1.svg")
+
+                with opener.open(f"{base}/api/books/ill_book/illustrations/fig1.svg", timeout=5) as r2:
+                    cd = r2.headers.get("Content-Disposition") or ""
+                    csp = r2.headers.get("Content-Security-Policy") or ""
+                    self.assertIn("attachment", cd.lower())
+                    self.assertIn("sandbox", csp.lower())
+
+    def test_secret_store_includes_tts_keys(self) -> None:
+        import secret_store
+
+        self.assertIn("ELEVENLABS_API_KEY", secret_store.API_SECRET_KEYS)
+        self.assertIn("CUSTOM_TTS_API_KEY", secret_store.API_SECRET_KEYS)
+
+
 if __name__ == "__main__":
     unittest.main()

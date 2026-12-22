@@ -7,5 +7,6 @@ beautifulsoup4==4.15.0
 requests==2.34.2
 pypdf==7.4.1
 defusedxml==0.7.1
-# Optional neural TTS audiobook backend:
-# edge-tts
+cryptography==50.0.2
+# Bundled neural TTS audiobook backend (LGPL-3.0-only AND MIT — see THIRD_PARTY_NOTICES.txt):
+edge-tts==7.4.2

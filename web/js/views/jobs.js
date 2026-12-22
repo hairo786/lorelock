@@ -10,6 +10,8 @@ import {
   streamJob,
 } from "../api.js";
 
+const MAX_LOG_LINES = 2000;
+
 const STATUS_BADGE_STYLE = {
   running: "background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.4);",
   queued: "background:rgba(59,130,246,0.16); color:#60a5fa; border:1px solid rgba(59,130,246,0.4);",
@@ -184,16 +186,34 @@ export async function render(container, params = {}) {
   let selectedJob = null;
   let statusFilter = "all";
   let logLines = [];
-  let preloadedLineCount = 0;
+  let preloadedLines = null;
   let replayCheckIdx = 0;
   let checkingReplayPrefix = false;
   let logSearch = "";
   let autoScroll = true;
   let activeStream = null;
+  let selectSeq = 0;
+  let progressRenderTimer = null;
+  let lastProgressHtml = "";
   let pollTimer = null;
   let tickTimer = null;
   let cancellingIds = new Set();
   let clearingHistory = false;
+
+  function clearProgressTimer() {
+    if (progressRenderTimer !== null) {
+      clearTimeout(progressRenderTimer);
+      progressRenderTimer = null;
+    }
+  }
+
+  function scheduleProgressBarRender() {
+    if (aborted || progressRenderTimer !== null) return;
+    progressRenderTimer = setTimeout(() => {
+      progressRenderTimer = null;
+      if (!aborted) renderProgressBar();
+    }, 120);
+  }
 
   function closeActiveStream() {
     if (!activeStream) return;
@@ -364,7 +384,7 @@ export async function render(container, params = {}) {
     }
 
     if (visible.length === 0) {
-      term.innerHTML = `<div style="color:#64748b;">${
+      term.innerHTML = `<div data-placeholder="1" style="color:#64748b;">${
         selectedJobId
           ? logLines.length === 0
             ? "Waiting for log output..."
@@ -374,7 +394,8 @@ export async function render(container, params = {}) {
       return;
     }
 
-    term.innerHTML = visible
+    const rendered = visible.length > MAX_LOG_LINES ? visible.slice(-MAX_LOG_LINES) : visible;
+    term.innerHTML = rendered
       .map((line) => {
         const color = classifyLogLineColor(line);
         const colorStyle = color ? ` color:${color};` : "";
@@ -393,12 +414,18 @@ export async function render(container, params = {}) {
     const wrap = container.querySelector("#jobs-progress-wrap");
     if (!wrap) return;
     if (!selectedJob || !isJobActive(normalizeStatus(selectedJob.status))) {
-      wrap.innerHTML = "";
+      if (lastProgressHtml !== "") {
+        wrap.innerHTML = "";
+        lastProgressHtml = "";
+      }
       return;
     }
     const prog = parseJobProgress(logLines);
     if (!prog) {
-      wrap.innerHTML = "";
+      if (lastProgressHtml !== "") {
+        wrap.innerHTML = "";
+        lastProgressHtml = "";
+      }
       return;
     }
     const hasCount = prog.total > 0;
@@ -430,7 +457,7 @@ export async function render(container, params = {}) {
       : prog.stage
       ? `${pct}%`
       : "";
-    wrap.innerHTML = `
+    const nextHtml = `
       <div style="margin-bottom:0.7rem; padding:0.55rem 0.75rem; border-radius:6px; background:rgba(99,102,241,0.08); border:1px solid rgba(99,102,241,0.28);">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; font-size:0.78rem; margin-bottom:0.35rem; color:var(--text-secondary, #cbd5e1);">
           <span>${escapeHtml(leftTitle)}</span>
@@ -441,22 +468,31 @@ export async function render(container, params = {}) {
         </div>
       </div>
     `;
+    if (nextHtml !== lastProgressHtml) {
+      wrap.innerHTML = nextHtml;
+      lastProgressHtml = nextHtml;
+    }
   }
 
   function appendLogLine(lineText) {
     // Guard against duplicate history lines if GET /api/jobs/{id} preloaded logs and SSE replays from 0
-    if (checkingReplayPrefix && replayCheckIdx < preloadedLineCount) {
-      if (logLines[replayCheckIdx] === lineText) {
+    if (checkingReplayPrefix && preloadedLines && replayCheckIdx < preloadedLines.length) {
+      if (preloadedLines[replayCheckIdx] === lineText) {
         replayCheckIdx += 1;
-        if (replayCheckIdx >= preloadedLineCount) {
+        if (replayCheckIdx >= preloadedLines.length) {
           checkingReplayPrefix = false;
+          preloadedLines = null;
         }
         return;
       }
       checkingReplayPrefix = false;
+      preloadedLines = null;
     }
 
     logLines.push(lineText);
+    if (logLines.length > MAX_LOG_LINES) {
+      logLines.splice(0, logLines.length - MAX_LOG_LINES);
+    }
     const term = container.querySelector("#jobs-terminal-output");
     const countEl = container.querySelector("#jobs-log-count");
     if (!term) return;
@@ -468,7 +504,11 @@ export async function render(container, params = {}) {
     }
 
     if (!query || lineText.toLowerCase().includes(query)) {
-      if (logLines.length === 1 && term.firstElementChild?.textContent === "Waiting for log output...") {
+      if (
+        term.childElementCount === 1 &&
+        (term.firstElementChild?.dataset?.placeholder === "1" ||
+          term.firstElementChild?.textContent === "Waiting for log output...")
+      ) {
         term.innerHTML = "";
       }
       const div = document.createElement("div");
@@ -478,11 +518,14 @@ export async function render(container, params = {}) {
       if (color) div.style.color = color;
       div.textContent = lineText || "\u00a0";
       term.appendChild(div);
+      while (term.childElementCount > MAX_LOG_LINES) {
+        term.removeChild(term.firstElementChild);
+      }
       if (autoScroll) {
         term.scrollTop = term.scrollHeight;
       }
     }
-    renderProgressBar();
+    scheduleProgressBarRender();
   }
 
   function renderConsoleHeaderAndBanner() {
@@ -616,10 +659,13 @@ export async function render(container, params = {}) {
   }
 
   async function selectJob(jobId) {
+    const mySeq = ++selectSeq;
     closeActiveStream();
+    clearProgressTimer();
+    lastProgressHtml = "";
     selectedJobId = jobId || "";
     logLines = [];
-    preloadedLineCount = 0;
+    preloadedLines = null;
     replayCheckIdx = 0;
     checkingReplayPrefix = false;
 
@@ -629,24 +675,28 @@ export async function render(container, params = {}) {
     renderTerminalLines();
 
     if (!selectedJobId) return;
+    const targetJobId = selectedJobId;
 
     let detail = selectedJob;
     try {
-      const fetched = await apiGet(`/api/jobs/${encodeURIComponent(selectedJobId)}`);
-      if (aborted) return;
+      const fetched = await apiGet(`/api/jobs/${encodeURIComponent(targetJobId)}`);
+      if (aborted || mySeq !== selectSeq) return;
       if (fetched && typeof fetched === "object") {
         detail = fetched.job || fetched;
         selectedJob = detail;
         renderConsoleHeaderAndBanner();
       }
     } catch {
+      if (aborted || mySeq !== selectSeq) return;
       // Fall back to list entry + SSE
     }
 
+    if (aborted || mySeq !== selectSeq) return;
+
     const existingLogs = normalizeLogLines(detail?.logs || detail?.output);
     if (existingLogs.length > 0) {
-      logLines = existingLogs;
-      preloadedLineCount = existingLogs.length;
+      preloadedLines = existingLogs;
+      logLines = existingLogs.length > MAX_LOG_LINES ? existingLogs.slice(-MAX_LOG_LINES) : [...existingLogs];
       replayCheckIdx = 0;
       checkingReplayPrefix = true;
       renderTerminalLines();
@@ -654,14 +704,15 @@ export async function render(container, params = {}) {
 
     const active = !detail || isJobActive(detail.status) || existingLogs.length === 0;
     if (active && typeof streamJob === "function") {
+      closeActiveStream();
       activeStream = streamJob(
-        selectedJobId,
+        targetJobId,
         (logEvent) => {
-          if (aborted) return;
+          if (aborted || mySeq !== selectSeq) return;
           appendLogLine(formatLogEvent(logEvent));
         },
         (statusEvent) => {
-          if (aborted) return;
+          if (aborted || mySeq !== selectSeq) return;
           const nextStatus =
             typeof statusEvent === "string"
               ? statusEvent
@@ -674,13 +725,13 @@ export async function render(container, params = {}) {
             typeof statusEvent === "object" && statusEvent !== null ? statusEvent.error : undefined;
 
           selectedJob = {
-            ...(selectedJob || { id: selectedJobId }),
+            ...(selectedJob || { id: targetJobId }),
             status: nextStatus,
             ...(exitCode !== undefined ? { exit_code: exitCode } : {}),
             ...(errorMsg !== undefined ? { error: errorMsg } : {}),
           };
 
-          const idx = jobs.findIndex((j) => getJobId(j) === selectedJobId);
+          const idx = jobs.findIndex((j) => getJobId(j) === targetJobId);
           if (idx >= 0) {
             jobs[idx] = { ...jobs[idx], ...selectedJob };
           }
@@ -853,7 +904,7 @@ export async function render(container, params = {}) {
 
     container.querySelector("#btn-clear-log")?.addEventListener("click", () => {
       logLines = [];
-      preloadedLineCount = 0;
+      preloadedLines = null;
       checkingReplayPrefix = false;
       renderTerminalLines();
     });
@@ -922,6 +973,7 @@ export async function render(container, params = {}) {
   return () => {
     aborted = true;
     closeActiveStream();
+    clearProgressTimer();
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;

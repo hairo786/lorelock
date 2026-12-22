@@ -28,8 +28,8 @@ function ensureStyles() {
       color: var(--text-primary, #e6eaf2);
     }
     .bb-card {
-      background: var(--bg-card, #171a21);
-      border: 1px solid var(--border-color, #2a2f3b);
+      background: var(--bg-surface, #171a21);
+      border: 1px solid var(--border-subtle, #2a2f3b);
       border-radius: 10px;
       padding: 16px;
     }
@@ -63,7 +63,7 @@ function ensureStyles() {
     .bb-textarea {
       background: var(--bg-input, #0f1117);
       color: var(--text-primary, #e6eaf2);
-      border: 1px solid var(--border-color, #2e3442);
+      border: 1px solid var(--border-subtle, #2e3442);
       border-radius: 6px;
       padding: 7px 10px;
       font-size: 0.875rem;
@@ -96,7 +96,7 @@ function ensureStyles() {
       font-weight: 500;
       font-family: inherit;
       border-radius: 6px;
-      border: 1px solid var(--border-color, #2e3442);
+      border: 1px solid var(--border-subtle, #2e3442);
       background: var(--bg-elevated, #212632);
       color: var(--text-primary, #e6eaf2);
       cursor: pointer;
@@ -138,7 +138,7 @@ function ensureStyles() {
       gap: 10px;
       margin-top: 14px;
       padding-top: 14px;
-      border-top: 1px solid var(--border-color, #2a2f3b);
+      border-top: 1px solid var(--border-subtle, #2a2f3b);
     }
     .bb-stat-pill {
       display: inline-flex;
@@ -147,7 +147,7 @@ function ensureStyles() {
       padding: 5px 10px;
       border-radius: 6px;
       background: var(--bg-input, #0f1117);
-      border: 1px solid var(--border-color, #2a2f3b);
+      border: 1px solid var(--border-subtle, #2a2f3b);
       font-size: 0.8rem;
     }
     .bb-stat-label {
@@ -189,7 +189,7 @@ function ensureStyles() {
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
-      border-bottom: 1px solid var(--border-color, #2a2f3b);
+      border-bottom: 1px solid var(--border-subtle, #2a2f3b);
       padding-bottom: 10px;
     }
     .bb-tab-btn {
@@ -267,7 +267,7 @@ function ensureStyles() {
       border-radius: 999px;
       font-size: 0.78rem;
       background: var(--bg-elevated, #222734);
-      border: 1px solid var(--border-color, #313849);
+      border: 1px solid var(--border-subtle, #313849);
       color: var(--text-primary, #e6eaf2);
     }
     .bb-chip-warn {
@@ -301,7 +301,7 @@ function ensureStyles() {
     }
     .bb-char-card {
       background: var(--bg-input, #0f1117);
-      border: 1px solid var(--border-color, #2a2f3b);
+      border: 1px solid var(--border-subtle, #2a2f3b);
       border-radius: 8px;
       padding: 13px;
       display: flex;
@@ -349,7 +349,7 @@ function ensureStyles() {
     }
     .bb-ladder-card {
       background: var(--bg-input, #0f1117);
-      border: 1px solid var(--border-color, #2a2f3b);
+      border: 1px solid var(--border-subtle, #2a2f3b);
       border-radius: 8px;
       overflow: hidden;
     }
@@ -373,11 +373,11 @@ function ensureStyles() {
     }
     .bb-ladder-body {
       padding: 10px 14px;
-      border-top: 1px solid var(--border-color, #2a2f3b);
+      border-top: 1px solid var(--border-subtle, #2a2f3b);
     }
     .bb-table-wrap {
       overflow-x: auto;
-      border: 1px solid var(--border-color, #2a2f3b);
+      border: 1px solid var(--border-subtle, #2a2f3b);
       border-radius: 8px;
       background: var(--bg-input, #0f1117);
     }
@@ -394,11 +394,11 @@ function ensureStyles() {
       letter-spacing: 0.04em;
       color: var(--text-muted, #9aa4b5);
       background: var(--bg-elevated, #1c202a);
-      border-bottom: 1px solid var(--border-color, #2a2f3b);
+      border-bottom: 1px solid var(--border-subtle, #2a2f3b);
     }
     .bb-table td {
       padding: 9px 12px;
-      border-bottom: 1px solid var(--border-color, #232833);
+      border-bottom: 1px solid var(--border-subtle, #232833);
       vertical-align: top;
     }
     .bb-table tr:last-child td {
@@ -428,7 +428,7 @@ function ensureStyles() {
       align-items: start;
       padding: 10px 12px;
       background: var(--bg-input, #0f1117);
-      border: 1px solid var(--border-color, #2a2f3b);
+      border: 1px solid var(--border-subtle, #2a2f3b);
       border-radius: 8px;
     }
     .bb-recap-row.bb-dirty {
@@ -468,7 +468,7 @@ function ensureStyles() {
       align-items: center;
       padding: 6px 8px;
       background: var(--bg-input, #0f1117);
-      border: 1px solid var(--border-color, #2a2f3b);
+      border: 1px solid var(--border-subtle, #2a2f3b);
       border-radius: 6px;
     }
     .bb-modal-actions {
@@ -477,7 +477,7 @@ function ensureStyles() {
       gap: 8px;
       margin-top: 16px;
       padding-top: 12px;
-      border-top: 1px solid var(--border-color, #2a2f3b);
+      border-top: 1px solid var(--border-subtle, #2a2f3b);
     }
     .bb-modal-warn-banner {
       padding: 8px 10px;
@@ -498,8 +498,8 @@ function ensureStyles() {
       padding: 16px;
     }
     .bb-fallback-dialog {
-      background: var(--bg-card, #171a21);
-      border: 1px solid var(--border-color, #2a2f3b);
+      background: var(--bg-surface, #171a21);
+      border: 1px solid var(--border-subtle, #2a2f3b);
       border-radius: 10px;
       width: min(640px, 100%);
       max-height: 90vh;
@@ -514,7 +514,7 @@ function ensureStyles() {
       padding: 8px 12px;
       border-radius: 6px;
       background: var(--bg-input, #0f1117);
-      border: 1px solid var(--border-color, #2a2f3b);
+      border: 1px solid var(--border-subtle, #2a2f3b);
       font-size: 0.85rem;
     }
     .bb-prop-list {
@@ -528,7 +528,7 @@ function ensureStyles() {
       padding: 8px 10px;
       border-radius: 6px;
       background: var(--bg-input, #0f1117);
-      border: 1px solid var(--border-color, #2a2f3b);
+      border: 1px solid var(--border-subtle, #2a2f3b);
       font-size: 0.82rem;
     }
     .bb-prop-snippet {
@@ -2748,7 +2748,7 @@ export async function render(container, params = {}) {
       ? packs
           .map(
             (p) => `
-          <div style="border:1px solid var(--border-color,#2a2f3b);border-radius:8px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:12px;">
+          <div style="border:1px solid var(--border-subtle, #2a2f3b);border-radius:8px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:12px;">
             <div>
               <div style="font-weight:600;font-size:0.9rem;">
                 ${escapeHtml(p.name)}

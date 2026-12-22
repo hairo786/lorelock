@@ -1,0 +1,35 @@
+# Git & IDE metadata
+.git/
+.gitignore
+.github/
+
+# Local secrets & environment files (NEVER bake into Docker images)
+.env
+.env.*
+!.env.example
+
+# Python virtualenvs & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Personal manuscripts, translations, encrypted vault, catalogs & local tools
+raw/
+work/
+library/
+tools/
+catalog.json
+catalog.json.bak
+_secrets.vault.json
+
+# Build artifacts, logs & tests
+build/
+dist/
+*.log
+debug.log
+.DS_Store
+Thumbs.db
+tests/
+docs/screenshots/

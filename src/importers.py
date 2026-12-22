@@ -66,7 +66,7 @@ _HTML_BLOCK_TAGS = frozenset(
     }
 )
 _EN_CHAPTER_HEADER_RE = re.compile(
-    r"^(?:chapter|ch\.?|part|book|volume|vol\.?|episode|ep\.?|prologue|epilogue)\b.*$",
+    r"^(?:#{1,6}[ \t]+)?(?:chapter|ch\.?|part|book|volume|vol\.?|episode|ep\.?|prologue|epilogue)\b.*$",
     re.IGNORECASE,
 )
 _META_CHARSET_RE = re.compile(
@@ -1007,32 +1007,37 @@ def parse_feed_xml(xml_bytes: bytes, *, base_url: str = "") -> dict[str, Any]:
     raise ValueError(f"Unsupported XML feed root element <{root_name}>.")
 
 
-def _load_catalog_list(catalog_path: Path) -> list[dict[str, str]]:
-    """Read `catalog.json` entries as a normalized list."""
+def _load_catalog_list(catalog_path: Path) -> list[dict[str, Any]]:
+    """Read `catalog.json` entries as a normalized list while preserving extra metadata keys."""
     if not catalog_path.is_file():
         return []
     raw = json.loads(catalog_path.read_text(encoding="utf-8"))
     items = raw.get("books", []) if isinstance(raw, dict) else raw
     if not isinstance(items, list):
         return []
-    entries: list[dict[str, str]] = []
+    entries: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
         item_slug = str(item.get("slug", "")).strip()
         if not item_slug:
             continue
-        entry = {
-            "slug": item_slug,
-            "zh_title": str(item.get("zh_title", "")).strip(),
-            "en_title": str(item.get("en_title", "")).strip(),
-            "author": str(item.get("author", "")).strip(),
-            "genre": str(item.get("genre", "")).strip(),
-            "book_id": str(item.get("book_id", "")).strip(),
-        }
+        entry: dict[str, Any] = dict(item)
+        entry.update(
+            {
+                "slug": item_slug,
+                "zh_title": str(item.get("zh_title", "")).strip(),
+                "en_title": str(item.get("en_title", "")).strip(),
+                "author": str(item.get("author", "")).strip(),
+                "genre": str(item.get("genre", "")).strip(),
+                "book_id": str(item.get("book_id", "")).strip(),
+            }
+        )
         raw_lang = str(item.get("source_lang", "")).strip()
         if raw_lang:
             entry["source_lang"] = lang_profiles.normalize_source_lang(raw_lang)
+        elif "source_lang" in entry:
+            del entry["source_lang"]
         entries.append(entry)
     return entries
 
@@ -1124,7 +1129,7 @@ def append_clipped_chapter(
                 "book_id": "",
                 "workspace_id": str(workspace_id or "default").strip().lower() or "default",
             }
-            if resolved_lang in ("zh", "ja", "ko"):
+            if resolved_lang in lang_profiles.SUPPORTED_SOURCE_LANGS:
                 new_entry["source_lang"] = resolved_lang
             entries.append(new_entry)
             atomic_write_json(catalog_path, entries, backup=catalog_path.is_file())

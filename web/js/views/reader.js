@@ -1,4 +1,4 @@
-import { apiDelete, apiGet, apiPost, apiPut, closeModal, escapeHtml, formatNumber, showModal, showToast } from "../api.js";
+import { apiDelete, apiGet, apiPost, apiPut, closeModal, escapeHtml, formatNumber, formatUsd, showModal, showToast } from "../api.js";
 import { openAudiobookModal } from "../audiobook_modal.js";
 import { store } from "../state.js";
 import {
@@ -46,11 +46,13 @@ export async function render(container, params = {}) {
   const state = {
     books: [],
     slug: params?.slug || store?.getSelectedSlug?.() || "",
+    bookTitle: "",
     chapters: [],
     currentIndex: params?.chapter !== undefined && params?.chapter !== null && params?.chapter !== ""
       ? Number(params.chapter)
       : null,
     currentChapter: null,
+    chapterReqSeq: 0,
     filterStatus: "all",
     searchQuery: "",
     viewMode: getStoredSetting(STORAGE_MODE_KEY, "reading", (v) => VALID_MODES.has(v)),
@@ -342,6 +344,16 @@ export async function render(container, params = {}) {
     if (nextBtn) nextBtn.disabled = !next;
   }
 
+  function resolveBookTitle() {
+    const det = state.bookDetail;
+    const fromDetail = det?.en_title || det?.meta?.en_title || det?.title || "";
+    if (fromDetail) return String(fromDetail).trim();
+    const bookObj = state.books.find((b) => b.slug === state.slug);
+    const fromList = bookObj?.en_title || bookObj?.meta?.en_title || bookObj?.title || "";
+    if (fromList) return String(fromList).trim();
+    return "";
+  }
+
   async function loadBooks() {
     try {
       const payload = await apiGet("/api/books");
@@ -353,6 +365,7 @@ export async function render(container, params = {}) {
         );
         state.slug = (translatedBook || state.books[0]).slug;
       }
+      state.bookTitle = resolveBookTitle();
       if (state.slug && typeof store?.setSelectedSlug === "function") {
         store.setSelectedSlug(state.slug);
       }
@@ -362,6 +375,7 @@ export async function render(container, params = {}) {
   }
 
   async function loadBookChapters(libraryPromise = null) {
+    state.chapterReqSeq += 1;
     collab.disconnectCrdtWs();
     clearPrefetchTimer();
     chapterDetailCache.clear();
@@ -369,6 +383,7 @@ export async function render(container, params = {}) {
     state.currentChapter = null;
     state.noTranslation = false;
     state.bookDetail = null;
+    state.bookTitle = "";
     state.illustrations = [];
     state.remoteChapterUpdate = null;
     if (!state.slug) return;
@@ -391,6 +406,7 @@ export async function render(container, params = {}) {
       ]);
       if (state.disposed || state.slug !== activeSlug) return;
       state.bookDetail = detailRes || null;
+      state.bookTitle = resolveBookTitle();
       state.illustrations = Array.isArray(illRes?.illustrations) ? illRes.illustrations : [];
 
       const list = [...normalizeChaptersList(first)];
@@ -470,24 +486,26 @@ export async function render(container, params = {}) {
     collab.disconnectCrdtWs();
     clearPrefetchTimer();
 
+    const reqSeq = ++state.chapterReqSeq;
+    const activeSlug = state.slug;
     const targetIdx = Number(chapterIndex);
     const cachedEntry = !opts?.forceReload ? chapterDetailCache.get(targetIdx) : null;
     state.currentIndex = targetIdx;
     state.activeFnId = "";
     state.remoteChapterUpdate = null;
 
-    trackCurrentChapter(state.currentIndex);
+    trackCurrentChapter(targetIdx);
     collab.sendPresenceHeartbeat(false);
 
     if (syncUrl) {
-      const targetHash = `#/reader/${encodeURIComponent(state.slug)}/${state.currentIndex}`;
+      const targetHash = `#/reader/${encodeURIComponent(activeSlug)}/${targetIdx}`;
       if (window.location.hash !== targetHash) {
         window.history.replaceState(null, "", targetHash);
       }
       window.scrollTo?.({ top: 0, behavior: "smooth" });
     }
 
-    const listItem = state.chapters.find((c) => Number(c.index) === state.currentIndex) || null;
+    const listItem = state.chapters.find((c) => Number(c.index) === targetIdx) || null;
     if (cachedEntry) {
       state.loadingChapter = false;
       state.currentChapter = { ...(listItem || {}), ...(cachedEntry.chapter || {}) };
@@ -506,25 +524,25 @@ export async function render(container, params = {}) {
     renderUI();
 
     try {
-      const detail = await apiGet(`/api/books/${encodeURIComponent(state.slug)}/chapters/${state.currentIndex}`);
-      if (state.disposed) return;
+      const detail = await apiGet(`/api/books/${encodeURIComponent(activeSlug)}/chapters/${targetIdx}`);
+      if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return;
       const chapterObj = detail?.chapter && typeof detail.chapter === "object" ? detail.chapter : detail;
       const version = Number(detail?.version ?? chapterObj?.version ?? 1);
       if (chapterObj) {
-        cacheChapterDetail(state.currentIndex, { chapter: chapterObj, version });
+        cacheChapterDetail(targetIdx, { chapter: chapterObj, version });
       }
       state.currentChapter = { ...(listItem || {}), ...(chapterObj || {}) };
       state.chapterVersion = version;
     } catch (err) {
-      if (state.disposed) return;
+      if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return;
       if (listItem) {
         state.currentChapter = { ...listItem };
         state.chapterVersion = Number(listItem?.version ?? 1);
       } else {
-        showToast?.(`Failed to load chapter ${chapterIndex}: ${err.message || err}`, "error");
+        showToast?.(`Failed to load chapter ${targetIdx}: ${err.message || err}`, "error");
       }
     } finally {
-      if (!state.disposed) {
+      if (!state.disposed && reqSeq === state.chapterReqSeq && state.slug === activeSlug) {
         state.loadingChapter = false;
         state.draftText = String(state.currentChapter?.translation || "");
         state.dirty = false;
@@ -792,6 +810,7 @@ export async function render(container, params = {}) {
                 <option value="anthropic">anthropic</option>
                 <option value="gemini">gemini</option>
                 <option value="deepseek">deepseek</option>
+                <option value="openrouter">OpenRouter (1-Key All Models)</option>
                 <option value="local">local</option>
               </select>
             </div>
@@ -1995,6 +2014,7 @@ export async function render(container, params = {}) {
       );
       state.slug = (translatedBook || state.books[0]).slug;
     }
+    state.bookTitle = resolveBookTitle();
   }
 
   if (state.slug) {

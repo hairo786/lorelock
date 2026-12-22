@@ -27,6 +27,8 @@ API_SECRET_KEYS: tuple[str, ...] = (
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
     "LOCAL_API_KEY",
+    "ELEVENLABS_API_KEY",
+    "CUSTOM_TTS_API_KEY",
 )
 _API_SECRET_KEY_SET: frozenset[str] = frozenset(API_SECRET_KEYS)
 _DPAPI_ENTROPY = b"LoreLockStudio.SecretVault.v1"
@@ -153,12 +155,19 @@ def _atomic_write_text_no_backup(path: Path, content: str, *, mode: int | None =
     """Atomically write UTF-8 text without creating any `.bak` copy."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{uuid.uuid4().hex[:8]}")
-    tmp.write_text(content, encoding="utf-8")
     if mode is not None and os.name != "nt":
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
         try:
-            os.chmod(tmp, mode)
-        except OSError:
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    else:
+        tmp.write_text(content, encoding="utf-8")
     os.replace(tmp, path)
     if mode is not None and os.name != "nt":
         try:

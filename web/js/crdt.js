@@ -266,13 +266,16 @@ export class RGADocument {
 
   diffAndApply(newText) {
     const oldText = this.text();
-    if (oldText === newText) return [];
-    const oldLen = oldText.length;
-    const newLen = newText.length;
+    const targetText = String(newText ?? "");
+    if (oldText === targetText) return [];
+    const oldChars = Array.from(oldText);
+    const newChars = Array.from(targetText);
+    const oldLen = oldChars.length;
+    const newLen = newChars.length;
     const limit = Math.min(oldLen, newLen);
 
     let prefix = 0;
-    while (prefix < limit && oldText[prefix] === newText[prefix]) {
+    while (prefix < limit && oldChars[prefix] === newChars[prefix]) {
       prefix += 1;
     }
 
@@ -280,13 +283,13 @@ export class RGADocument {
     while (
       suffix < oldLen - prefix &&
       suffix < newLen - prefix &&
-      oldText[oldLen - 1 - suffix] === newText[newLen - 1 - suffix]
+      oldChars[oldLen - 1 - suffix] === newChars[newLen - 1 - suffix]
     ) {
       suffix += 1;
     }
 
     const delLen = oldLen - prefix - suffix;
-    const insText = newText.slice(prefix, newLen - suffix);
+    const insText = newChars.slice(prefix, newLen - suffix).join("");
 
     const ops = [];
     if (delLen > 0) {

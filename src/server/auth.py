@@ -247,7 +247,7 @@ def required_role_for_request(method: str, raw_path: str) -> str | None:
     if path.startswith("/api/ws/collab/"):
         return "reader"
 
-    # Admin-only auth, workspaces CRUD, TLS, DB sync, Windows Task Scheduler mutation, & provider settings
+    # Admin-only auth, workspaces CRUD, TLS, DB sync, filesystem sync, Windows Task Scheduler mutation, & provider settings
     if (
         path.startswith("/api/auth/users")
         or (path == "/api/workspaces" and upper_method != "GET")
@@ -256,6 +256,7 @@ def required_role_for_request(method: str, raw_path: str) -> str | None:
         or path == "/api/auth/reset-token"
         or path == "/api/settings/providers"
         or path.startswith("/api/settings/providers/")
+        or path == "/api/library/sync"
         or (upper_method == "POST" and path == "/api/security/tls/generate")
         or (upper_method == "POST" and path == "/api/db/sync")
         or (upper_method == "POST" and path == "/api/system/shutdown")
@@ -271,8 +272,8 @@ def required_role_for_request(method: str, raw_path: str) -> str | None:
     ):
         return "admin"
 
-    # Personal bookshelf CRUD for logged-in readers (sync & bundle import mutate workspace -> editor)
-    if path == "/api/library/sync" or path == "/api/bundles/import":
+    # Personal bookshelf CRUD for logged-in readers (bundle import mutates workspace -> editor)
+    if path == "/api/bundles/import":
         return "editor"
     if path == "/api/library" or path.startswith("/api/library/"):
         return "reader"
@@ -716,11 +717,15 @@ class AuthStore:
                 )
                 user["workspace"] = primary_ws
                 user["workspaces"] = ws_list
+            password_changed = False
             if payload.get("password"):
                 user["password_hash"] = hash_password(str(payload["password"]))
+                password_changed = True
 
             doc["users"][idx] = user
             self._save_users_doc_unlocked(doc)
+            if password_changed or not new_active:
+                self._revoke_user_sessions_unlocked(str(user.get("id") or ""))
             return self._sanitize_user(user, include_tokens=True)
 
     def reassign_workspace_users(
@@ -808,6 +813,22 @@ class AuthStore:
             user["password_hash"] = hash_password(new_password)
             doc["users"][idx] = user
             self._save_users_doc_unlocked(doc)
+            self._revoke_user_sessions_unlocked(str(user.get("id") or ""))
+
+    def _revoke_user_sessions_unlocked(self, user_id: str) -> None:
+        """Remove all persisted sessions belonging to `user_id`."""
+        if not user_id:
+            return
+        sdoc = self._load_sessions_doc_unlocked()
+        sessions = sdoc["sessions"]
+        kept = {
+            k: v
+            for k, v in sessions.items()
+            if isinstance(v, dict) and str(v.get("user_id") or "") != user_id
+        }
+        if len(kept) != len(sessions):
+            sdoc["sessions"] = kept
+            self._save_sessions_doc_unlocked(sdoc)
 
     # ------------------------------------------------------------------
     # One-time password reset tokens & optional SMTP delivery
@@ -975,6 +996,11 @@ class AuthStore:
 
     def _record_failure_unlocked(self, client_ip: str, username: str) -> None:
         now = time.monotonic()
+        cutoff = now - RATE_LIMIT_WINDOW_SECONDS
+        if len(self._failed_attempts) >= 4096:
+            stale = [k for k, dq in self._failed_attempts.items() if not dq or dq[-1] < cutoff]
+            for sk in stale:
+                self._failed_attempts.pop(sk, None)
         for key in self._rate_limit_keys(client_ip, username):
             self._failed_attempts[key].append(now)
 

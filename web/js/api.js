@@ -134,6 +134,7 @@ export function showToast(message, type = "info") {
 }
 
 let activeKeyHandler = null;
+let activeModalOnClose = null;
 
 export function closeModal() {
   const root = document.getElementById("modal-root");
@@ -145,13 +146,23 @@ export function closeModal() {
     document.removeEventListener("keydown", activeKeyHandler);
     activeKeyHandler = null;
   }
+  const onClose = activeModalOnClose;
+  activeModalOnClose = null;
+  if (typeof onClose === "function") {
+    try {
+      onClose();
+    } catch (err) {
+      console.error("Modal onClose error:", err);
+    }
+  }
 }
 
-export function showModal({ title = "", bodyHtml = "", onMount = null, footerHtml = "", size = "md" } = {}) {
+export function showModal({ title = "", bodyHtml = "", onMount = null, onClose = null, footerHtml = "", size = "md" } = {}) {
   const root = document.getElementById("modal-root");
   if (!root) return;
 
   closeModal();
+  activeModalOnClose = typeof onClose === "function" ? onClose : null;
 
   const sizeClass = size === "lg" ? " modal-lg" : "";
   root.innerHTML = `

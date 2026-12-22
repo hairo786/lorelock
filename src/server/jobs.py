@@ -34,6 +34,7 @@ from app_paths import (  # noqa: E402
 )
 import secret_store  # noqa: E402
 from .store import (
+    ConflictError,
     WorkspaceStore,
     atomic_write_json,
     resolve_contained_path,
@@ -154,6 +155,8 @@ class JobManager:
         self._persist_lock = threading.Lock()
         self._jobs: dict[str, JobRecord] = {}
         self._parser_flags_cache: dict[str, set[str]] = {}
+        self._secret_cache_key: tuple[int, tuple[str, ...]] | None = None
+        self._secret_cache_values: list[str] = []
 
         if str(self.src_dir) not in sys.path:
             sys.path.insert(0, str(self.src_dir))
@@ -288,12 +291,22 @@ class JobManager:
         return env
 
     def _active_secret_values(self) -> list[str]:
-        """Collect non-empty API secret values from process env and vault for log redaction."""
-        values: list[str] = []
-        for key in secret_store.API_SECRET_KEYS:
-            val = os.environ.get(key, "").strip()
-            if val:
-                values.append(val)
+        """Collect non-empty API secret values from process env and vault (cached by vault mtime)."""
+        env_vals = tuple(
+            os.environ.get(key, "").strip() for key in secret_store.API_SECRET_KEYS
+        )
+        vault_path = secret_store.vault_path_for(self.root_dir)
+        try:
+            vault_mtime_ns = vault_path.stat().st_mtime_ns if vault_path.is_file() else -1
+        except OSError:
+            vault_mtime_ns = -1
+
+        cache_key = (vault_mtime_ns, env_vals)
+        with self._lock:
+            if self._secret_cache_key == cache_key:
+                return list(self._secret_cache_values)
+
+        values: list[str] = [v for v in env_vals if v]
         try:
             vault = secret_store.load_secrets(self.root_dir, auto_migrate=False)
             for val in vault.values():
@@ -301,7 +314,29 @@ class JobManager:
                     values.append(val)
         except Exception:
             pass
+
+        with self._lock:
+            self._secret_cache_key = cache_key
+            self._secret_cache_values = list(values)
         return values
+
+    def _validate_contained_option_path(self, raw_path: Any, *, field_name: str) -> str | None:
+        """Ensure optional filesystem path arguments stay inside `self.root_dir` and reject UNC paths."""
+        if raw_path is None or str(raw_path).strip() == "":
+            return None
+        cleaned = str(raw_path).strip()
+        if cleaned.startswith("\\\\") or cleaned.startswith("//"):
+            raise ValueError(f"UNC/network paths are not allowed for {field_name!r}.")
+        candidate = Path(cleaned)
+        if not candidate.is_absolute():
+            candidate = self.root_dir / candidate
+        resolved = candidate.resolve()
+        root_resolved = self.root_dir.resolve()
+        if resolved != root_resolved and not resolved.is_relative_to(root_resolved):
+            raise ValueError(
+                f"Option {field_name!r} path must remain inside the LoreLock workspace root."
+            )
+        return str(resolved)
 
     def _append_log_and_broadcast(self, job: JobRecord, line: str) -> None:
         """Append one log line to ring buffer (redacting secrets) and fan out to SSE subscribers."""
@@ -449,7 +484,10 @@ class JobManager:
                     cmd.append("--no-parallel-recaps")
             self._append_opt(cmd, "--source-lang", options.get("source_lang"), flags)
             self._append_opt(cmd, "--glossary-pack", options.get("glossary_pack"), flags)
-            self._append_opt(cmd, "--seed-glossary", options.get("seed_glossary"), flags)
+            safe_seed = self._validate_contained_option_path(
+                options.get("seed_glossary"), field_name="seed_glossary"
+            )
+            self._append_opt(cmd, "--seed-glossary", safe_seed, flags)
             return cmd
 
         if job_type == "repair":
@@ -606,17 +644,12 @@ class JobManager:
 
             self._append_opt(cmd, "--source-lang", options.get("source_lang"), flags)
             self._append_opt(cmd, "--target-lang", options.get("target_lang"), flags)
-            self._append_opt(cmd, "--calques", options.get("calques"), flags)
+            safe_calques = self._validate_contained_option_path(
+                options.get("calques"), field_name="calques"
+            )
+            self._append_opt(cmd, "--calques", safe_calques, flags)
             if "lookahead_pct" in options and options.get("lookahead_pct") is not None:
                 self._append_opt(cmd, "--lookahead-pct", options.get("lookahead_pct"), flags)
-            raw_max_cost = options.get("max_cost")
-            if raw_max_cost not in (None, ""):
-                try:
-                    max_cost_val = float(raw_max_cost)
-                except (TypeError, ValueError):
-                    max_cost_val = 0.0
-                if max_cost_val > 0:
-                    self._append_opt(cmd, "--max-cost", f"{max_cost_val:g}", flags)
             return cmd
 
         if job_type == "audit":
@@ -647,7 +680,10 @@ class JobManager:
             self._append_opt(cmd, "--sample", options.get("sample"), flags)
             self._append_opt(cmd, "--source-lang", options.get("source_lang"), flags)
             self._append_opt(cmd, "--glossary-pack", options.get("glossary_pack"), flags)
-            self._append_opt(cmd, "--seed-glossary", options.get("seed_glossary"), flags)
+            safe_seed = self._validate_contained_option_path(
+                options.get("seed_glossary"), field_name="seed_glossary"
+            )
+            self._append_opt(cmd, "--seed-glossary", safe_seed, flags)
             return cmd
 
         if job_type == "factory":
@@ -784,7 +820,10 @@ class JobManager:
                 cmd.append("--llm-dialogue-tagger")
             self._append_opt(cmd, "--tagger-provider", options.get("tagger_provider"), flags)
             self._append_opt(cmd, "--tagger-model", options.get("tagger_model"), flags)
-            self._append_opt(cmd, "--ambient-audio", options.get("ambient_audio"), flags)
+            safe_ambient = self._validate_contained_option_path(
+                options.get("ambient_audio"), field_name="ambient_audio"
+            )
+            self._append_opt(cmd, "--ambient-audio", safe_ambient, flags)
             self._append_opt(cmd, "--ambient-volume", options.get("ambient_volume"), flags)
             if options.get("intro_chime") and "--intro-chime" in flags:
                 cmd.append("--intro-chime")
@@ -1022,15 +1061,25 @@ class JobManager:
         else:
             command = self._build_command(clean_type, valid_slug, opts)
 
-        job = JobRecord(
-            job_id=uuid.uuid4().hex[:12],
-            job_type=clean_type,
-            slug=valid_slug,
-            options=opts,
-            status="queued",
-            command=command,
-        )
         with self._lock:
+            if valid_slug and self.has_active_job_for_slug(valid_slug):
+                raise ConflictError(
+                    f"Another job is already queued or running for book {valid_slug!r}."
+                )
+            if clean_type == "repair_batch":
+                for s in opts.get("slugs") or []:
+                    if self.has_active_job_for_slug(str(s)):
+                        raise ConflictError(
+                            f"Another job is already queued or running for book {s!r}."
+                        )
+            job = JobRecord(
+                job_id=uuid.uuid4().hex[:12],
+                job_type=clean_type,
+                slug=valid_slug,
+                options=opts,
+                status="queued",
+                command=command,
+            )
             self._jobs[job.job_id] = job
         self._persist_jobs()
 

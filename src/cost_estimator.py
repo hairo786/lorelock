@@ -20,7 +20,12 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_INPUT_COST_PER_M = 0.75
 GEMINI_OUTPUT_COST_PER_M = 3.75
+GEMINI_3_8_FLASH_STANDARD_INPUT_COST_PER_M = llm_client.GEMINI_3_8_FLASH_STANDARD_INPUT_COST_PER_M
+GEMINI_3_8_FLASH_STANDARD_OUTPUT_COST_PER_M = llm_client.GEMINI_3_8_FLASH_STANDARD_OUTPUT_COST_PER_M
+GEMINI_3_8_FLASH_LITE_INPUT_COST_PER_M = llm_client.GEMINI_3_8_FLASH_LITE_INPUT_COST_PER_M
+GEMINI_3_8_FLASH_LITE_OUTPUT_COST_PER_M = llm_client.GEMINI_3_8_FLASH_LITE_OUTPUT_COST_PER_M
 GEMINI_DISCOUNT_MULTIPLIER = 0.5
+get_gemini_pricing = llm_client.get_gemini_pricing
 
 PASS1_ANCHOR_CHAPTER_CAP = 50
 DEFAULT_HANZI_PER_CHAPTER = 2000
@@ -106,11 +111,16 @@ def _price_tokens(
             model,
             {"input": in_tokens, "output": out_tokens},
         )
-    # Gemini 3.8 Flash
+    # Gemini family (supports flash-lite, pro, and date-aware 3.8-flash pricing)
+    g_in, g_out = (
+        get_gemini_pricing(model)
+        if GEMINI_INPUT_COST_PER_M == 0.75 and GEMINI_OUTPUT_COST_PER_M == 3.75
+        else (GEMINI_INPUT_COST_PER_M, GEMINI_OUTPUT_COST_PER_M)
+    )
     mult = GEMINI_DISCOUNT_MULTIPLIER if (batch or service_tier == "flex") else 1.0
     return mult * (
-        (in_tokens / 1_000_000.0) * GEMINI_INPUT_COST_PER_M
-        + (out_tokens / 1_000_000.0) * GEMINI_OUTPUT_COST_PER_M
+        (in_tokens / 1_000_000.0) * g_in
+        + (out_tokens / 1_000_000.0) * g_out
     )
 
 

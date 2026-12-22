@@ -1217,11 +1217,6 @@ export async function render(container, params = {}) {
     container.querySelector("#cfg-single-steps-details")?.addEventListener("toggle", (e) => {
       singleStepsOpen = Boolean(e.currentTarget?.open);
     });
-    container.addEventListener("toggle", (e) => {
-      if (e.target?.id === "cfg-compare-details") {
-        compareOpen = Boolean(e.target.open);
-      }
-    }, true);
 
     container.querySelector("#pl-append-chapters-btn")?.addEventListener("click", () => {
       if (!selectedSlug) return;
@@ -1392,6 +1387,13 @@ export async function render(container, params = {}) {
     });
   }
 
+  const onContainerToggle = (e) => {
+    if (e.target?.id === "cfg-compare-details") {
+      compareOpen = Boolean(e.target.open);
+    }
+  };
+  container.addEventListener("toggle", onContainerToggle, true);
+
   // Initial load: fetch books and default studio settings in parallel
   container.innerHTML = `<div class="card">Loading pipeline studio...</div>`;
 
@@ -1402,7 +1404,10 @@ export async function render(container, params = {}) {
       apiGet("/api/languages").catch(() => null),
       apiGet("/api/glossary-packs").catch(() => ({ packs: [] })),
     ]);
-    if (aborted) return null;
+    if (aborted) {
+      container.removeEventListener("toggle", onContainerToggle, true);
+      return null;
+    }
 
     books = extractBooksList(booksRes);
     glossaryPacks = Array.isArray(packsRes?.packs) ? packsRes.packs : [];
@@ -1439,7 +1444,10 @@ export async function render(container, params = {}) {
     if (selectedSlug) {
       await loadBookDetail(selectedSlug);
     }
-    if (aborted) return null;
+    if (aborted) {
+      container.removeEventListener("toggle", onContainerToggle, true);
+      return null;
+    }
 
     renderView();
     if (selectedSlug) {
@@ -1458,6 +1466,7 @@ export async function render(container, params = {}) {
 
   return () => {
     aborted = true;
+    container.removeEventListener("toggle", onContainerToggle, true);
     if (estimateTimer) {
       clearTimeout(estimateTimer);
       estimateTimer = null;

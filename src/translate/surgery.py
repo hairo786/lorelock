@@ -252,19 +252,37 @@ def build_paragraph_surgery_prompt(
     )
     return "\n".join(sections)
 
-def splice_repaired_paragraphs(
+def _can_replace_full_chapter(
+    cleaned: str,
+    original_blocks: list[str],
+    target_indices: list[int],
+) -> bool:
+    """Return True only when an unmarked `## ` response looks like a genuine full-chapter rewrite."""
+    if not cleaned.startswith("## "):
+        return False
+    if len(cleaned.splitlines()) < 3:
+        return False
+    min_blocks = max(2, len(original_blocks) // 2)
+    if len(_split_paragraphs(cleaned)) < min_blocks:
+        return False
+    if 0 in target_indices and len(target_indices) == 1:
+        return False
+    return True
+
+
+def _extract_batch_repaired_blocks(
     original_blocks: list[str],
     target_indices: list[int],
     raw_response: str,
-) -> str | None:
-    """Splice repaired [PARAGRAPH N] blocks back into original_blocks after refusal/leak validation."""
+) -> tuple[dict[int, str] | None, str | None]:
+    """Parse a surgery model response into either a {block_idx: text} map or a safe full-chapter text."""
     cleaned = _normalize_translation(raw_response)
     if not cleaned:
-        return None
+        return None, None
     if detect_refusal(cleaned) or detect_meta_chatter(
         cleaned, allow_paragraph_markers=True
     ):
-        return None
+        return None, None
 
     matches = list(PARAGRAPH_BLOCK_RE.finditer(cleaned))
     if matches:
@@ -276,29 +294,51 @@ def splice_repaired_paragraphs(
             body = cleaned[start:end].strip()
             if body:
                 if detect_refusal(body) or detect_meta_chatter(body):
-                    return None
+                    return None, None
                 repaired_map[p_idx] = body
 
         target_set = set(target_indices)
-        patched_any = False
-        patched = list(original_blocks)
-        for idx, content in repaired_map.items():
-            if idx in target_set:
-                patched[idx] = content
-                patched_any = True
-        if not patched_any:
-            return None
-        return "\n\n".join(patched)
-
-    if cleaned.startswith("## "):
-        return cleaned
+        filtered = {
+            idx: content
+            for idx, content in repaired_map.items()
+            if idx in target_set and 0 <= idx < len(original_blocks)
+        }
+        if not filtered:
+            return None, None
+        return filtered, None
 
     if len(target_indices) == 1:
-        patched = list(original_blocks)
-        patched[target_indices[0]] = cleaned
-        return "\n\n".join(patched)
+        idx = target_indices[0]
+        if not (0 <= idx < len(original_blocks)):
+            return None, None
+        if idx != 0 and _can_replace_full_chapter(cleaned, original_blocks, target_indices):
+            return None, cleaned
+        return {idx: cleaned}, None
 
-    return None
+    if _can_replace_full_chapter(cleaned, original_blocks, target_indices):
+        return None, cleaned
+
+    return None, None
+
+
+def splice_repaired_paragraphs(
+    original_blocks: list[str],
+    target_indices: list[int],
+    raw_response: str,
+) -> str | None:
+    """Splice repaired [PARAGRAPH N] blocks back into original_blocks after refusal/leak validation."""
+    repaired_map, full_chapter = _extract_batch_repaired_blocks(
+        original_blocks, target_indices, raw_response
+    )
+    if full_chapter is not None:
+        return full_chapter
+    if not repaired_map:
+        return None
+    patched = list(original_blocks)
+    for idx, content in repaired_map.items():
+        if 0 <= idx < len(patched):
+            patched[idx] = content
+    return "\n\n".join(patched)
 
 def _build_batch_source_snippets(
     chapter: dict[str, Any],
@@ -355,18 +395,26 @@ def _run_batched_paragraph_surgery(
         return None, (0, 0, 0, 0, 0), False
 
     has_heading = bool(blocks and blocks[0].startswith("## "))
-    current_blocks = list(blocks)
+    patched_blocks = list(blocks)
     total_tokens: tuple[int, ...] = (0, 0, 0, 0, 0)
     patched_any = False
+    full_chapter_override: str | None = None
+    step = max(1, int(batch_size))
 
-    for offset in range(0, len(target_indices), max(1, int(batch_size))):
-        batch_indices = target_indices[offset : offset + max(1, int(batch_size))]
+    for offset in range(0, len(target_indices), step):
+        batch_indices = [
+            idx
+            for idx in target_indices[offset : offset + step]
+            if 0 <= idx < len(patched_blocks)
+        ]
+        if not batch_indices:
+            continue
         batch_snippets = (
             source_snippets
-            if len(target_indices) <= batch_size
+            if len(target_indices) <= step
             else _build_batch_source_snippets(
                 chapter,
-                len(current_blocks),
+                len(patched_blocks),
                 has_heading,
                 batch_indices,
                 source_snippets,
@@ -375,7 +423,7 @@ def _run_batched_paragraph_surgery(
         surgery_prompt = build_paragraph_surgery_prompt(
             chapter,
             context,
-            current_blocks,
+            patched_blocks,
             batch_indices,
             batch_snippets,
             qa_feedback,
@@ -392,14 +440,30 @@ def _run_batched_paragraph_surgery(
             service_tier=service_tier,
         )
         total_tokens = _add_tokens(total_tokens, toks)
-        spliced = splice_repaired_paragraphs(current_blocks, batch_indices, raw_surgery)
-        if spliced is not None:
-            current_blocks = _split_paragraphs(spliced)
+        repaired_map, full_chapter = _extract_batch_repaired_blocks(
+            patched_blocks, batch_indices, raw_surgery
+        )
+        if repaired_map:
+            for idx, content in repaired_map.items():
+                if 0 <= idx < len(patched_blocks):
+                    patched_blocks[idx] = content
             patched_any = True
+            full_chapter_override = None
+        elif full_chapter is not None:
+            new_blocks = _split_paragraphs(full_chapter)
+            if len(new_blocks) == len(patched_blocks):
+                patched_blocks = new_blocks
+                patched_any = True
+                full_chapter_override = None
+            elif offset + step >= len(target_indices):
+                full_chapter_override = full_chapter
+                patched_any = True
 
     if not patched_any:
         return None, total_tokens, False
-    return "\n\n".join(current_blocks), total_tokens, True
+    if full_chapter_override is not None:
+        return full_chapter_override, total_tokens, True
+    return "\n\n".join(patched_blocks), total_tokens, True
 
 def attempt_repair_critical_hanzi_surgery(
     chapter: dict[str, Any],
@@ -454,6 +518,7 @@ def attempt_repair_critical_hanzi_surgery(
         calques=calques,
         scout_notes=scout_notes,
         source_lang=resolved_lang,
+        **({"target_lang": resolved_target} if resolved_target != "en" else {}),
     )
     sys_surgery = _build_sys(
         resolved_lang, resolved_target

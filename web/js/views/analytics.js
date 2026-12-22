@@ -923,12 +923,16 @@ export async function render(container, params) {
                       const slug = hit.slug || hit.book_slug || "";
                       const slugEnc = encodeURIComponent(slug);
                       const chapterIdx = hit.chapter_index ?? hit.chapter ?? hit.index ?? 1;
-                      const targetHref =
-                        typeof hit.route === "string" && hit.route.trim()
-                          ? (hit.route.startsWith("#") ? hit.route : `#${hit.route}`)
-                          : isBible
-                          ? `#/bible/${slugEnc}`
-                          : `#/reader/${slugEnc}/${encodeURIComponent(String(chapterIdx))}`;
+                      const fallbackHref = isBible
+                        ? `#/bible/${slugEnc}`
+                        : `#/reader/${slugEnc}/${encodeURIComponent(String(chapterIdx))}`;
+                      const rawRoute = typeof hit.route === "string" ? hit.route.trim() : "";
+                      const normalizedRoute = rawRoute
+                        ? rawRoute.startsWith("#")
+                          ? rawRoute
+                          : `#${rawRoute}`
+                        : "";
+                      const targetHref = normalizedRoute.startsWith("#/") ? normalizedRoute : fallbackHref;
 
                       const scopeLabel = isBible
                         ? "Story Bible"
@@ -957,7 +961,7 @@ export async function render(container, params) {
                               <span class="${isRaw ? "cjk" : ""}">${escapeHtml(heading)}</span>
                               ${hit.section ? `<span class="badge badge-muted">${escapeHtml(hit.section)}</span>` : ""}
                             </div>
-                            <a href="${targetHref}" class="btn btn-secondary btn-sm">
+                            <a href="${escapeHtml(targetHref)}" class="btn btn-secondary btn-sm">
                               ${isBible ? "Open Bible &rarr;" : `Open Ch ${escapeHtml(String(chapterIdx))} &rarr;`}
                             </a>
                           </div>

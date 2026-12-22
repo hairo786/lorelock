@@ -51,6 +51,11 @@ PASS1_TOTAL_TOKENS_RE = re.compile(
     r"^Tokens:\s*input=(?P<in>\d+),\s*output=(?P<out>\d+),\s*thought=(?P<thought>\d+)",
     re.MULTILINE,
 )
+PASS1_EST_COST_RE = re.compile(
+    r"Estimated cost:\s*\$(?P<cost>\d+(?:\.\d+)?)\s*USD"
+    r"(?:\s*\(provider=(?P<provider>[a-zA-Z0-9_-]+)"
+    r"(?:,\s*service_tier=(?P<tier>[a-zA-Z0-9_-]+))?\))?"
+)
 
 PASS2_QA_RE = re.compile(
     r"QA results:\s*passed_first_try=(?P<passed>\d+),\s*"
@@ -221,9 +226,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--source-lang",
         type=lang_profiles.normalize_source_lang,
-        choices=["auto", "zh", "ja", "ko"],
+        choices=["auto", *lang_profiles.SUPPORTED_SOURCE_LANGS],
         default="auto",
-        help='Source novel language: "auto" (default), "zh", "ja", or "ko".',
+        help='Source novel language: "auto" (default) or any supported source code.',
     )
     parser.add_argument(
         "--lookahead-pct",
@@ -637,13 +642,83 @@ def _compute_anthropic_sync_usd(
     )
 
 
-def parse_pass1_usage_and_cost(output: str) -> dict[str, Any]:
-    """Parse Pass 1 hybrid anchor/worker token lines and compute USD costs."""
+def _infer_pass1_provider(model: str, explicit_provider: str | None = None) -> str:
+    """Infer Pass 1 provider from explicit metadata or model identifier."""
+    if explicit_provider:
+        return explicit_provider.strip().lower()
+    lower = (model or "").strip().lower()
+    if any(tok in lower for tok in ("claude", "haiku", "sonnet", "opus")):
+        return "anthropic"
+    if "/" in lower:
+        return "openrouter"
+    if "deepseek" in lower:
+        return "deepseek"
+    if "gemini" in lower:
+        return "gemini"
+    return "anthropic"
+
+
+def _compute_pass1_role_usd(
+    model: str,
+    in_tok: int,
+    out_tok: int,
+    thought_tok: int,
+    *,
+    provider: str | None = None,
+    service_tier: str = "standard",
+) -> float:
+    """Compute Pass 1 USD cost using provider-aware pricing (0.0 for local)."""
+    resolved_provider = _infer_pass1_provider(model, provider)
+    if resolved_provider == "local":
+        return 0.0
+    if resolved_provider == "deepseek":
+        return round(
+            (in_tok / 1_000_000.0) * llm_client.DEEPSEEK_INPUT_COST_PER_M
+            + ((out_tok + thought_tok) / 1_000_000.0) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M,
+            6,
+        )
+    if resolved_provider == "openrouter":
+        return round(
+            llm_client.estimate_openrouter_cost(
+                model,
+                {"input": in_tok, "output": out_tok, "thought": thought_tok},
+            ),
+            6,
+        )
+    if resolved_provider == "gemini":
+        in_rate, out_rate = llm_client.get_gemini_pricing(model)
+        mult = 0.5 if service_tier == "flex" else 1.0
+        return round(
+            mult
+            * (
+                (in_tok / 1_000_000.0) * in_rate
+                + ((out_tok + thought_tok) / 1_000_000.0) * out_rate
+            ),
+            6,
+        )
+    return _compute_anthropic_sync_usd(model, in_tok, out_tok, thought_tok)
+
+
+def parse_pass1_usage_and_cost(
+    output: str,
+    *,
+    provider: str | None = None,
+) -> dict[str, Any]:
+    """Parse Pass 1 token and estimated-cost lines with provider-aware USD calculation."""
     anchor_tokens = {"input": 0, "output": 0, "thought": 0}
     worker_tokens = {"input": 0, "output": 0, "thought": 0}
     anchor_usd = 0.0
     worker_usd = 0.0
     matched_role_line = False
+
+    est_match = PASS1_EST_COST_RE.search(output)
+    reported_cost: float | None = float(est_match.group("cost")) if est_match else None
+    detected_provider = (
+        (est_match.group("provider") if est_match else None) or provider or ""
+    ).strip().lower() or None
+    detected_tier = (
+        (est_match.group("tier") if est_match else None) or "standard"
+    ).strip().lower()
 
     for match in PASS1_ROLE_TOKENS_RE.finditer(output):
         matched_role_line = True
@@ -652,7 +727,14 @@ def parse_pass1_usage_and_cost(output: str) -> dict[str, Any]:
         u_in = int(match.group("in"))
         u_out = int(match.group("out"))
         u_thought = int(match.group("thought"))
-        cost = _compute_anthropic_sync_usd(model, u_in, u_out, u_thought)
+        cost = _compute_pass1_role_usd(
+            model,
+            u_in,
+            u_out,
+            u_thought,
+            provider=detected_provider,
+            service_tier=detected_tier,
+        )
 
         if "anchor" in role:
             anchor_tokens["input"] += u_in
@@ -672,9 +754,39 @@ def parse_pass1_usage_and_cost(output: str) -> dict[str, Any]:
             u_out = int(total_match.group("out"))
             u_thought = int(total_match.group("thought"))
             worker_tokens = {"input": u_in, "output": u_out, "thought": u_thought}
-            worker_usd = _compute_anthropic_sync_usd(
-                PASS1_WORKER_MODEL, u_in, u_out, u_thought
-            )
+            if reported_cost is not None:
+                worker_usd = 0.0 if detected_provider == "local" else reported_cost
+            else:
+                eff_provider = detected_provider or "anthropic"
+                fallback_model = (
+                    PASS1_WORKER_MODEL
+                    if eff_provider == "anthropic"
+                    else llm_client.resolve_model(eff_provider, None)
+                )
+                worker_usd = _compute_pass1_role_usd(
+                    fallback_model,
+                    u_in,
+                    u_out,
+                    u_thought,
+                    provider=eff_provider,
+                    service_tier=detected_tier,
+                )
+        elif reported_cost is not None:
+            worker_usd = 0.0 if detected_provider == "local" else reported_cost
+    elif reported_cost is not None:
+        if detected_provider == "local":
+            anchor_usd = 0.0
+            worker_usd = 0.0
+        elif anchor_usd > 0.0 and worker_usd == 0.0:
+            anchor_usd = reported_cost
+        elif worker_usd > 0.0 and anchor_usd == 0.0:
+            worker_usd = reported_cost
+        elif (anchor_usd + worker_usd) > 0.0:
+            est_sum = anchor_usd + worker_usd
+            anchor_usd = round(reported_cost * (anchor_usd / est_sum), 6)
+            worker_usd = round(max(0.0, reported_cost - anchor_usd), 6)
+        else:
+            worker_usd = reported_cost
 
     anchor_usd = round(anchor_usd, 6)
     worker_usd = round(worker_usd, 6)
@@ -1591,7 +1703,7 @@ class FactoryCoordinator:
             if effective_p1_lang:
                 pass1_cmd.extend(["--source-lang", effective_p1_lang])
             code, output = run_stage_subprocess(pass1_cmd, log_path, "PASS1")
-            pass1_usage = parse_pass1_usage_and_cost(output)
+            pass1_usage = parse_pass1_usage_and_cost(output, provider=p1_provider)
 
             def _save_pass1(r: dict[str, Any]) -> None:
                 c = r["costs"]

@@ -236,7 +236,7 @@ function renderBookCard(book) {
             src="${coverUrl}"
             alt="${escapeHtml(book.enTitle)} cover"
             loading="lazy"
-            onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';"
+            data-cover-fallback="1"
           />
           <div class="book-cover-fallback" style="display:none;">
             <span>${escapeHtml(book.zhTitle || book.enTitle)}</span>
@@ -468,9 +468,50 @@ export async function render(container) {
   const searchInput = container.querySelector("#dash-search-input");
   const repairFailedSlot = container.querySelector("#dash-repair-failed-slot");
   let startingBatchRepair = false;
+  let lastDashboardSnap = "";
+  let pendingDashboardRefresh = false;
+  let focusFlushTimer = null;
+  let disposed = false;
+
+  function computeDashboardSnapshot(st) {
+    const dash = st?.dashboard;
+    const list = normalizeBooks(dash);
+    const kpis = computeKpis(dash, list);
+    return JSON.stringify({
+      kpis,
+      books: list.map((b) => [
+        b.slug,
+        b.enTitle,
+        b.zhTitle,
+        b.author,
+        b.genre,
+        b.status,
+        b.chaptersCount,
+        b.passRate,
+        b.pass1Usd,
+        b.pass2Usd,
+        b.totalUsd,
+        b.hasEpub,
+        b.auditStatus,
+        b.criticalIssues,
+        b.englishWords,
+      ]),
+    });
+  }
+
+  function isFocusedInDashboardForm() {
+    const active = document.activeElement;
+    if (!active || !container.contains(active)) return false;
+    const tag = String(active.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(active.isContentEditable);
+  }
 
   function renderKpisAndBooks() {
-    const { dashboard } = store.getState();
+    if (disposed) return;
+    const currentState = store.getState();
+    lastDashboardSnap = computeDashboardSnapshot(currentState);
+    pendingDashboardRefresh = false;
+    const { dashboard } = currentState;
     const books = normalizeBooks(dashboard);
     const failedBooks = books.filter((b) => isBookFailing(b));
     if (repairFailedSlot) {
@@ -642,6 +683,17 @@ export async function render(container) {
       viewMode === "table"
         ? renderBooksTable(filtered)
         : `<div class="books-grid">${filtered.map(renderBookCard).join("")}</div>`;
+
+    booksRoot.querySelectorAll('img[data-cover-fallback="1"]').forEach((img) => {
+      img.addEventListener(
+        "error",
+        () => {
+          img.style.display = "none";
+          if (img.nextElementSibling) img.nextElementSibling.style.display = "flex";
+        },
+        { once: true }
+      );
+    });
 
     booksRoot.querySelectorAll("[data-dash-repair]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -896,7 +948,26 @@ export async function render(container) {
     jumpRoot.innerHTML = `<a href="#/pipeline/${encodeURIComponent(lastUploadResult.slug)}" class="btn btn-primary btn-sm">Run Pipeline →</a>`;
   }
 
-  const unsubscribe = store.subscribe(() => {
+  const onFocusOut = () => {
+    if (!pendingDashboardRefresh || disposed) return;
+    if (focusFlushTimer) window.clearTimeout(focusFlushTimer);
+    focusFlushTimer = window.setTimeout(() => {
+      focusFlushTimer = null;
+      if (!disposed && pendingDashboardRefresh && !isFocusedInDashboardForm()) {
+        renderKpisAndBooks();
+      }
+    }, 250);
+  };
+  container.addEventListener("focusout", onFocusOut);
+
+  const unsubscribe = store.subscribe((nextState) => {
+    if (disposed) return;
+    const nextSnap = computeDashboardSnapshot(nextState);
+    if (nextSnap === lastDashboardSnap) return;
+    if (isFocusedInDashboardForm()) {
+      pendingDashboardRefresh = true;
+      return;
+    }
     renderKpisAndBooks();
   });
 
@@ -906,6 +977,12 @@ export async function render(container) {
   });
 
   return () => {
+    disposed = true;
+    if (focusFlushTimer) {
+      window.clearTimeout(focusFlushTimer);
+      focusFlushTimer = null;
+    }
+    container.removeEventListener("focusout", onFocusOut);
     unsubscribe();
   };
 }

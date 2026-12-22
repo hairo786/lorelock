@@ -3119,7 +3119,7 @@ class TestAnthropicProviderAndBatch(unittest.TestCase):
             txt_h, "## Chapter 1: Dawn\n\nYang Fan looked at the Divine Kingdom."
         )
         self.assertEqual(prose_requests[0]["thinking"], {"type": "disabled"})
-        self.assertEqual(prose_requests[0]["max_tokens"], 8192)
+        self.assertEqual(prose_requests[0]["max_tokens"], 16384)
         self.assertEqual(
             prose_requests[0]["system"],
             [

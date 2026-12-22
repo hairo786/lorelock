@@ -202,10 +202,14 @@ def read_body(
             if not size_line:
                 break
             size_str = size_line.split(b";", 1)[0].strip()
+            if not size_str or size_str.startswith((b"-", b"+")):
+                raise HttpRequestError(400, "Invalid chunked request encoding.")
             try:
                 chunk_size = int(size_str, 16)
             except ValueError as exc:
                 raise HttpRequestError(400, "Invalid chunked request encoding.") from exc
+            if chunk_size < 0:
+                raise HttpRequestError(400, "Invalid negative chunk size.")
             if chunk_size == 0:
                 while True:
                     trailer = handler.rfile.readline(1024)
@@ -219,7 +223,9 @@ def read_body(
             if len(data) != chunk_size:
                 raise HttpRequestError(400, "Unexpected EOF in chunked request body.")
             chunks.append(data)
-            handler.rfile.read(2)  # trailing CRLF
+            crlf = handler.rfile.read(2)
+            if crlf != b"\r\n":
+                raise HttpRequestError(400, "Malformed chunked terminator.")
         return b"".join(chunks)
 
     content_len_hdr = handler.headers.get("Content-Length")
@@ -425,6 +431,7 @@ def serve_static_file(
     *,
     download_name: str | None = None,
     cache_control: str = "no-cache",
+    extra_headers: dict[str, str] | None = None,
 ) -> bool:
     """Serve a file safely confined to `base_dir`, returning False if missing/invalid."""
     base_resolved = base_dir.resolve()
@@ -463,6 +470,9 @@ def serve_static_file(
         handler.send_header(
             "Content-Disposition", _content_disposition_header(download_name)
         )
+    if extra_headers:
+        for hdr_key, hdr_val in extra_headers.items():
+            handler.send_header(hdr_key, hdr_val)
     handler.end_headers()
 
     if handler.command == "HEAD":

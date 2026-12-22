@@ -11,7 +11,8 @@ export const STORAGE_FOCUS_KEY = "lorelock.reader.focusMode";
 export const VALID_THEMES = new Set(["dark", "sepia", "light"]);
 export const VALID_MODES = new Set(["reading", "bilingual", "edit"]);
 export const RTL_LANGS = new Set(["ar", "he", "fa", "ur"]);
-export const WORD_RE = /[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g;
+export const WORD_RE = /[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:['’\-][\p{L}\p{N}][\p{L}\p{N}\p{M}]*)*/gu;
+export const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 export const CHAPTER_HEADING_RE = /^##\s+(.+)$/;
 export const SYSTEM_LINE_RE = /^\[[^\[\]]+\]$/;
 export const SCENE_BREAK_RE = /^(?:\.{3,}|…+|\*{3,}|-{3,}|—{2,})$/;
@@ -59,13 +60,23 @@ export function splitParagraphs(text) {
   return normalized.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
 }
 
+export function countUnicodeWords(text) {
+  const s = String(text || "");
+  if (!s) return 0;
+  const cjkMatches = s.match(CJK_CHAR_RE);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const nonCjkText = cjkCount > 0 ? s.replace(CJK_CHAR_RE, " ") : s;
+  const wordMatches = nonCjkText.match(WORD_RE);
+  const wordCount = wordMatches ? wordMatches.length : 0;
+  return cjkCount + wordCount;
+}
+
 export function computeBodyWordsAndRatio(translation, hanziCount) {
   const lines = String(translation || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
   const body = lines.length > 0 && lines[0].trimStart().startsWith("## ")
     ? lines.slice(1).join("\n").trim()
     : lines.join("\n").trim();
-  const matches = body.match(WORD_RE);
-  const words = matches ? matches.length : 0;
+  const words = countUnicodeWords(body);
   const hc = Number(hanziCount) || 0;
   const ratio = hc > 0 ? words / hc : 1.0;
   return { words, ratio };

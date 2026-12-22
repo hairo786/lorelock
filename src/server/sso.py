@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import secrets
 import threading
@@ -15,6 +17,7 @@ import requests
 from .auth import validate_role
 
 STATE_TTL_SECONDS = 600.0
+MAX_PENDING_STATES = 1024
 
 
 @dataclass(frozen=True)
@@ -70,7 +73,7 @@ class SSOHelper:
     def __init__(self, config: OIDCProviderConfig | None = None) -> None:
         self._explicit_config = config
         self._lock = threading.Lock()
-        self._pending_states: dict[str, float] = {}
+        self._pending_states: dict[str, tuple[float, str]] = {}
 
     @property
     def config(self) -> OIDCProviderConfig:
@@ -103,21 +106,32 @@ class SSOHelper:
 
     def _prune_states_unlocked(self, now: float) -> None:
         cutoff = now - STATE_TTL_SECONDS
-        expired = [state for state, ts in self._pending_states.items() if ts < cutoff]
+        expired = [state for state, (ts, _v) in self._pending_states.items() if ts < cutoff]
         for state in expired:
             self._pending_states.pop(state, None)
+        if len(self._pending_states) >= MAX_PENDING_STATES:
+            by_age = sorted(self._pending_states.items(), key=lambda kv: kv[1][0])
+            for old_state, _ in by_age[: max(1, len(self._pending_states) - MAX_PENDING_STATES + 1)]:
+                self._pending_states.pop(old_state, None)
+
+    @staticmethod
+    def _pkce_challenge(verifier: str) -> str:
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+        return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
     def build_authorize_url(self) -> tuple[str, str]:
-        """Generate an OIDC authorize URL with an ephemeral CSRF `state` nonce."""
+        """Generate an OIDC authorize URL with an ephemeral CSRF `state` nonce and PKCE S256."""
         cfg = self.config
         if not cfg.is_configured():
             raise ValueError("OIDC SSO is not configured.")
 
         state = secrets.token_urlsafe(24)
+        code_verifier = secrets.token_urlsafe(48)
+        code_challenge = self._pkce_challenge(code_verifier)
         now = time.monotonic()
         with self._lock:
             self._prune_states_unlocked(now)
-            self._pending_states[state] = now
+            self._pending_states[state] = (now, code_verifier)
 
         query = urllib.parse.urlencode(
             {
@@ -126,23 +140,33 @@ class SSOHelper:
                 "redirect_uri": cfg.redirect_uri,
                 "scope": cfg.scopes,
                 "state": state,
+                "code_challenge": code_challenge,
+                "code_challenge_method": "S256",
             }
         )
         sep = "&" if "?" in cfg.auth_url else "?"
         return f"{cfg.auth_url}{sep}{query}", state
 
-    def consume_state(self, state: str) -> bool:
-        """Validate and atomically consume an OIDC CSRF state nonce."""
+    def _consume_state_with_verifier(self, state: str) -> tuple[bool, str]:
+        """Validate and atomically consume an OIDC CSRF state nonce, returning `(ok, verifier)`."""
         cleaned = str(state or "").strip()
         if not cleaned:
-            return False
+            return False, ""
         now = time.monotonic()
         with self._lock:
             self._prune_states_unlocked(now)
-            issued_at = self._pending_states.pop(cleaned, None)
-            if issued_at is None:
-                return False
-            return (now - issued_at) <= STATE_TTL_SECONDS
+            entry = self._pending_states.pop(cleaned, None)
+            if entry is None:
+                return False, ""
+            issued_at, verifier = entry
+            if (now - issued_at) > STATE_TTL_SECONDS:
+                return False, ""
+            return True, verifier
+
+    def consume_state(self, state: str) -> bool:
+        """Validate and atomically consume an OIDC CSRF state nonce."""
+        ok, _ = self._consume_state_with_verifier(state)
+        return ok
 
     def exchange_code_for_userinfo(
         self,
@@ -152,11 +176,12 @@ class SSOHelper:
         http_post: Any = None,
         http_get: Any = None,
     ) -> dict[str, Any]:
-        """Validate state, exchange authorization code for tokens, and fetch userinfo."""
+        """Validate state, exchange authorization code (with PKCE verifier) for tokens, and fetch userinfo."""
         cfg = self.config
         if not cfg.is_configured():
             raise ValueError("OIDC SSO is not configured.")
-        if not self.consume_state(state):
+        state_ok, code_verifier = self._consume_state_with_verifier(state)
+        if not state_ok:
             raise ValueError("Invalid or expired OIDC state parameter.")
         clean_code = str(code or "").strip()
         if not clean_code:
@@ -165,15 +190,19 @@ class SSOHelper:
         post_fn = http_post or requests.post
         get_fn = http_get or requests.get
 
+        token_payload = {
+            "grant_type": "authorization_code",
+            "code": clean_code,
+            "redirect_uri": cfg.redirect_uri,
+            "client_id": cfg.client_id,
+            "client_secret": cfg.client_secret,
+        }
+        if code_verifier:
+            token_payload["code_verifier"] = code_verifier
+
         token_resp = post_fn(
             cfg.token_url,
-            data={
-                "grant_type": "authorization_code",
-                "code": clean_code,
-                "redirect_uri": cfg.redirect_uri,
-                "client_id": cfg.client_id,
-                "client_secret": cfg.client_secret,
-            },
+            data=token_payload,
             headers={"Accept": "application/json"},
             timeout=15,
         )

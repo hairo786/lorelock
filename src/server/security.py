@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import threading
 import time
 import urllib.parse
@@ -10,10 +11,21 @@ from typing import Any
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
+_MAX_RATE_LIMIT_TRACKED_IPS = 4096
+_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "metadata.google.internal",
+        "metadata.goog",
+        "fd00:ec2::254",
+    }
+)
+
 
 DEFAULT_CSP = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "media-src 'self' data: blob:; "
@@ -45,22 +57,85 @@ def build_security_headers(
     return headers
 
 
-def resolve_client_ip(handler: Any, *, trust_proxy: bool = False) -> str:
-    """Resolve client IP address, honoring `X-Forwarded-For` only when `trust_proxy=True`."""
-    if trust_proxy and getattr(handler, "headers", None) is not None:
-        xff = (handler.headers.get("X-Forwarded-For") or "").strip()
-        if xff:
-            first = xff.split(",", 1)[0].strip()
-            if first:
-                return first
-        x_real = (handler.headers.get("X-Real-IP") or "").strip()
-        if x_real:
-            return x_real
+_INTERNAL_PROXY_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
 
+
+def _is_trusted_proxy_hop(ip_str: str) -> bool:
+    """Return True if `ip_str` is an RFC1918/ULA/loopback/link-local internal proxy address."""
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.strip().strip("[]"))
+    except ValueError:
+        return False
+    return any(ip_obj in net for net in _INTERNAL_PROXY_NETS)
+
+
+def resolve_direct_peer_ip(handler: Any) -> str:
+    """Return the raw TCP socket peer IP, never trusting proxy-forwarded headers."""
     client_addr = getattr(handler, "client_address", None)
     if isinstance(client_addr, (tuple, list)) and client_addr:
         return str(client_addr[0])
     return "local"
+
+
+def resolve_client_ip(handler: Any, *, trust_proxy: bool = False) -> str:
+    """Resolve client IP address, honoring `X-Forwarded-For` right-to-left when `trust_proxy=True`."""
+    if trust_proxy and getattr(handler, "headers", None) is not None:
+        xff = (handler.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            hops = [part.strip() for part in xff.split(",") if part.strip()]
+            # Walk right-to-left past internal proxy hops to find the rightmost external client IP,
+            # preventing attackers from spoofing leftmost X-Forwarded-For entries (e.g. 127.0.0.1).
+            for hop in reversed(hops):
+                if not _is_trusted_proxy_hop(hop):
+                    return hop
+            if hops:
+                return hops[-1]
+        x_real = (handler.headers.get("X-Real-IP") or "").strip()
+        if x_real:
+            return x_real
+
+    return resolve_direct_peer_ip(handler)
+
+
+def validate_outbound_base_url(
+    url: str,
+    *,
+    allow_private: bool = True,
+) -> str:
+    """Validate an outbound HTTP(S) API base URL against scheme, credential, and metadata SSRF."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        raise ValueError("Base URL cannot be empty.")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme {scheme!r}; only http and https are allowed.")
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host:
+        raise ValueError("Base URL must include a valid hostname.")
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials in base URL are not allowed.")
+    if host in _METADATA_HOSTS:
+        raise ValueError(f"Blocked cloud metadata host in URL: {host!r}.")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            raise ValueError(f"Blocked restricted IP address in URL: {host!r}.")
+        if not allow_private and (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved):
+            raise ValueError(f"Private/loopback URL host is not allowed here: {host!r}.")
+    return cleaned
 
 
 def is_request_https(handler: Any, *, tls_enabled: bool, trust_proxy: bool = False) -> bool:
@@ -147,7 +222,25 @@ def validate_request_origin_and_host(
             if origin_port is None:
                 origin_port = 443 if parsed.scheme == "https" else 80
 
-            effective_req_port = req_port if req_port is not None else int(bind_port)
+            if req_port is not None:
+                effective_req_port = req_port
+            elif trust_proxy:
+                xf_port_raw = (headers.get("X-Forwarded-Port") or "").strip()
+                xf_port: int | None = None
+                if xf_port_raw:
+                    try:
+                        xf_port = int(xf_port_raw.split(",", 1)[0].strip())
+                    except ValueError:
+                        xf_port = None
+                if xf_port is not None and 1 <= xf_port <= 65535:
+                    effective_req_port = xf_port
+                elif is_request_https(handler, tls_enabled=False, trust_proxy=True):
+                    effective_req_port = 443
+                else:
+                    effective_req_port = 80
+            else:
+                effective_req_port = int(bind_port)
+
             if req_host:
                 same_host = origin_host == req_host
                 both_loopback = origin_host in LOOPBACK_HOSTS and req_host in LOOPBACK_HOSTS
@@ -187,6 +280,19 @@ class SlidingWindowRateLimiter:
         cutoff = now - self.window_seconds
 
         with self._lock:
+            if len(self._hits) >= _MAX_RATE_LIMIT_TRACKED_IPS and key not in self._hits:
+                stale_keys = [
+                    k for k, vals in self._hits.items() if not vals or vals[-1] <= cutoff
+                ]
+                for sk in stale_keys:
+                    self._hits.pop(sk, None)
+                if len(self._hits) >= _MAX_RATE_LIMIT_TRACKED_IPS:
+                    oldest_key = min(
+                        self._hits.items(),
+                        key=lambda kv: kv[1][-1] if kv[1] else 0.0,
+                    )[0]
+                    self._hits.pop(oldest_key, None)
+
             dq = self._hits[key]
             while dq and dq[0] <= cutoff:
                 dq.popleft()

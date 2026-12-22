@@ -65,6 +65,9 @@ async function openAuthPromptModal(authState, onSuccess) {
 
   showModal({
     title,
+    onClose: () => {
+      authModalOpen = false;
+    },
     bodyHtml: `
       <form id="ll-auth-form" class="form-grid" style="display:flex; flex-direction:column; gap:12px;">
         <p class="text-secondary" style="margin:0; font-size:13px;">
@@ -162,13 +165,21 @@ function isJobActive(job) {
   return s === "QUEUED" || s === "RUNNING" || s === "PENDING" || s === "IN_PROGRESS";
 }
 
+function safeDecodeURIComponent(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
 function parseHash() {
   const rawHash = window.location.hash || "#/library";
   const stripped = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
   const [pathPart, queryPart] = stripped.split("?");
   const segments = pathPart
     .split("/")
-    .map((s) => decodeURIComponent(s))
+    .map((s) => safeDecodeURIComponent(s))
     .filter(Boolean);
 
   const rawSeg = segments[0] || (readUiMode() === "simple" ? "simple" : "library");

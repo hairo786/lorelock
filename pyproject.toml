@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lorelock"
-version = "1.3.1"
+version = "1.3.2"
 description = "LoreLock Studio — Local-first, BYO multi-language web novel translation workstation, Story Bible editor, bilingual reader, and neural audiobook studio."
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -19,6 +19,8 @@ dependencies = [
   "requests>=2.32.0",
   "pypdf>=5.0.0",
   "defusedxml>=0.7.1",
+  "cryptography>=44.0.0",
+  "edge-tts>=7.0.0",
 ]
 
 [project.optional-dependencies]

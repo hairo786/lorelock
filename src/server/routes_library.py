@@ -496,6 +496,12 @@ class LibraryRoutesMixin:
             or payload.get("dest")
             or payload.get("path")
         )
+        allowed_slugs = self._allowed_slugs_for_request(handler)
+        raw_slugs = payload.get("slugs")
+        if raw_slugs is not None and allowed_slugs is not None:
+            for item in (raw_slugs if isinstance(raw_slugs, list) else [raw_slugs]):
+                if str(item or "").strip():
+                    self._assert_book_access(handler, str(item).strip())
         result = self._call_module(
             "server.library_api",
             ("sync_library_to_folder", "sync_library_folder", "sync_to_folder", "sync_library"),
@@ -506,9 +512,10 @@ class LibraryRoutesMixin:
                 "target_dir": str(target or ""),
                 "target": str(target or ""),
                 "dest_dir": str(target or ""),
-                "slugs": payload.get("slugs"),
+                "slugs": raw_slugs,
                 "slug": payload.get("slug"),
                 "formats": payload.get("formats"),
+                "allowed_slugs": allowed_slugs,
             },
         )
         send_json(handler, 200, result)
@@ -562,24 +569,38 @@ class LibraryRoutesMixin:
         if not data_bytes:
             raise ValueError("Bundle zip payload is empty.")
 
+        target_ws = self._resolve_write_workspace(handler, get_query_param(q, "workspace"))
+        allowed_ws = self._effective_workspaces(handler)
+        user = getattr(handler, "current_user", None)
+        allow_global_calques = (not self.auth.is_enabled()) or (
+            isinstance(user, dict) and role_allows(str(user.get("role") or ""), "admin")
+        )
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_zip = Path(tmpdir) / "import.lorelock.zip"
             tmp_zip.write_bytes(data_bytes)
-            result = self._call_module(
-                "server.library_api",
-                ("import_project_bundle",),
-                {
-                    "root_dir": self.root_dir,
-                    "work_dir": self.store.work_dir,
-                    "store": self.store,
-                    "zip_bytes": data_bytes,
-                    "zip_path": tmp_zip,
-                    "bundle_path": tmp_zip,
-                    "in_path": tmp_zip,
-                    "path": tmp_zip,
-                    "overwrite": overwrite,
-                },
-            )
+            try:
+                result = self._call_module(
+                    "server.library_api",
+                    ("import_project_bundle",),
+                    {
+                        "root_dir": self.root_dir,
+                        "work_dir": self.store.work_dir,
+                        "store": self.store,
+                        "zip_bytes": data_bytes,
+                        "zip_path": tmp_zip,
+                        "bundle_path": tmp_zip,
+                        "in_path": tmp_zip,
+                        "path": tmp_zip,
+                        "overwrite": overwrite,
+                        "workspace_id": target_ws,
+                        "allowed_workspaces": allowed_ws,
+                        "allow_global_calques": allow_global_calques,
+                    },
+                )
+            except PermissionError as exc:
+                raise ForbiddenError(str(exc)) from exc
+        if isinstance(result, dict) and result.get("slug"):
+            self.db.set_book_workspace(str(result["slug"]), target_ws)
         send_json(handler, 201, result)
 
     def _handle_analytics_global(self, handler: BaseHTTPRequestHandler, _params: dict[str, str]) -> None:

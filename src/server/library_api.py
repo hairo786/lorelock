@@ -489,15 +489,27 @@ def _validate_sync_target_dir(root_dir: Path, target_dir: str) -> Path:
                 raise ValueError(f"Refusing to sync into protected system path: {resolved}")
 
     root_resolved = root_dir.resolve()
-    protected_workspace = (
-        root_resolved,
+    if resolved == root_resolved:
+        raise ValueError(
+            f"Refusing to sync directly into LoreLock root directory: {resolved}"
+        )
+    protected_trees = (
+        root_resolved / "web",
         root_resolved / "src",
         root_resolved / "raw",
         root_resolved / "work",
         root_resolved / "library",
+        root_resolved / "scripts",
+        root_resolved / ".git",
+        root_resolved / ".venv",
+        root_resolved / "dist",
+        root_resolved / "build",
     )
-    if resolved in protected_workspace:
-        raise ValueError(f"Refusing to sync directly into LoreLock workspace directory: {resolved}")
+    for tree in protected_trees:
+        if resolved == tree or resolved.is_relative_to(tree):
+            raise ValueError(
+                f"Refusing to sync inside protected LoreLock directory: {resolved}"
+            )
 
     return resolved
 
@@ -550,6 +562,7 @@ def sync_library_to_folder(
     *,
     slugs: list[str] | None = None,
     formats: list[str] | None = None,
+    allowed_slugs: set[str] | None = None,
 ) -> dict[str, Any]:
     """Copy exported EPUB/HTML artifacts to a target folder and record the sync target."""
     root_resolved = Path(root_dir).resolve()
@@ -570,8 +583,12 @@ def sync_library_to_folder(
 
     if slugs is not None:
         target_slugs = [validate_slug(s) for s in slugs]
+        if allowed_slugs is not None:
+            target_slugs = [s for s in target_slugs if s in allowed_slugs]
     else:
         target_slugs = _discover_sync_slugs(root_resolved)
+        if allowed_slugs is not None:
+            target_slugs = [s for s in target_slugs if s in allowed_slugs]
 
     target_path.mkdir(parents=True, exist_ok=True)
 
@@ -765,6 +782,9 @@ def import_project_bundle(
     zip_bytes: bytes,
     *,
     overwrite: bool = False,
+    workspace_id: str | None = None,
+    allowed_workspaces: set[str] | None = None,
+    allow_global_calques: bool = True,
 ) -> dict[str, Any]:
     """Validate and restore a `.lorelock.zip` bundle into `work/<slug>/` and `catalog.json`."""
     if not zip_bytes:
@@ -805,13 +825,24 @@ def import_project_bundle(
         slug_candidate = str(manifest.get("slug") or raw_meta.get("slug") or "").strip()
         slug = validate_slug(slug_candidate)
 
+        store = WorkspaceStore(root_resolved)
         work_book = resolve_contained_path(root_resolved / "work", slug)
+        if allowed_workspaces is not None and (
+            work_book.exists() or any(e["slug"] == slug for e in store.list_catalog())
+        ):
+            existing_ws = store.get_book_workspace(slug)
+            if existing_ws not in allowed_workspaces:
+                raise PermissionError(
+                    f"Book {slug!r} belongs to workspace {existing_ws!r}, outside your access."
+                )
+
         if work_book.exists() and not overwrite:
             raise ConflictError(f"Project workspace already exists for slug {slug!r}.")
 
         work_book.mkdir(parents=True, exist_ok=True)
         restored_files: list[str] = []
         calques_bytes: bytes | None = None
+        actual_bytes_read = 0
 
         for clean_name, info in sorted(member_map.items()):
             if clean_name == BUNDLE_MANIFEST_FILENAME:
@@ -819,17 +850,21 @@ def import_project_bundle(
             if clean_name not in ALLOWED_RESTORE_FILES:
                 continue
             dest_file = resolve_contained_path(work_book, clean_name)
-            data = zf.read(info)
+            with zf.open(info, "r") as zfh:
+                remaining = MAX_BUNDLE_UNCOMPRESSED_BYTES - actual_bytes_read + 1
+                data = zfh.read(remaining)
+            actual_bytes_read += len(data)
+            if actual_bytes_read > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+                raise ValueError("Project bundle exceeds maximum allowed uncompressed size.")
             atomic_write_bytes(dest_file, data, backup=dest_file.is_file())
             restored_files.append(clean_name)
             if clean_name == "calques.json":
                 calques_bytes = data
 
-    store = WorkspaceStore(root_resolved)
-    if calques_bytes is not None:
+    if calques_bytes is not None and allow_global_calques:
         _merge_calques_from_bundle(store, calques_bytes)
 
-    catalog_payload = {
+    catalog_payload: dict[str, Any] = {
         "slug": slug,
         "zh_title": str(raw_meta.get("zh_title") or "").strip() or slug,
         "en_title": str(raw_meta.get("en_title") or "").strip() or slug,
@@ -837,6 +872,8 @@ def import_project_bundle(
         "genre": str(raw_meta.get("genre") or "").strip() or "Unknown",
         "book_id": str(raw_meta.get("book_id") or "").strip(),
     }
+    if workspace_id:
+        catalog_payload["workspace_id"] = workspace_id
 
     existing_slugs = {entry["slug"] for entry in store.list_catalog()}
     if slug in existing_slugs:

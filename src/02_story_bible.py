@@ -35,6 +35,62 @@ GEMINI_INPUT_COST_PER_M = 0.75
 GEMINI_OUTPUT_COST_PER_M = 3.75
 FLEX_DISCOUNT = 0.5
 BARE_ASCII_ALNUM_RE = re.compile(r"^[A-Za-z0-9]+$")
+_ASCII_ALIAS_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "him",
+        "her",
+        "his",
+        "she",
+        "you",
+        "your",
+        "are",
+        "was",
+        "were",
+        "not",
+        "but",
+        "this",
+        "that",
+        "with",
+        "from",
+        "they",
+        "them",
+        "their",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "could",
+        "should",
+        "all",
+        "one",
+        "two",
+        "out",
+        "who",
+        "what",
+        "when",
+        "where",
+        "why",
+        "how",
+        "can",
+        "did",
+        "does",
+        "its",
+        "our",
+        "into",
+        "over",
+        "then",
+        "than",
+        "also",
+        "just",
+        "very",
+        "here",
+        "there",
+    }
+)
 ZH_SPLIT_RE = re.compile(r"[/／、]")
 CHARACTER_HIGH_RISK_TITLE_RE = re.compile(
     r"\b(?:princess|prince|lord|lady|consort|duke|duchess|marquis|earl|count|"
@@ -572,9 +628,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--source-lang",
         type=lang_profiles.normalize_source_lang,
-        choices=["auto", "zh", "ja", "ko"],
+        choices=["auto", *lang_profiles.SUPPORTED_SOURCE_LANGS],
         default="auto",
-        help='Source novel language: "auto" (default), "zh", "ja", or "ko".',
+        help='Source novel language: "auto" (default) or any supported source code.',
     )
     parser.add_argument(
         "--glossary-pack",
@@ -711,8 +767,10 @@ def _split_zh_and_en(zh_raw: str, en_raw: str) -> list[tuple[str, str]]:
     return [(zh_part, shared_en) for zh_part in zh_parts]
 
 
-def sanitize_story_bible(bible: StoryBible) -> StoryBible:
+def sanitize_story_bible(bible: StoryBible, source_lang: str = "zh") -> StoryBible:
     """Deterministically clean aliases, split compound keys, and prune 1-char lore traps in place."""
+    norm_lang = lang_profiles.normalize_source_lang(source_lang)
+    is_zh = norm_lang in ("zh", "auto")
     # 1. Clean per-character aliases and drop cross-character ambiguous aliases
     alias_owners: dict[str, set[int]] = defaultdict(set)
     cleaned_per_char: list[list[str]] = []
@@ -726,8 +784,13 @@ def sanitize_story_bible(bible: StoryBible) -> StoryBible:
             alias = raw_alias.strip()
             if not alias or alias == char.zh:
                 continue
-            if len(alias) <= 1 or BARE_ASCII_ALNUM_RE.match(alias):
+            if len(alias) <= 1:
                 continue
+            if BARE_ASCII_ALNUM_RE.match(alias):
+                if is_zh:
+                    continue
+                if alias.isdigit() or alias.lower() in _ASCII_ALIAS_STOPWORDS:
+                    continue
             alias_lower = alias.lower()
             if alias_lower in seen_lower:
                 continue
@@ -1157,7 +1220,9 @@ def _append_unique_aliases(existing: CharacterEntry, candidates: list[str]) -> N
             seen.add(cleaned)
 
 
-def merge_story_bible_delta(bible: StoryBible, delta: StoryBibleDelta) -> StoryBible:
+def merge_story_bible_delta(
+    bible: StoryBible, delta: StoryBibleDelta, source_lang: str = "zh"
+) -> StoryBible:
     """Deterministically merge a StoryBibleDelta into the locked StoryBible."""
     merged = bible.model_copy(deep=True)
 
@@ -1264,7 +1329,7 @@ def merge_story_bible_delta(bible: StoryBible, delta: StoryBibleDelta) -> StoryB
             recaps_by_index[recap.index] = recap
     merged.chapter_recaps = [recaps_by_index[idx] for idx in sorted(recaps_by_index)]
 
-    return sanitize_story_bible(merged)
+    return sanitize_story_bible(merged, source_lang=source_lang)
 
 
 def resolve_collisions(
@@ -1940,12 +2005,17 @@ def _compute_pass1_cost_usd(
             + (out_tok / 1_000_000) * rates["output"],
             6,
         )
+    g_in, g_out = GEMINI_INPUT_COST_PER_M, GEMINI_OUTPUT_COST_PER_M
+    if g_in == 0.75 and g_out == 3.75:
+        gemini_pricer = getattr(llm_client, "get_gemini_pricing", None)
+        if callable(gemini_pricer):
+            g_in, g_out = gemini_pricer(model)
     multiplier = FLEX_DISCOUNT if service_tier == "flex" else 1.0
     return round(
         multiplier
         * (
-            (in_tok / 1_000_000) * GEMINI_INPUT_COST_PER_M
-            + ((out_tok + thought_tok) / 1_000_000) * GEMINI_OUTPUT_COST_PER_M
+            (in_tok / 1_000_000) * g_in
+            + ((out_tok + thought_tok) / 1_000_000) * g_out
         ),
         6,
     )
@@ -2089,7 +2159,7 @@ def main(argv: list[str] | None = None) -> int:
             bible.model_dump(), matched_seed, overwrite=False
         )
         bible = StoryBible.model_validate(merged_dict)
-        sanitize_story_bible(bible)
+        sanitize_story_bible(bible, source_lang=source_lang)
         if (
             seed_stats["added_characters"]
             or seed_stats["added_tiers"]
@@ -2199,13 +2269,13 @@ def main(argv: list[str] | None = None) -> int:
             initial_recaps = list(bible.chapter_recaps)
             bible.chapter_recaps = []
             _merge_recaps(bible, initial_recaps)
-            sanitize_story_bible(bible)
+            sanitize_story_bible(bible, source_lang=source_lang)
             if matched_seed is not None:
                 merged_dict, _seed_stats = glossary_packs.merge_glossary_into_bible(
                     bible.model_dump(), matched_seed, overwrite=False
                 )
                 bible = StoryBible.model_validate(merged_dict)
-                sanitize_story_bible(bible)
+                sanitize_story_bible(bible, source_lang=source_lang)
         else:
             print(
                 f"Batch {batch_num}/{len(batches)} "
@@ -2254,7 +2324,7 @@ def main(argv: list[str] | None = None) -> int:
                     **lang_kw,
                 )
             _record_tokens(args.model, batch_tokens)
-            bible = merge_story_bible_delta(bible, delta)
+            bible = merge_story_bible_delta(bible, delta, source_lang=source_lang)
 
         if parallel_recaps:
             batch_precomputed = [
@@ -2399,7 +2469,7 @@ def main(argv: list[str] | None = None) -> int:
             needs_final_save = True
 
     before_sanitize = bible.model_dump()
-    sanitize_story_bible(bible)
+    sanitize_story_bible(bible, source_lang=source_lang)
     if bible.model_dump() != before_sanitize:
         needs_final_save = True
     if needs_final_save:

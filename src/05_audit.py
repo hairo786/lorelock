@@ -97,9 +97,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--source-lang",
         type=lang_profiles.normalize_source_lang,
-        choices=["auto", "zh", "ja", "ko"],
+        choices=["auto", *lang_profiles.SUPPORTED_SOURCE_LANGS],
         default="auto",
-        help='Source novel language: "auto" (default), "zh", "ja", or "ko".',
+        help='Source novel language: "auto" (default) or any supported source code.',
+    )
+    parser.add_argument(
+        "--target-lang",
+        type=lang_profiles.normalize_target_lang,
+        choices=list(lang_profiles.SUPPORTED_TARGET_LANGS),
+        default=None,
+        help="Optional target translation language override (defaults to translated.json metadata or 'en').",
     )
     return parser
 
@@ -122,7 +129,9 @@ def _parse_sample_indices(spec: str | None) -> list[int]:
     return indices
 
 
-def _compute_ratio(chapter_record: dict[str, Any]) -> float:
+def _compute_ratio(
+    chapter_record: dict[str, Any], *, target_lang: str | None = None
+) -> float:
     if (
         "completeness_ratio" in chapter_record
         and chapter_record["completeness_ratio"] is not None
@@ -134,7 +143,12 @@ def _compute_ratio(chapter_record: dict[str, Any]) -> float:
         or chapter_record.get("hanzi_count")
         or 0
     )
-    _, ratio = qa_utils.compute_body_words_and_ratio(translation, hanzi_count)
+    eff_target = lang_profiles.normalize_target_lang(
+        target_lang or chapter_record.get("target_lang") or "en"
+    )
+    _, ratio = qa_utils.compute_body_words_and_ratio(
+        translation, hanzi_count, target_lang=eff_target
+    )
     return ratio
 
 
@@ -417,6 +431,10 @@ def audit_translations(
     meta_target_lang = str(
         (translated_data.get("metadata") or {}).get("target_lang") or ""
     ).strip()
+    book_target_lang = lang_profiles.normalize_target_lang(
+        target_lang or meta_target_lang or "en"
+    )
+    en_target_chapters: list[dict[str, Any]] = []
     prev_idx: int | None = None
     prev_word_count = 0
     prev_shingles: set[tuple[str, ...]] | None = None
@@ -439,6 +457,13 @@ def audit_translations(
         if ch_lang == "auto":
             ch_lang = resolved_lang
         ch_profile = lang_profiles.get_language_profile(ch_lang)
+        ch_target_raw = str(
+            target_lang or ch.get("target_lang") or meta_target_lang or "en"
+        ).strip()
+        ch_target = lang_profiles.normalize_target_lang(ch_target_raw)
+        ch_rx = qa_utils._chapter_header_regexes(ch_target)
+        if ch_target == "en":
+            en_target_chapters.append(ch)
         hanzi_count = int(
             ch.get("source_char_count")
             or ch.get("hanzi_count")
@@ -448,7 +473,7 @@ def audit_translations(
                 else 0
             )
         )
-        ratio = _compute_ratio(ch)
+        ratio = _compute_ratio(ch, target_lang=ch_target)
         ratios.append(ratio)
 
         if (
@@ -472,9 +497,18 @@ def audit_translations(
                 {"index": idx, "ratio": ratio, "hanzi_count": hanzi_count}
             )
 
-        hanzi_chars = qa_utils.find_untranslated_source_chars(
-            translation, source_lang=ch_profile.code
-        )
+        if ch_target == ch_profile.code or (
+            ch_profile.code == "zh" and ch_target in ("zh", "ja")
+        ):
+            hanzi_chars: list[str] = []
+        elif ch_profile.code == "ja" and ch_target == "zh":
+            hanzi_chars = lang_profiles._KANA_RE.findall(translation)
+        elif ch_profile.code == "ko" and ch_target in ("zh", "ja"):
+            hanzi_chars = lang_profiles._HANGUL_RE.findall(translation)
+        else:
+            hanzi_chars = qa_utils.find_untranslated_source_chars(
+                translation, source_lang=ch_profile.code
+            )
         if hanzi_chars:
             entry = {
                 "index": idx,
@@ -489,21 +523,21 @@ def audit_translations(
 
         lines = translation.split("\n")
         first_non_empty = next((ln.strip() for ln in lines if ln.strip()), "")
-        if not VALID_HEADER_RE.match(first_non_empty):
+        if not ch_rx["valid"].match(first_non_empty):
             missing_header_chapters.append(idx)
         else:
-            if qa_utils.DOUBLED_CHAPTER_TITLE_RE.match(first_non_empty):
+            if ch_rx["doubled"].match(first_non_empty):
                 doubled_title_chapters.append(idx)
-            if qa_utils.BARE_CHAPTER_HEADER_RE.match(first_non_empty):
+            if ch_rx["bare"].match(first_non_empty):
                 untitled_chapters.append(idx)
 
-        if any(qa_utils.MID_BODY_CHAPTER_HEADER_RE.match(ln.strip()) for ln in lines[1:]):
+        if any(ch_rx["mid"].match(ln.strip()) for ln in lines[1:]):
             mid_body_header_chapters.append(idx)
 
         if "【" in translation or "】" in translation:
             mixed_bracket_chapters.append(idx)
 
-        if qa_utils.find_duplicate_paragraphs(translation):
+        if qa_utils.find_duplicate_paragraphs(translation, target_lang=ch_target):
             duplicate_paragraph_chapters.append(idx)
 
         refusal_hit = qa_utils.detect_refusal(translation)
@@ -517,7 +551,9 @@ def audit_translations(
             ai_chatter_hits.append({"index": idx, "phrase": meta_hit})
 
         if raw_text is not None:
-            deficit = qa_utils.check_paragraph_deficit(translation, raw_text)
+            deficit = qa_utils.check_paragraph_deficit(
+                translation, raw_text, target_lang=ch_target
+            )
             if deficit is not None:
                 paragraph_deficit_chapters.append(
                     {
@@ -528,7 +564,10 @@ def audit_translations(
                 )
 
         trunc_tail = qa_utils.check_truncated_ending(
-            translation, hanzi_count, source_lang=ch_profile.code
+            translation,
+            hanzi_count,
+            source_lang=ch_profile.code,
+            target_lang=ch_target,
         )
         if trunc_tail is not None:
             trunc_entry = {"index": idx, "tail": trunc_tail}
@@ -540,7 +579,7 @@ def audit_translations(
         paragraphs = _split_paragraphs(translation)
         body_paras = (
             paragraphs[1:]
-            if paragraphs and VALID_HEADER_RE.match(paragraphs[0])
+            if paragraphs and ch_rx["valid"].match(paragraphs[0])
             else paragraphs
         )
         for p in body_paras[-3:]:
@@ -586,10 +625,6 @@ def audit_translations(
         prev_word_count = cur_word_count
         prev_shingles = cur_shingles
 
-        ch_target_raw = str(
-            target_lang or ch.get("target_lang") or meta_target_lang or "en"
-        ).strip()
-        ch_target = lang_profiles.normalize_target_lang(ch_target_raw)
         stray_scripts = qa_utils.find_stray_scripts(
             translation,
             source_lang=ch_profile.code,
@@ -620,8 +655,10 @@ def audit_translations(
             flagged_issues.append({"index": idx, "issue": str(issue)})
 
     term_drift_suspects: list[dict[str, Any]] = []
-    if bible is not None and raw_chapters:
-        term_drift_suspects = _scan_core_term_drift(bible, raw_chapters, chapters)
+    if bible is not None and raw_chapters and en_target_chapters:
+        term_drift_suspects = _scan_core_term_drift(
+            bible, raw_chapters, en_target_chapters
+        )
 
     filler_total = sum(filler_breakdown.values())
     filler_per_100 = (
@@ -645,6 +682,7 @@ def audit_translations(
 
     return {
         "source_lang": active_profile.code,
+        "target_lang": book_target_lang,
         "completeness_min_ratio": active_profile.completeness_min_ratio,
         "completeness_severe_ratio": active_profile.completeness_severe_ratio,
         "chapter_count": len(chapters),
@@ -881,6 +919,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_chapters=raw_chapters,
         bible=bible,
         source_lang=args.source_lang,
+        target_lang=args.target_lang,
         accepted_hanzi_chapters=all_overrides["hanzi"],
         accepted_truncated_chapters=all_overrides["truncated"],
     )

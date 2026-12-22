@@ -441,15 +441,49 @@ class AuthRoutesMixin:
     ) -> None:
         send_json(handler, 200, self.sso.public_config(trust_proxy=self.trust_proxy))
 
+    def _oidc_state_cookie_header(
+        self, handler: BaseHTTPRequestHandler, state: str, *, clear: bool = False
+    ) -> str:
+        https = is_request_https(handler, tls_enabled=self.tls_enabled, trust_proxy=self.trust_proxy)
+        secure_flag = "; Secure" if https else ""
+        if clear:
+            return f"lorelock_oidc_state=; Path=/api/auth/oidc; HttpOnly; SameSite=Lax{secure_flag}; Max-Age=0"
+        return (
+            f"lorelock_oidc_state={state}; Path=/api/auth/oidc; HttpOnly; SameSite=Lax"
+            f"{secure_flag}; Max-Age=600"
+        )
+
+    @staticmethod
+    def _extract_oidc_state_cookie(headers: Any) -> str:
+        raw_cookie = headers.get("Cookie") if headers else None
+        if not raw_cookie:
+            return ""
+        from http.cookies import SimpleCookie
+
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return ""
+        morsel = jar.get("lorelock_oidc_state")
+        return morsel.value.strip() if morsel and morsel.value else ""
+
     def _handle_auth_oidc_login(
         self, handler: BaseHTTPRequestHandler, _params: dict[str, str]
     ) -> None:
-        auth_url, _state = self.sso.build_authorize_url()
+        auth_url, state = self.sso.build_authorize_url()
+        state_cookie = self._oidc_state_cookie_header(handler, state)
         q = parse_query_params(handler.path)
         if get_query_bool(q, "json", False):
-            send_json(handler, 200, {"authorize_url": auth_url})
+            send_json(
+                handler,
+                200,
+                {"authorize_url": auth_url},
+                headers={"Set-Cookie": state_cookie},
+            )
             return
         handler.send_response(302)
+        handler.send_header("Set-Cookie", state_cookie)
         handler.send_header("Location", auth_url)
         handler.send_header("Content-Length", "0")
         handler.end_headers()
@@ -462,6 +496,9 @@ class AuthRoutesMixin:
         state = (get_query_param(q, "state") or "").strip()
         if not code or not state:
             raise ValueError("OIDC callback requires 'code' and 'state' query parameters.")
+        cookie_state = self._extract_oidc_state_cookie(handler.headers)
+        if not cookie_state or not hmac.compare_digest(cookie_state, state):
+            raise UnauthorizedError("OIDC state cookie missing or mismatched (possible Login CSRF).")
         info = self.sso.exchange_code_for_userinfo(code, state)
         user = self.auth.ensure_sso_user(
             info["username"],
@@ -472,6 +509,7 @@ class AuthRoutesMixin:
         )
         token, sess = self.auth.create_session(user)
         cookie_hdr = self._cookie_header_for_session(handler, token)
+        clear_state_cookie = self._oidc_state_cookie_header(handler, "", clear=True)
         if get_query_bool(q, "json", False):
             send_json(
                 handler,
@@ -482,6 +520,7 @@ class AuthRoutesMixin:
             return
         handler.send_response(302)
         handler.send_header("Set-Cookie", cookie_hdr)
+        handler.send_header("Set-Cookie", clear_state_cookie)
         handler.send_header("Location", "/#/dashboard")
         handler.send_header("Content-Length", "0")
         handler.end_headers()

@@ -1129,6 +1129,7 @@ def translate_chapter_chunked(
                 else {},
                 calques=calques,
                 source_lang=resolved_lang,
+                **({"target_lang": resolved_target} if resolved_target != "en" else {}),
                 next_chapter_preview=chunk_next_preview,
             )
         else:
@@ -1401,6 +1402,7 @@ def heal_chapter_from_initial(
         calques=calques,
         scout_notes=scout_notes,
         source_lang=resolved_lang,
+        **({"target_lang": resolved_target} if resolved_target != "en" else {}),
         next_chapter_preview=next_preview,
     )
     sys_primary = build_system_instruction(resolved_lang, resolved_target)
@@ -1765,6 +1767,7 @@ def translate_chapter(
         calques=calques,
         scout_notes=scout_notes,
         source_lang=resolved_lang,
+        **({"target_lang": resolved_target} if resolved_target != "en" else {}),
         next_chapter_preview=next_preview,
     )
     sys_primary = build_system_instruction(resolved_lang, resolved_target)
@@ -2065,13 +2068,17 @@ def main(argv: list[str] | None = None) -> int:
         getattr(args, "target_lang", "en")
     )
     calques_override: Path | None = getattr(args, "calques", None)
-    loaded_calques = load_calques(calques_override, source_lang=resolved_source_lang)
+    loaded_calques = (
+        load_calques(calques_override, source_lang=resolved_source_lang)
+        if (calques_override is not None or resolved_target_lang == "en")
+        else {}
+    )
     lang_call_kw: dict[str, Any] = {}
     if resolved_source_lang != "zh":
         lang_call_kw["source_lang"] = resolved_source_lang
     if resolved_target_lang != "en":
         lang_call_kw["target_lang"] = resolved_target_lang
-    if calques_override is not None or resolved_source_lang != "zh" or loaded_calques:
+    if calques_override is not None or loaded_calques:
         lang_call_kw["calques"] = loaded_calques
 
     recap_by_index = {
@@ -2164,18 +2171,33 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
     elif args.resume:
-        results_by_index = load_passing_checkpoint(args.out_json)
-        if results_by_index:
+        passing_records = load_passing_checkpoint(args.out_json)
+        passing_indices = set(passing_records.keys())
+        try:
+            results_by_index = load_all_checkpoint(args.out_json)
+        except Exception:
+            results_by_index = dict(passing_records)
+        else:
+            results_by_index.update(passing_records)
+        if passing_indices:
+            flagged_preserved = len(results_by_index) - len(passing_indices)
+            preserved_note = (
+                f" (preserving {flagged_preserved} flagged chapter(s) for retry)"
+                if flagged_preserved > 0
+                else ""
+            )
             print(
                 f"Resuming from checkpoint {args.out_json}: "
-                f"skipping {len(results_by_index)} passing chapter(s)."
+                f"skipping {len(passing_indices)} passing chapter(s){preserved_note}."
             )
         pending_chapters = [
-            ch for ch in chapters if int(ch["index"]) not in results_by_index
+            ch for ch in chapters if int(ch["index"]) not in passing_indices
         ]
     else:
+        clear_checkpoint_journal(args.out_json)
         pending_chapters = list(chapters)
 
+    pre_existing_records = dict(results_by_index)
     pre_existing_count = len(results_by_index)
     pre_tokens_by_index = {
         idx: dict(rec.get("tokens") or {})
@@ -2549,7 +2571,13 @@ def main(argv: list[str] | None = None) -> int:
     final_processed_list: list[int] = (
         list(completed_this_run)
         if completed_this_run
-        else [int(ch["index"]) for ch in pending_chapters if int(ch["index"]) in results_by_index]
+        else [
+            int(ch["index"])
+            for ch in pending_chapters
+            if int(ch["index"]) in results_by_index
+            and results_by_index[int(ch["index"])]
+            is not pre_existing_records.get(int(ch["index"]))
+        ]
     )
     payload = save_translation_checkpoint(
         results_by_index=results_by_index,

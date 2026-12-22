@@ -38,7 +38,7 @@ SRC_MODULES = [
 ]
 
 hidden_imports = list(SRC_MODULES)
-for pkg in ("server", "translate", "google.genai", "anthropic", "openai", "pydantic", "defusedxml"):
+for pkg in ("server", "translate", "google.genai", "anthropic", "openai", "pydantic", "defusedxml", "cryptography", "edge_tts", "aiohttp"):
     hidden_imports.extend(collect_submodules(pkg))
 hidden_imports.extend(["dotenv", "bs4", "pypdf", "requests", "sqlite3", "ssl"])
 # Deduplicate while preserving order

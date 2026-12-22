@@ -1,4 +1,4 @@
-LoreLock Studio v1.3.1 — Third-Party Software Notices
+LoreLock Studio v1.3.2 — Third-Party Software Notices
 ======================================================
 
 LoreLock Studio (v1.3.0+) is licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE and COMMERCIAL_LICENSE.md).
@@ -37,6 +37,16 @@ The standalone Windows package bundles Python and the following open-source libr
 11. defusedxml
     License: Python Software Foundation License Version 2 (PSF-2.0)
 
-Optional Dependencies (not bundled by default):
-- edge-tts: GNU Lesser General Public License v3.0 (LGPL-3.0).
-  Optional neural TTS backend when installed separately via `pip install edge-tts`.
+12. cryptography
+    License: Apache-2.0 OR BSD-3-Clause
+    Homepage: https://github.com/pyca/cryptography
+
+13. edge-tts (and runtime dependencies aiohttp / yarl / multidict / frozenlist / aiosignal / propcache / aiohappyeyeballs / tabulate)
+    License: GNU Lesser General Public License v3.0 (LGPL-3.0-only) AND MIT License
+    Homepage: https://github.com/rany2/edge-tts
+    Source & Relinking Notice (LGPL-3.0):
+    In compliance with LGPL-3.0, the unmodified source code for `edge-tts` is publicly available at
+    https://github.com/rany2/edge-tts and on PyPI (`edge-tts==7.4.2`). Because LoreLock Studio ships
+    in source-available form and uses Python's standard dynamic import mechanism (`import edge_tts`),
+    users running from source or replacing the bundled Python library in `_internal/` can substitute
+    a modified version of `edge-tts` directly.
