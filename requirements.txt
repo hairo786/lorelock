@@ -5,7 +5,7 @@ openai==3.66.0
 anthropic==2.20.0
 beautifulsoup4==4.15.0
 requests==2.34.2
-pypdf==7.3.1
+pypdf==7.4.1
 defusedxml==0.7.1
 # Optional neural TTS audiobook backend:
 # edge-tts
