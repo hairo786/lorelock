@@ -286,6 +286,17 @@ class ReaderRoutesMixin:
         if not translated_path.is_file():
             raise FileNotFoundError(f"translated.json not found for slug {slug!r}.")
 
+        # Sanitize before SQLite persistence so DB, FTS, translated.json, and CRDT stay byte-identical
+        try:
+            qa_mod = self._import_module("qa_utils")
+            sanitize_fn = getattr(qa_mod, "sanitize_chapter_markdown", None)
+            if callable(sanitize_fn):
+                sanitized = sanitize_fn(clean_translation)
+                if isinstance(sanitized, str) and sanitized.strip():
+                    clean_translation = sanitized
+        except Exception:
+            pass
+
         # Seed SQLite chapter row if absent so OCC checks work on first edit
         if self.db.get_chapter(slug, idx) is None:
             try:
@@ -607,6 +618,23 @@ class ReaderRoutesMixin:
             pass
         try:
             self.db.sync_single_book(slug, self.root_dir)
+        except Exception:
+            pass
+        # Reset any open CRDT rooms for replaced chapters so live editors stay synced
+        try:
+            changed_chapters = result.get("chapters_modified") or result.get("modified_chapters") or []
+            if isinstance(changed_chapters, list):
+                for item in changed_chapters:
+                    ch_i = int(item.get("index")) if isinstance(item, dict) and "index" in item else int(item)
+                    db_ch = self.db.get_chapter(slug, ch_i)
+                    if db_ch is not None:
+                        self.collab.reset_room(
+                            slug,
+                            ch_i,
+                            text=str(db_ch.get("translation") or ""),
+                            version=int(db_ch.get("version") or 1),
+                            reason="bulk_replace",
+                        )
         except Exception:
             pass
         send_json(handler, 200, result)

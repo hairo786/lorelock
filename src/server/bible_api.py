@@ -157,14 +157,18 @@ def _load_bible_raw(work_dir: Path, slug: str) -> tuple[Path, dict[str, Any]]:
 
 
 def _validate_bible_dict(bible_data: dict[str, Any]) -> dict[str, Any]:
-    """Validate and normalize Story Bible payload structure."""
+    """Validate and normalize Story Bible payload structure while preserving metadata keys."""
     if not isinstance(bible_data, dict):
         raise ValueError("Story Bible payload must be a JSON object.")
     try:
         parsed = _StoryBibleModel.model_validate(bible_data)
     except ValidationError as exc:
         raise ValueError(f"Invalid Story Bible structure: {exc}") from exc
-    return parsed.model_dump()
+    dumped = parsed.model_dump()
+    for meta_key in ("schema_version", "source_lang", "target_lang"):
+        if meta_key in bible_data and bible_data[meta_key] is not None:
+            dumped[meta_key] = bible_data[meta_key]
+    return dumped
 
 
 def _detect_english_collisions(bible: dict[str, Any]) -> list[dict[str, Any]]:
@@ -296,7 +300,8 @@ def save_bible(work_dir: Path, slug: str, bible_data: dict[str, Any]) -> dict[st
     book_dir = _validate_book_dir(work_dir, slug)
     bible_path = book_dir / "story_bible.json"
     validated = _validate_bible_dict(bible_data)
-    _atomic_write_json_with_bak(bible_path, validated)
+    with _BIBLE_WRITE_LOCK:
+        _atomic_write_json_with_bak(bible_path, validated)
     health = check_bible_health(work_dir, slug)
     return {"saved": True, "health": health}
 
@@ -305,14 +310,15 @@ def update_world_profile(
     work_dir: Path, slug: str, profile: dict[str, Any]
 ) -> dict[str, Any]:
     """Update world_profile section of an existing Story Bible."""
-    bible_path, bible = _load_bible_raw(work_dir, slug)
     if not isinstance(profile, dict):
         raise ValueError("world_profile must be an object.")
-    current = dict(bible.get("world_profile") or {})
-    merged = {**current, **profile}
-    validated_profile = _WorldProfileModel.model_validate(merged).model_dump()
-    bible["world_profile"] = validated_profile
-    _atomic_write_json_with_bak(bible_path, bible)
+    with _BIBLE_WRITE_LOCK:
+        bible_path, bible = _load_bible_raw(work_dir, slug)
+        current = dict(bible.get("world_profile") or {})
+        merged = {**current, **profile}
+        validated_profile = _WorldProfileModel.model_validate(merged).model_dump()
+        bible["world_profile"] = validated_profile
+        _atomic_write_json_with_bak(bible_path, bible)
     health = check_bible_health(work_dir, slug)
     return {"saved": True, "world_profile": validated_profile, "health": health}
 
@@ -324,7 +330,6 @@ def upsert_character(
     original_zh: str | None = None,
 ) -> dict[str, Any]:
     """Insert or update a character entry by original_zh or char_data['zh']."""
-    bible_path, bible = _load_bible_raw(work_dir, slug)
     if not isinstance(char_data, dict):
         raise ValueError("char_data must be an object.")
     zh = str(char_data.get("zh", "")).strip()
@@ -332,56 +337,59 @@ def upsert_character(
     if not zh or not en:
         raise ValueError("Character requires non-empty 'zh' and 'en'.")
 
-    chars: list[dict[str, Any]] = list(bible.get("characters") or [])
-    lookup_zh = (original_zh or zh).strip()
+    with _BIBLE_WRITE_LOCK:
+        bible_path, bible = _load_bible_raw(work_dir, slug)
+        chars: list[dict[str, Any]] = list(bible.get("characters") or [])
+        lookup_zh = (original_zh or zh).strip()
 
-    if original_zh is not None and zh != lookup_zh:
-        if any(str(c.get("zh", "")).strip() == zh for c in chars):
-            raise ValueError(f"Target character zh already exists: {zh!r}")
+        if original_zh is not None and zh != lookup_zh:
+            if any(str(c.get("zh", "")).strip() == zh for c in chars):
+                raise ValueError(f"Target character zh already exists: {zh!r}")
 
-    existing_char = next(
-        (c for c in chars if str(c.get("zh", "")).strip() == lookup_zh),
-        None,
-    )
-    payload = dict(char_data)
-    if existing_char is not None:
-        for opt_key in ("first_appearance_chapter", "pronunciation", "evolution_notes"):
-            if opt_key not in payload and opt_key in existing_char:
-                payload[opt_key] = existing_char[opt_key]
-    payload["zh"] = zh
-    payload["en"] = en
-    if "aliases" in payload and isinstance(payload["aliases"], list):
-        payload["aliases"] = [str(a).strip() for a in payload["aliases"] if str(a).strip()]
-    try:
-        validated_char = _CharacterEntryModel.model_validate(payload).model_dump()
-    except ValidationError as exc:
-        raise ValueError(f"Invalid character entry: {exc}") from exc
+        existing_char = next(
+            (c for c in chars if str(c.get("zh", "")).strip() == lookup_zh),
+            None,
+        )
+        payload = dict(char_data)
+        if existing_char is not None:
+            for opt_key in ("first_appearance_chapter", "pronunciation", "evolution_notes"):
+                if opt_key not in payload and opt_key in existing_char:
+                    payload[opt_key] = existing_char[opt_key]
+        payload["zh"] = zh
+        payload["en"] = en
+        if "aliases" in payload and isinstance(payload["aliases"], list):
+            payload["aliases"] = [str(a).strip() for a in payload["aliases"] if str(a).strip()]
+        try:
+            validated_char = _CharacterEntryModel.model_validate(payload).model_dump()
+        except ValidationError as exc:
+            raise ValueError(f"Invalid character entry: {exc}") from exc
 
-    replaced = False
-    for idx, existing in enumerate(chars):
-        if str(existing.get("zh", "")).strip() == lookup_zh:
-            chars[idx] = validated_char
-            replaced = True
-            break
-    if not replaced:
-        chars.append(validated_char)
+        replaced = False
+        for idx, existing in enumerate(chars):
+            if str(existing.get("zh", "")).strip() == lookup_zh:
+                chars[idx] = validated_char
+                replaced = True
+                break
+        if not replaced:
+            chars.append(validated_char)
 
-    bible["characters"] = chars
-    _atomic_write_json_with_bak(bible_path, bible)
+        bible["characters"] = chars
+        _atomic_write_json_with_bak(bible_path, bible)
     health = check_bible_health(work_dir, slug)
     return {"saved": True, "character": validated_char, "health": health}
 
 
 def delete_character(work_dir: Path, slug: str, zh: str) -> dict[str, Any]:
     """Delete a character entry matching zh."""
-    bible_path, bible = _load_bible_raw(work_dir, slug)
     target_zh = (zh or "").strip()
-    chars: list[dict[str, Any]] = list(bible.get("characters") or [])
-    kept = [c for c in chars if str(c.get("zh", "")).strip() != target_zh]
-    if len(kept) == len(chars):
-        raise ValueError(f"Character not found: {target_zh!r}")
-    bible["characters"] = kept
-    _atomic_write_json_with_bak(bible_path, bible)
+    with _BIBLE_WRITE_LOCK:
+        bible_path, bible = _load_bible_raw(work_dir, slug)
+        chars: list[dict[str, Any]] = list(bible.get("characters") or [])
+        kept = [c for c in chars if str(c.get("zh", "")).strip() != target_zh]
+        if len(kept) == len(chars):
+            raise ValueError(f"Character not found: {target_zh!r}")
+        bible["characters"] = kept
+        _atomic_write_json_with_bak(bible_path, bible)
     health = check_bible_health(work_dir, slug)
     return {"saved": True, "deleted": target_zh, "health": health}
 
@@ -393,7 +401,6 @@ def upsert_hierarchy(
     original_name: str | None = None,
 ) -> dict[str, Any]:
     """Insert or update a hierarchy ladder by original_name or hierarchy_data['name']."""
-    bible_path, bible = _load_bible_raw(work_dir, slug)
     if not isinstance(hierarchy_data, dict):
         raise ValueError("hierarchy_data must be an object.")
     name = str(hierarchy_data.get("name", "")).strip()
@@ -407,38 +414,41 @@ def upsert_hierarchy(
     except ValidationError as exc:
         raise ValueError(f"Invalid hierarchy ladder: {exc}") from exc
 
-    ladders: list[dict[str, Any]] = list(bible.get("hierarchies") or [])
-    lookup_name = (original_name or name).strip()
+    with _BIBLE_WRITE_LOCK:
+        bible_path, bible = _load_bible_raw(work_dir, slug)
+        ladders: list[dict[str, Any]] = list(bible.get("hierarchies") or [])
+        lookup_name = (original_name or name).strip()
 
-    if original_name is not None and name != lookup_name:
-        if any(str(h.get("name", "")).strip() == name for h in ladders):
-            raise ValueError(f"Target hierarchy name already exists: {name!r}")
+        if original_name is not None and name != lookup_name:
+            if any(str(h.get("name", "")).strip() == name for h in ladders):
+                raise ValueError(f"Target hierarchy name already exists: {name!r}")
 
-    replaced = False
-    for idx, existing in enumerate(ladders):
-        if str(existing.get("name", "")).strip() == lookup_name:
-            ladders[idx] = validated_ladder
-            replaced = True
-            break
-    if not replaced:
-        ladders.append(validated_ladder)
+        replaced = False
+        for idx, existing in enumerate(ladders):
+            if str(existing.get("name", "")).strip() == lookup_name:
+                ladders[idx] = validated_ladder
+                replaced = True
+                break
+        if not replaced:
+            ladders.append(validated_ladder)
 
-    bible["hierarchies"] = ladders
-    _atomic_write_json_with_bak(bible_path, bible)
+        bible["hierarchies"] = ladders
+        _atomic_write_json_with_bak(bible_path, bible)
     health = check_bible_health(work_dir, slug)
     return {"saved": True, "hierarchy": validated_ladder, "health": health}
 
 
 def delete_hierarchy(work_dir: Path, slug: str, name: str) -> dict[str, Any]:
     """Delete a hierarchy ladder matching name."""
-    bible_path, bible = _load_bible_raw(work_dir, slug)
     target_name = (name or "").strip()
-    ladders: list[dict[str, Any]] = list(bible.get("hierarchies") or [])
-    kept = [h for h in ladders if str(h.get("name", "")).strip() != target_name]
-    if len(kept) == len(ladders):
-        raise ValueError(f"Hierarchy not found: {target_name!r}")
-    bible["hierarchies"] = kept
-    _atomic_write_json_with_bak(bible_path, bible)
+    with _BIBLE_WRITE_LOCK:
+        bible_path, bible = _load_bible_raw(work_dir, slug)
+        ladders: list[dict[str, Any]] = list(bible.get("hierarchies") or [])
+        kept = [h for h in ladders if str(h.get("name", "")).strip() != target_name]
+        if len(kept) == len(ladders):
+            raise ValueError(f"Hierarchy not found: {target_name!r}")
+        bible["hierarchies"] = kept
+        _atomic_write_json_with_bak(bible_path, bible)
     health = check_bible_health(work_dir, slug)
     return {"saved": True, "deleted": target_name, "health": health}
 
@@ -450,7 +460,6 @@ def upsert_lore(
     original_zh: str | None = None,
 ) -> dict[str, Any]:
     """Insert or update a lore entry by original_zh or lore_data['zh']."""
-    bible_path, bible = _load_bible_raw(work_dir, slug)
     if not isinstance(lore_data, dict):
         raise ValueError("lore_data must be an object.")
     zh = str(lore_data.get("zh", "")).strip()
@@ -459,55 +468,58 @@ def upsert_lore(
     if not zh or not en or not topic:
         raise ValueError("Lore entry requires non-empty 'topic', 'zh', and 'en'.")
 
-    entries: list[dict[str, Any]] = list(bible.get("lore_entries") or [])
-    lookup_zh = (original_zh or zh).strip()
+    with _BIBLE_WRITE_LOCK:
+        bible_path, bible = _load_bible_raw(work_dir, slug)
+        entries: list[dict[str, Any]] = list(bible.get("lore_entries") or [])
+        lookup_zh = (original_zh or zh).strip()
 
-    if original_zh is not None and zh != lookup_zh:
-        if any(str(e.get("zh", "")).strip() == zh for e in entries):
-            raise ValueError(f"Target lore zh already exists: {zh!r}")
+        if original_zh is not None and zh != lookup_zh:
+            if any(str(e.get("zh", "")).strip() == zh for e in entries):
+                raise ValueError(f"Target lore zh already exists: {zh!r}")
 
-    existing_lore = next(
-        (e for e in entries if str(e.get("zh", "")).strip() == lookup_zh),
-        None,
-    )
-    payload = dict(lore_data)
-    if existing_lore is not None:
-        for opt_key in ("first_appearance_chapter", "pronunciation"):
-            if opt_key not in payload and opt_key in existing_lore:
-                payload[opt_key] = existing_lore[opt_key]
-    payload["zh"] = zh
-    payload["en"] = en
-    payload["topic"] = topic
-    try:
-        validated_lore = _LoreEntryModel.model_validate(payload).model_dump()
-    except ValidationError as exc:
-        raise ValueError(f"Invalid lore entry: {exc}") from exc
+        existing_lore = next(
+            (e for e in entries if str(e.get("zh", "")).strip() == lookup_zh),
+            None,
+        )
+        payload = dict(lore_data)
+        if existing_lore is not None:
+            for opt_key in ("first_appearance_chapter", "pronunciation"):
+                if opt_key not in payload and opt_key in existing_lore:
+                    payload[opt_key] = existing_lore[opt_key]
+        payload["zh"] = zh
+        payload["en"] = en
+        payload["topic"] = topic
+        try:
+            validated_lore = _LoreEntryModel.model_validate(payload).model_dump()
+        except ValidationError as exc:
+            raise ValueError(f"Invalid lore entry: {exc}") from exc
 
-    replaced = False
-    for idx, existing in enumerate(entries):
-        if str(existing.get("zh", "")).strip() == lookup_zh:
-            entries[idx] = validated_lore
-            replaced = True
-            break
-    if not replaced:
-        entries.append(validated_lore)
+        replaced = False
+        for idx, existing in enumerate(entries):
+            if str(existing.get("zh", "")).strip() == lookup_zh:
+                entries[idx] = validated_lore
+                replaced = True
+                break
+        if not replaced:
+            entries.append(validated_lore)
 
-    bible["lore_entries"] = entries
-    _atomic_write_json_with_bak(bible_path, bible)
+        bible["lore_entries"] = entries
+        _atomic_write_json_with_bak(bible_path, bible)
     health = check_bible_health(work_dir, slug)
     return {"saved": True, "lore_entry": validated_lore, "health": health}
 
 
 def delete_lore(work_dir: Path, slug: str, zh: str) -> dict[str, Any]:
     """Delete a lore entry matching zh."""
-    bible_path, bible = _load_bible_raw(work_dir, slug)
     target_zh = (zh or "").strip()
-    entries: list[dict[str, Any]] = list(bible.get("lore_entries") or [])
-    kept = [e for e in entries if str(e.get("zh", "")).strip() != target_zh]
-    if len(kept) == len(entries):
-        raise ValueError(f"Lore entry not found: {target_zh!r}")
-    bible["lore_entries"] = kept
-    _atomic_write_json_with_bak(bible_path, bible)
+    with _BIBLE_WRITE_LOCK:
+        bible_path, bible = _load_bible_raw(work_dir, slug)
+        entries: list[dict[str, Any]] = list(bible.get("lore_entries") or [])
+        kept = [e for e in entries if str(e.get("zh", "")).strip() != target_zh]
+        if len(kept) == len(entries):
+            raise ValueError(f"Lore entry not found: {target_zh!r}")
+        bible["lore_entries"] = kept
+        _atomic_write_json_with_bak(bible_path, bible)
     health = check_bible_health(work_dir, slug)
     return {"saved": True, "deleted": target_zh, "health": health}
 
@@ -516,24 +528,25 @@ def update_recap(
     work_dir: Path, slug: str, index: int, recap_text: str
 ) -> dict[str, Any]:
     """Update or insert a chapter recap by integer chapter index."""
-    bible_path, bible = _load_bible_raw(work_dir, slug)
     idx_int = int(index)
     cleaned_recap = (recap_text or "").strip()
     validated = _ChapterRecapModel(index=idx_int, recap=cleaned_recap).model_dump()
 
-    recaps: list[dict[str, Any]] = list(bible.get("chapter_recaps") or [])
-    replaced = False
-    for pos, existing in enumerate(recaps):
-        if int(existing.get("index", -1)) == idx_int:
-            recaps[pos] = validated
-            replaced = True
-            break
-    if not replaced:
-        recaps.append(validated)
-        recaps.sort(key=lambda r: int(r.get("index", 0)))
+    with _BIBLE_WRITE_LOCK:
+        bible_path, bible = _load_bible_raw(work_dir, slug)
+        recaps: list[dict[str, Any]] = list(bible.get("chapter_recaps") or [])
+        replaced = False
+        for pos, existing in enumerate(recaps):
+            if int(existing.get("index", -1)) == idx_int:
+                recaps[pos] = validated
+                replaced = True
+                break
+        if not replaced:
+            recaps.append(validated)
+            recaps.sort(key=lambda r: int(r.get("index", 0)))
 
-    bible["chapter_recaps"] = recaps
-    _atomic_write_json_with_bak(bible_path, bible)
+        bible["chapter_recaps"] = recaps
+        _atomic_write_json_with_bak(bible_path, bible)
     health = check_bible_health(work_dir, slug)
     return {"saved": True, "recap": validated, "health": health}
 

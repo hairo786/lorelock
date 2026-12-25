@@ -510,6 +510,7 @@ def ocr_archive_to_book(
     author: str = "Unknown",
     genre: str = "",
     register_catalog: bool = True,
+    workspace_id: str | None = None,
     client_override: Any = None,
     resume: bool = True,
     workers: int = DEFAULT_OCR_WORKERS,
@@ -674,14 +675,19 @@ def ocr_archive_to_book(
     catalog_entry: dict[str, str] | None = None
     if register_catalog:
         catalog_path = resolve_contained_path(root_path, "catalog.json")
+        upsert_kwargs: dict[str, Any] = {
+            "slug": resolved_slug,
+            "zh_title": zh_title.strip() or en_title.strip() or resolved_slug,
+            "en_title": en_title.strip() or zh_title.strip() or resolved_slug,
+            "author": author.strip() or "Unknown",
+            "genre": genre.strip(),
+            "source_lang": resolved_lang,
+        }
+        if workspace_id:
+            upsert_kwargs["workspace_id"] = str(workspace_id).strip().lower()
         catalog_entry = acquirer._upsert_catalog_entry(
             catalog_path,
-            slug=resolved_slug,
-            zh_title=zh_title.strip() or en_title.strip() or resolved_slug,
-            en_title=en_title.strip() or zh_title.strip() or resolved_slug,
-            author=author.strip() or "Unknown",
-            genre=genre.strip(),
-            source_lang=resolved_lang,
+            **upsert_kwargs,
         )
 
     return {

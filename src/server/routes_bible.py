@@ -567,6 +567,20 @@ class BibleRoutesMixin:
     ) -> None:
         tm_mod = self._import_module("series_tm")
         items = tm_mod.list_series(self.store.work_dir)
+        allowed_slugs = self._allowed_slugs_for_request(handler)
+        if allowed_slugs is not None:
+            scoped_items: list[dict[str, Any]] = []
+            for item in items:
+                books = [str(b) for b in (item.get("books") or []) if str(b).strip()]
+                if books and not any(b in allowed_slugs for b in books):
+                    continue
+                if books:
+                    filtered_item = dict(item)
+                    filtered_item["books"] = [b for b in books if b in allowed_slugs]
+                    scoped_items.append(filtered_item)
+                else:
+                    scoped_items.append(item)
+            items = scoped_items
         send_json(handler, 200, {"series": items, "count": len(items)})
 
     def _handle_series_upsert(
@@ -597,6 +611,14 @@ class BibleRoutesMixin:
         self, handler: BaseHTTPRequestHandler, params: dict[str, str]
     ) -> None:
         tm_mod = self._import_module("series_tm")
+        allowed_slugs = self._allowed_slugs_for_request(handler)
+        if allowed_slugs is not None:
+            existing = tm_mod.get_series(self.store.work_dir, params["series_id"])
+            books = [str(b) for b in (existing.get("books") or []) if str(b).strip()]
+            if any(b not in allowed_slugs for b in books):
+                raise ForbiddenError(
+                    "Forbidden: series includes books outside your authorized workspace."
+                )
         res = tm_mod.delete_series(self.store.work_dir, params["series_id"])
         send_json(handler, 200, res)
 

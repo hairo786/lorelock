@@ -127,12 +127,7 @@ def generate_self_signed_cert(
     )
 
     atomic_write_bytes(cert_out, cert_pem, backup=False)
-    atomic_write_bytes(key_out, key_pem, backup=False)
-    if os.name != "nt":
-        try:
-            os.chmod(key_out, 0o600)
-        except OSError:
-            pass
+    atomic_write_bytes(key_out, key_pem, backup=False, mode=0o600)
 
     return inspect_certificate(cert_out)
 

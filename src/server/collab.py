@@ -63,6 +63,10 @@ class RoomPeer:
         }
 
 
+DEFAULT_EMPTY_DIRTY_ROOM_TTL_SECONDS = 300.0
+DEFAULT_MAX_CRDT_ROOMS = 64
+
+
 @dataclass
 class CRDTDocumentRoom:
     """In-memory RGA CRDT document room for `(slug, chapter_index)`."""
@@ -74,13 +78,22 @@ class CRDTDocumentRoom:
     epoch: int = 1
     dirty: bool = False
     peers: dict[str, RoomPeer] = field(default_factory=dict)
+    last_empty_at: float | None = None
 
 
 class CollaborationHub:
     """In-memory presence registry, SSE fan-out hub, and CRDT WebSocket rooms."""
 
-    def __init__(self, presence_ttl_seconds: float = 60.0) -> None:
+    def __init__(
+        self,
+        presence_ttl_seconds: float = 60.0,
+        *,
+        empty_dirty_room_ttl_seconds: float = DEFAULT_EMPTY_DIRTY_ROOM_TTL_SECONDS,
+        max_rooms: int = DEFAULT_MAX_CRDT_ROOMS,
+    ) -> None:
         self._ttl = max(0.01, float(presence_ttl_seconds))
+        self._empty_dirty_room_ttl = max(0.0, float(empty_dirty_room_ttl_seconds))
+        self._max_rooms = max(1, int(max_rooms))
         self._lock = threading.RLock()
         self._subscribers: list[queue.Queue[dict[str, Any]]] = []
         self._presence: dict[str, dict[str, Any]] = {}
@@ -283,6 +296,39 @@ class CollaborationHub:
             except Exception:
                 pass
 
+    def _prune_empty_rooms_locked(self, now_mono: float | None = None) -> int:
+        """Evict clean empty rooms, expired empty dirty rooms, and excess empty rooms over cap."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        evicted = 0
+        for key, room in list(self._rooms.items()):
+            if room.peers:
+                continue
+            if not room.dirty:
+                self._rooms.pop(key, None)
+                evicted += 1
+                continue
+            if room.last_empty_at is None:
+                room.last_empty_at = now
+            elif (now - room.last_empty_at) >= self._empty_dirty_room_ttl:
+                self._rooms.pop(key, None)
+                evicted += 1
+
+        if len(self._rooms) > self._max_rooms:
+            empty_candidates = sorted(
+                ((key, room) for key, room in self._rooms.items() if not room.peers),
+                key=lambda item: item[1].last_empty_at if item[1].last_empty_at is not None else 0.0,
+            )
+            excess = len(self._rooms) - self._max_rooms
+            for key, _room in empty_candidates[:excess]:
+                self._rooms.pop(key, None)
+                evicted += 1
+        return evicted
+
+    def prune_empty_rooms(self, *, now_mono: float | None = None) -> int:
+        """Public helper to evict expired or excess empty CRDT rooms."""
+        with self._lock:
+            return self._prune_empty_rooms_locked(now_mono=now_mono)
+
     def join_room(
         self,
         slug: str,
@@ -299,8 +345,10 @@ class CollaborationHub:
         key = (str(slug), int(chapter_index))
         clean_uid = str(user_id or "local").strip() or "local"
         clean_name = str(display_name or clean_uid).strip() or clean_uid
+        now_mono = time.monotonic()
 
         with self._lock:
+            self._prune_empty_rooms_locked(now_mono)
             room = self._rooms.get(key)
             if room is None:
                 room = CRDTDocumentRoom(
@@ -310,6 +358,8 @@ class CollaborationHub:
                     version=int(version or 1),
                 )
                 self._rooms[key] = room
+            else:
+                room.last_empty_at = None
 
             self._peer_seq += 1
             site_id = f"s{self._peer_seq}_{secrets.token_hex(3)}"
@@ -323,6 +373,8 @@ class CollaborationHub:
                 ws=ws,
             )
             room.peers[site_id] = peer
+            if len(self._rooms) > self._max_rooms:
+                self._prune_empty_rooms_locked(now_mono)
             peers_snapshot = [p.public_dict() for p in room.peers.values()]
             other_sockets = [p.ws for sid, p in room.peers.items() if sid != site_id]
             init_payload = {
@@ -348,18 +400,22 @@ class CollaborationHub:
         return init_payload
 
     def leave_room(self, slug: str, chapter_index: int, site_id: str) -> None:
-        """Remove a peer from a CRDT room and notify remaining co-editors."""
+        """Remove a peer from a CRDT room, prune empty rooms, and notify remaining co-editors."""
         key = (str(slug), int(chapter_index))
         other_sockets: list[Any] = []
         peers_snapshot: list[dict[str, Any]] = []
+        now_mono = time.monotonic()
         with self._lock:
             room = self._rooms.get(key)
             if room is None:
+                self._prune_empty_rooms_locked(now_mono)
                 return
             room.peers.pop(site_id, None)
             if not room.peers:
+                room.last_empty_at = now_mono
                 if not room.dirty:
                     self._rooms.pop(key, None)
+                self._prune_empty_rooms_locked(now_mono)
                 return
             peers_snapshot = [p.public_dict() for p in room.peers.values()]
             other_sockets = [p.ws for p in room.peers.values()]
@@ -486,8 +542,11 @@ class CollaborationHub:
             # Only clear dirty when no newer CRDT ops arrived while disk/DB save was running
             if saved_clock is None or int(room.doc.clock) == int(saved_clock):
                 room.dirty = False
-            if not room.peers and not room.dirty:
-                self._rooms.pop(key, None)
+            if not room.peers:
+                if not room.dirty:
+                    self._rooms.pop(key, None)
+                elif room.last_empty_at is None:
+                    room.last_empty_at = time.monotonic()
                 return
             sockets = [p.ws for p in room.peers.values()]
         if sockets:

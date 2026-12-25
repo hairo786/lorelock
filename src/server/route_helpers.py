@@ -5,9 +5,22 @@ from __future__ import annotations
 import importlib
 import inspect
 import re
+import sys
+from pathlib import Path
 from typing import Any
 
-SERVER_VERSION = "1.3.1"
+try:
+    from .._version import __version__
+except ImportError:
+    try:
+        from _version import __version__
+    except ImportError:
+        _src_dir = str(Path(__file__).resolve().parent.parent)
+        if _src_dir not in sys.path:
+            sys.path.insert(0, _src_dir)
+        from _version import __version__
+
+SERVER_VERSION = __version__
 HANZI_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 WORD_COUNT_RE = re.compile(r"\b[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*\b")
 

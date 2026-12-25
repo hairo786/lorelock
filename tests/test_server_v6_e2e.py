@@ -182,9 +182,11 @@ class ServerV6E2ETests(unittest.TestCase):
         with LoreLockServer(root_dir=self.root, host="127.0.0.1", port=0, tls=True) as srv:
             base = f"https://127.0.0.1:{srv.port}"
 
+            from server.route_helpers import SERVER_VERSION
+
             st, hdrs, health = self._request(https_opener, base, "GET", "/api/health")
             self.assertEqual(st, 200)
-            self.assertEqual(health["version"], "1.3.1")
+            self.assertEqual(health["version"], SERVER_VERSION)
             self.assertTrue(health["tls_enabled"])
             self.assertEqual(health["scheme"], "https")
             self.assertTrue(health["db_wal"])

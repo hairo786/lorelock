@@ -146,20 +146,20 @@ def _feed_header(
         '<feed xmlns="http://www.w3.org/2005/Atom" '
         'xmlns:dc="http://purl.org/dc/terms/" '
         'xmlns:opds="http://opds-spec.org/2010/catalog">',
-        f"  <id>{escape(feed_id)}</id>",
-        f"  <title>{escape(title)}</title>",
-        f"  <updated>{escape(updated)}</updated>",
+        f"  <id>{_xml_escape(feed_id)}</id>",
+        f"  <title>{_xml_escape(title)}</title>",
+        f"  <updated>{_xml_escape(updated)}</updated>",
         "  <author><name>LoreLock Studio</name></author>",
-        f'  <link rel="self" href={quoteattr(_abs_url(base_url, self_href))} type={quoteattr(self_mime)}/>',
-        f'  <link rel="start" href={quoteattr(_abs_url(base_url, "/opds"))} type={quoteattr(OPDS_NAV_MIME)}/>',
+        f'  <link rel="self" href={_xml_quoteattr(_abs_url(base_url, self_href))} type={_xml_quoteattr(self_mime)}/>',
+        f'  <link rel="start" href={_xml_quoteattr(_abs_url(base_url, "/opds"))} type={_xml_quoteattr(OPDS_NAV_MIME)}/>',
     ]
     if include_up:
         lines.append(
-            f'  <link rel="up" href={quoteattr(_abs_url(base_url, "/opds"))} type={quoteattr(OPDS_NAV_MIME)}/>'
+            f'  <link rel="up" href={_xml_quoteattr(_abs_url(base_url, "/opds"))} type={_xml_quoteattr(OPDS_NAV_MIME)}/>'
         )
     lines.append(
-        f'  <link rel="search" href={quoteattr(_abs_url(base_url, "/opds/search.xml"))} '
-        f'type={quoteattr(OPENSEARCH_MIME)} title="Search LoreLock Library"/>'
+        f'  <link rel="search" href={_xml_quoteattr(_abs_url(base_url, "/opds/search.xml"))} '
+        f'type={_xml_quoteattr(OPENSEARCH_MIME)} title="Search LoreLock Library"/>'
     )
     return lines
 
@@ -238,6 +238,12 @@ def render_opds_acquisition(
         slug_enc = urllib.parse.quote(info["slug"], safe="")
         epub_href = _abs_url(base_url, f"/api/books/{slug_enc}/download/epub")
         cover_href = _abs_url(base_url, f"/api/books/{slug_enc}/cover")
+        raw_cover_path = str(
+            (raw_book.get("files") or {}).get("cover")
+            or raw_book.get("cover_path")
+            or ""
+        ).lower()
+        cover_mime = "image/jpeg" if raw_cover_path.endswith((".jpg", ".jpeg")) else "image/png"
 
         lines.extend(
             [
@@ -250,8 +256,8 @@ def render_opds_acquisition(
                 f'    <category term={_xml_quoteattr(info["genre"])} label={_xml_quoteattr(info["genre"])}/>',
                 f'    <summary type="text">{_xml_escape(info["summary"])}</summary>',
                 f'    <link rel="http://opds-spec.org/acquisition" type={_xml_quoteattr(EPUB_MIME)} href={_xml_quoteattr(epub_href)}/>',
-                f'    <link rel="http://opds-spec.org/image" type="image/png" href={_xml_quoteattr(cover_href)}/>',
-                f'    <link rel="http://opds-spec.org/image/thumbnail" type="image/png" href={_xml_quoteattr(cover_href)}/>',
+                f'    <link rel="http://opds-spec.org/image" type={_xml_quoteattr(cover_mime)} href={_xml_quoteattr(cover_href)}/>',
+                f'    <link rel="http://opds-spec.org/image/thumbnail" type={_xml_quoteattr(cover_mime)} href={_xml_quoteattr(cover_href)}/>',
                 "  </entry>",
             ]
         )
@@ -291,8 +297,8 @@ def render_opds_genres(base_url: str, books: list[dict[str, Any]]) -> str:
         lines.extend(
             [
                 "  <entry>",
-                f"    <id>{escape('urn:lorelock:opds:genre:' + genre_encoded)}</id>",
-                f"    <title>{escape(label)}</title>",
+                f"    <id>{_xml_escape('urn:lorelock:opds:genre:' + genre_encoded)}</id>",
+                f"    <title>{_xml_escape(label)}</title>",
                 f"    <updated>{escape(now_iso)}</updated>",
                 f'    <content type="text">{escape(desc)}</content>',
                 f'    <link rel="subsection" href={quoteattr(href)} type={quoteattr(OPDS_ACQ_MIME)}/>',

@@ -19,6 +19,7 @@ __pycache__/
 raw/
 work/
 library/
+data/
 tools/
 catalog.json
 catalog.json.bak

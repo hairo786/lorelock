@@ -18,6 +18,7 @@ SRC_MODULES = [
     "04_export_epub",
     "05_audit",
     "06_factory",
+    "_version",
     "acquirer",
     "analytics",
     "app_paths",

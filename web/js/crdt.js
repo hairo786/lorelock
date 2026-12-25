@@ -4,6 +4,8 @@
 
 const ROOT_CLOCK = 0;
 const ROOT_SITE = "";
+const MAX_PENDING_OPS = 4096;
+const MAX_SPLICE_ARGS = 16384;
 
 function compareIds(aClock, aSite, bClock, bSite) {
   if (aClock !== bClock) return aClock > bClock ? 1 : -1;
@@ -15,19 +17,62 @@ function idKey(clock, site) {
   return `${Number(clock)}:${String(site)}`;
 }
 
+function isValidNodeClock(clock) {
+  return typeof clock === "number" && Number.isInteger(clock) && clock > 0;
+}
+
+function isValidParentId(clock, site) {
+  return (clock === ROOT_CLOCK && site === ROOT_SITE) || isValidNodeClock(clock);
+}
+
+function isSingleCodePoint(ch) {
+  if (typeof ch !== "string" || ch.length === 0) return false;
+  if (ch.length === 1) return true;
+  if (ch.length === 2) {
+    const cp = ch.codePointAt(0);
+    return cp !== undefined && cp > 0xffff;
+  }
+  return false;
+}
+
 export class RGADocument {
   constructor(siteId = "local") {
     this.siteId = String(siteId || "local");
     this.clock = 0;
     this._seq = [];
     this._byKey = new Map();
+    this._posByKey = new Map();
+    this._posDirty = false;
+    this._lastPosKey = null;
+    this._lastPosIdx = -1;
     this._pendingInserts = [];
+    this._pendingInsertKeys = new Set();
     this._pendingDeletes = new Set();
   }
 
   static fromText(text, siteId = "base") {
     const doc = new RGADocument(siteId);
-    if (text) doc.localInsertText(0, text);
+    if (!text) return doc;
+    const sid = doc.siteId;
+    let pClock = ROOT_CLOCK;
+    let pSite = ROOT_SITE;
+    let clock = 0;
+    for (const ch of String(text)) {
+      clock += 1;
+      const key = idKey(clock, sid);
+      const node = { clock, site: sid, pClock, pSite, char: ch, deleted: false, key };
+      doc._seq.push(node);
+      doc._byKey.set(key, node);
+      pClock = clock;
+      pSite = sid;
+    }
+    doc.clock = clock;
+    doc._posDirty = true;
+    if (doc._seq.length > 0) {
+      const last = doc._seq[doc._seq.length - 1];
+      doc._lastPosKey = last.key;
+      doc._lastPosIdx = doc._seq.length - 1;
+    }
     return doc;
   }
 
@@ -41,23 +86,33 @@ export class RGADocument {
       const site = String(raw[1]);
       const pClock = Number(raw[2]);
       const pSite = String(raw[3]);
-      const char = String(raw[4]);
+      const char = raw[4];
+      if (!isValidNodeClock(clock) || !isValidParentId(pClock, pSite) || !isSingleCodePoint(char)) {
+        continue;
+      }
       const deleted = Boolean(raw[5]);
       const key = idKey(clock, site);
+      if (doc._byKey.has(key)) continue;
       const node = { clock, site, pClock, pSite, char, deleted, key };
       doc._seq.push(node);
       doc._byKey.set(key, node);
       if (clock > doc.clock) doc.clock = clock;
     }
+    doc._posDirty = true;
+    if (doc._seq.length > 0) {
+      const last = doc._seq[doc._seq.length - 1];
+      doc._lastPosKey = last.key;
+      doc._lastPosIdx = doc._seq.length - 1;
+    }
     return doc;
   }
 
   text() {
-    let out = "";
+    const parts = [];
     for (const node of this._seq) {
-      if (!node.deleted) out += node.char;
+      if (!node.deleted) parts.push(node.char);
     }
-    return out;
+    return parts.join("");
   }
 
   visibleLength() {
@@ -68,22 +123,31 @@ export class RGADocument {
     return count;
   }
 
-  _visiblePredecessorId(visibleIndex) {
-    if (visibleIndex <= 0) return [ROOT_CLOCK, ROOT_SITE];
+  _visiblePredecessorWithIndex(visibleIndex) {
+    if (visibleIndex <= 0) return [ROOT_CLOCK, ROOT_SITE, -1];
     let seen = 0;
     let lastClock = ROOT_CLOCK;
     let lastSite = ROOT_SITE;
-    for (const node of this._seq) {
+    let lastIdx = -1;
+    const seq = this._seq;
+    for (let i = 0; i < seq.length; i += 1) {
+      const node = seq[i];
       if (!node.deleted) {
         seen += 1;
         lastClock = node.clock;
         lastSite = node.site;
+        lastIdx = i;
         if (seen >= visibleIndex) {
-          return [lastClock, lastSite];
+          return [lastClock, lastSite, lastIdx];
         }
       }
     }
-    return [lastClock, lastSite];
+    return [lastClock, lastSite, lastIdx];
+  }
+
+  _visiblePredecessorId(visibleIndex) {
+    const [clock, site] = this._visiblePredecessorWithIndex(visibleIndex);
+    return [clock, site];
   }
 
   _visibleIdsSlice(visibleIndex, length) {
@@ -124,23 +188,80 @@ export class RGADocument {
   _indexOfId(clock, site) {
     if (clock === ROOT_CLOCK && site === ROOT_SITE) return -1;
     const key = idKey(clock, site);
-    for (let i = 0; i < this._seq.length; i += 1) {
-      if (this._seq[i].key === key) return i;
+    if (!this._byKey.has(key)) return -2;
+    if (
+      this._lastPosKey === key &&
+      this._lastPosIdx >= 0 &&
+      this._lastPosIdx < this._seq.length &&
+      this._seq[this._lastPosIdx].key === key
+    ) {
+      return this._lastPosIdx;
     }
-    return -2;
+    if (this._posDirty) {
+      this._posByKey.clear();
+      const seq = this._seq;
+      for (let i = 0; i < seq.length; i += 1) {
+        this._posByKey.set(seq[i].key, i);
+      }
+      this._posDirty = false;
+    }
+    let idx = this._posByKey.get(key);
+    if (idx === undefined) {
+      this._posByKey.clear();
+      const seq = this._seq;
+      for (let i = 0; i < seq.length; i += 1) {
+        this._posByKey.set(seq[i].key, i);
+      }
+      this._posDirty = false;
+      idx = this._posByKey.get(key);
+    }
+    return idx === undefined ? -2 : idx;
+  }
+
+  _spliceNodesAt(pos, nodes) {
+    const count = nodes.length;
+    if (count === 0) return;
+    const seq = this._seq;
+    const seqLen = seq.length;
+    if (pos === seqLen) {
+      for (let i = 0; i < count; i += 1) {
+        const node = nodes[i];
+        seq.push(node);
+        if (!this._posDirty) {
+          this._posByKey.set(node.key, pos + i);
+        }
+      }
+    } else if (count <= MAX_SPLICE_ARGS) {
+      seq.splice(pos, 0, ...nodes);
+      this._posDirty = true;
+    } else {
+      const nextSeq = new Array(seqLen + count);
+      for (let i = 0; i < pos; i += 1) nextSeq[i] = seq[i];
+      for (let i = 0; i < count; i += 1) nextSeq[pos + i] = nodes[i];
+      for (let i = pos; i < seqLen; i += 1) nextSeq[i + count] = seq[i];
+      this._seq = nextSeq;
+      this._posDirty = true;
+    }
+    this._lastPosKey = nodes[count - 1].key;
+    this._lastPosIdx = pos + count - 1;
   }
 
   _insertNodeNow(clock, site, pClock, pSite, char) {
+    if (!isValidNodeClock(clock) || !isValidParentId(pClock, pSite) || !isSingleCodePoint(char)) {
+      return false;
+    }
     const key = idKey(clock, site);
     if (this._byKey.has(key)) return false;
 
     const parentIdx = this._indexOfId(pClock, pSite);
     if (parentIdx === -2) return false;
 
+    const seq = this._seq;
+    const seqLen = seq.length;
     let pos = parentIdx + 1;
     while (
-      pos < this._seq.length &&
-      compareIds(this._seq[pos].clock, this._seq[pos].site, clock, site) > 0
+      pos < seqLen &&
+      compareIds(seq[pos].clock, seq[pos].site, clock, site) > 0
     ) {
       pos += 1;
     }
@@ -149,7 +270,15 @@ export class RGADocument {
     if (deleted) this._pendingDeletes.delete(key);
 
     const node = { clock, site, pClock, pSite, char, deleted, key };
-    this._seq.splice(pos, 0, node);
+    if (pos === seqLen) {
+      seq.push(node);
+      if (!this._posDirty) this._posByKey.set(key, pos);
+    } else {
+      seq.splice(pos, 0, node);
+      this._posDirty = true;
+    }
+    this._lastPosKey = key;
+    this._lastPosIdx = pos;
     this._byKey.set(key, node);
     if (clock > this.clock) this.clock = clock;
     return true;
@@ -160,8 +289,9 @@ export class RGADocument {
     while (progressed && this._pendingInserts.length > 0) {
       progressed = false;
       const nextPending = [];
+      const nextKeys = new Set();
       for (const item of this._pendingInserts) {
-        const key = idKey(item.clock, item.site);
+        const key = item.key;
         if (this._byKey.has(key)) {
           progressed = true;
           continue;
@@ -172,33 +302,47 @@ export class RGADocument {
           progressed = true;
         } else {
           nextPending.push(item);
+          nextKeys.add(key);
         }
       }
       this._pendingInserts = nextPending;
+      this._pendingInsertKeys = nextKeys;
     }
   }
 
   applyInsert(clock, site, pClock, pSite, char) {
+    if (!isValidNodeClock(clock) || !isValidParentId(pClock, pSite) || !isSingleCodePoint(char)) {
+      return false;
+    }
     if (clock > this.clock) this.clock = clock;
     const key = idKey(clock, site);
     if (this._byKey.has(key)) return false;
     const pKey = idKey(pClock, pSite);
     if (!(pClock === ROOT_CLOCK && pSite === ROOT_SITE) && !this._byKey.has(pKey)) {
-      if (!this._pendingInserts.some((x) => x.key === key)) {
+      if (this._pendingInserts.length < MAX_PENDING_OPS && !this._pendingInsertKeys.has(key)) {
         this._pendingInserts.push({ clock, site, pClock, pSite, char, key });
+        this._pendingInsertKeys.add(key);
       }
       return false;
     }
     const ok = this._insertNodeNow(clock, site, pClock, pSite, char);
-    if (ok) this._flushPending();
+    if (ok && this._pendingInserts.length > 0) this._flushPending();
     return ok;
   }
 
   applyDelete(clock, site) {
+    if (!isValidNodeClock(clock)) return false;
     const key = idKey(clock, site);
     const node = this._byKey.get(key);
     if (!node) {
-      if (!this._pendingDeletes.has(key)) {
+      if (this._pendingInsertKeys.has(key)) {
+        if (!this._pendingDeletes.has(key)) {
+          this._pendingDeletes.add(key);
+          return true;
+        }
+        return false;
+      }
+      if (!this._pendingDeletes.has(key) && this._pendingDeletes.size < MAX_PENDING_OPS) {
         this._pendingDeletes.add(key);
         return true;
       }
@@ -212,21 +356,113 @@ export class RGADocument {
   applyOps(ops) {
     const applied = [];
     if (!Array.isArray(ops)) return applied;
-    for (const op of ops) {
+    let i = 0;
+    const nOps = ops.length;
+    while (i < nOps) {
+      const op = ops[i];
+      i += 1;
       if (!op || typeof op !== "object") continue;
-      if (op.t === "i" && Array.isArray(op.id) && Array.isArray(op.p)) {
+      if (op.t === "i" && Array.isArray(op.id) && op.id.length === 2 && Array.isArray(op.p) && op.p.length === 2) {
         const clock = Number(op.id[0]);
         const site = String(op.id[1]);
         const pClock = Number(op.p[0]);
         const pSite = String(op.p[1]);
-        const char = String(op.c ?? "");
-        const key = idKey(clock, site);
-        const existed = this._byKey.has(key) || this._pendingInserts.some((x) => x.key === key);
-        this.applyInsert(clock, site, pClock, pSite, char);
-        if (!existed) {
-          applied.push({ t: "i", id: [clock, site], p: [pClock, pSite], c: char });
+        const char = op.c;
+        if (!isValidNodeClock(clock) || !isValidParentId(pClock, pSite) || !isSingleCodePoint(char)) {
+          continue;
         }
-      } else if (op.t === "d" && Array.isArray(op.id)) {
+        const key = idKey(clock, site);
+        if (this._byKey.has(key) || this._pendingInsertKeys.has(key)) {
+          if (clock > this.clock) this.clock = clock;
+          continue;
+        }
+        const pKey = idKey(pClock, pSite);
+        if (!(pClock === ROOT_CLOCK && pSite === ROOT_SITE) && !this._byKey.has(pKey)) {
+          if (clock > this.clock) this.clock = clock;
+          if (this._pendingInserts.length < MAX_PENDING_OPS) {
+            this._pendingInserts.push({ clock, site, pClock, pSite, char, key });
+            this._pendingInsertKeys.add(key);
+            applied.push({ t: "i", id: [clock, site], p: [pClock, pSite], c: char });
+          }
+          continue;
+        }
+
+        // Batch-splice contiguous increasing insert chains in O(N + M)
+        const parentIdx = this._indexOfId(pClock, pSite);
+        const seq = this._seq;
+        const seqLen = seq.length;
+        let pos = parentIdx + 1;
+        while (pos < seqLen && compareIds(seq[pos].clock, seq[pos].site, clock, site) > 0) {
+          pos += 1;
+        }
+
+        const batchNodes = [];
+        let curClock = clock;
+        let curSite = site;
+        let curPClock = pClock;
+        let curPSite = pSite;
+        let curChar = char;
+        let curKey = key;
+
+        while (true) {
+          const deleted = this._pendingDeletes.has(curKey);
+          if (deleted) this._pendingDeletes.delete(curKey);
+          const node = {
+            clock: curClock,
+            site: curSite,
+            pClock: curPClock,
+            pSite: curPSite,
+            char: curChar,
+            deleted,
+            key: curKey,
+          };
+          batchNodes.push(node);
+          this._byKey.set(curKey, node);
+          if (curClock > this.clock) this.clock = curClock;
+          applied.push({ t: "i", id: [curClock, curSite], p: [curPClock, curPSite], c: curChar });
+
+          if (i >= nOps) break;
+          const nxt = ops[i];
+          if (
+            !nxt ||
+            typeof nxt !== "object" ||
+            nxt.t !== "i" ||
+            !Array.isArray(nxt.id) ||
+            nxt.id.length !== 2 ||
+            !Array.isArray(nxt.p) ||
+            nxt.p.length !== 2
+          ) {
+            break;
+          }
+          const nxtClock = Number(nxt.id[0]);
+          const nxtSite = String(nxt.id[1]);
+          const nxtPClock = Number(nxt.p[0]);
+          const nxtPSite = String(nxt.p[1]);
+          const nxtChar = nxt.c;
+          const nxtKey = idKey(nxtClock, nxtSite);
+          if (
+            !isValidNodeClock(nxtClock) ||
+            !isSingleCodePoint(nxtChar) ||
+            nxtPClock !== curClock ||
+            nxtPSite !== curSite ||
+            compareIds(nxtClock, nxtSite, curClock, curSite) <= 0 ||
+            this._byKey.has(nxtKey) ||
+            this._pendingInsertKeys.has(nxtKey)
+          ) {
+            break;
+          }
+          curClock = nxtClock;
+          curSite = nxtSite;
+          curPClock = nxtPClock;
+          curPSite = nxtPSite;
+          curChar = nxtChar;
+          curKey = nxtKey;
+          i += 1;
+        }
+
+        this._spliceNodesAt(pos, batchNodes);
+        if (this._pendingInserts.length > 0) this._flushPending();
+      } else if (op.t === "d" && Array.isArray(op.id) && op.id.length === 2) {
         const clock = Number(op.id[0]);
         const site = String(op.id[1]);
         if (this.applyDelete(clock, site)) {
@@ -239,17 +475,50 @@ export class RGADocument {
 
   localInsertText(visibleIndex, text) {
     if (!text) return [];
-    let [pClock, pSite] = this._visiblePredecessorId(Math.max(0, Math.floor(visibleIndex)));
-    const ops = [];
-    for (const ch of text) {
-      this.clock = Math.max(this.clock, pClock) + 1;
-      const c = this.clock;
-      const s = this.siteId;
-      this._insertNodeNow(c, s, pClock, pSite, ch);
-      ops.push({ t: "i", id: [c, s], p: [pClock, pSite], c: ch });
-      pClock = c;
-      pSite = s;
+    const str = String(text);
+    const [initPClock, initPSite, parentIdx] = this._visiblePredecessorWithIndex(
+      Math.max(0, Math.floor(visibleIndex))
+    );
+    const firstClock = Math.max(this.clock, initPClock) + 1;
+    const sid = this.siteId;
+
+    const seq = this._seq;
+    const seqLen = seq.length;
+    let pos = parentIdx + 1;
+    while (pos < seqLen && compareIds(seq[pos].clock, seq[pos].site, firstClock, sid) > 0) {
+      pos += 1;
     }
+
+    const newNodes = [];
+    const ops = [];
+    let pClock = initPClock;
+    let pSite = initPSite;
+    let curClock = firstClock - 1;
+
+    for (const ch of str) {
+      curClock += 1;
+      const key = idKey(curClock, sid);
+      const deleted = this._pendingDeletes.has(key);
+      if (deleted) this._pendingDeletes.delete(key);
+      const node = {
+        clock: curClock,
+        site: sid,
+        pClock,
+        pSite,
+        char: ch,
+        deleted,
+        key,
+      };
+      newNodes.push(node);
+      this._byKey.set(key, node);
+      ops.push({ t: "i", id: [curClock, sid], p: [pClock, pSite], c: ch });
+      pClock = curClock;
+      pSite = sid;
+    }
+
+    this.clock = curClock;
+    this._spliceNodesAt(pos, newNodes);
+    if (this._pendingInserts.length > 0) this._flushPending();
     return ops;
   }
 

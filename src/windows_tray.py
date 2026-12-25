@@ -203,6 +203,8 @@ class WindowsTrayIcon:
         user32.PostQuitMessage.restype = None
         user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
         user32.RegisterClassExW.restype = wintypes.ATOM
+        user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        user32.RegisterWindowMessageW.restype = wintypes.UINT
         user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
         user32.UnregisterClassW.restype = wintypes.BOOL
         user32.CreateWindowExW.argtypes = [
@@ -280,6 +282,7 @@ class WindowsTrayIcon:
         kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 
         hinst = kernel32.GetModuleHandleW(None)
+        WM_TASKBARCREATED = user32.RegisterWindowMessageW("TaskbarCreated")
         nid_added = False
 
         def _cleanup_icon() -> None:
@@ -335,6 +338,7 @@ class WindowsTrayIcon:
                 self._safe_invoke(self.on_quit)
 
         def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            nonlocal nid_added
             if msg == WM_TRAYICON:
                 event = lparam & 0xFFFF
                 if event == WM_LBUTTONDBLCLK:
@@ -343,6 +347,15 @@ class WindowsTrayIcon:
                 if event == WM_RBUTTONUP:
                     _show_menu(hwnd)
                     return 0
+            elif WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
+                if self._nid is not None and not self._stopped:
+                    try:
+                        nid_added = bool(
+                            shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid))
+                        )
+                    except Exception:
+                        pass
+                return 0
             elif msg == WM_CLOSE:
                 _cleanup_icon()
                 user32.DestroyWindow(hwnd)

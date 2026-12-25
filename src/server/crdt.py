@@ -13,11 +13,29 @@ MAX_PENDING_OPS = 4096
 def _norm_id(raw: Any) -> NodeId:
     """Normalize `[clock, site]` or `(clock, site)` into a hashable `NodeId`."""
     if isinstance(raw, (list, tuple)) and len(raw) == 2:
-        return (int(raw[0]), str(raw[1]))
+        raw_clock = raw[0]
+        if isinstance(raw_clock, bool):
+            raise ValueError(f"Invalid RGA NodeId clock: {raw!r}")
+        return (int(raw_clock), str(raw[1]))
     raise ValueError(f"Invalid RGA NodeId: {raw!r}")
 
 
-@dataclass
+def _is_valid_node_id(node_id: NodeId) -> bool:
+    """Return True iff `node_id` has a strictly positive Lamport clock."""
+    return node_id[0] > 0
+
+
+def _is_valid_parent_id(parent_id: NodeId) -> bool:
+    """Return True iff `parent_id` is `ROOT_ID` or has a positive Lamport clock."""
+    return parent_id == ROOT_ID or parent_id[0] > 0
+
+
+def _is_valid_char(char: Any) -> bool:
+    """Return True iff `char` is a single Unicode character string."""
+    return isinstance(char, str) and len(char) == 1
+
+
+@dataclass(slots=True)
 class RGANode:
     """Single character atom (or tombstone) inside an `RGADocument`."""
 
@@ -40,15 +58,34 @@ class RGADocument:
         self.clock: int = 0
         self._seq: list[RGANode] = []
         self._by_id: dict[NodeId, RGANode] = {}
+        self._pos_by_id: dict[NodeId, int] = {}
+        self._pos_dirty: bool = False
+        self._last_pos_hint: tuple[NodeId, int] | None = None
         self._pending_inserts: list[tuple[NodeId, NodeId, str]] = []
+        self._pending_insert_ids: set[NodeId] = set()
         self._pending_deletes: set[NodeId] = set()
 
     @classmethod
     def from_text(cls, text: str, *, site_id: str = "base") -> RGADocument:
-        """Initialize an `RGADocument` populated with `text` chained from `ROOT_ID`."""
+        """Initialize an `RGADocument` populated with `text` chained from `ROOT_ID` in O(N)."""
         doc = cls(site_id=site_id)
-        if text:
-            doc.local_insert_text(0, text)
+        if not text:
+            return doc
+        sid = doc.site_id
+        seq: list[RGANode] = []
+        by_id: dict[NodeId, RGANode] = {}
+        parent_id: NodeId = ROOT_ID
+        for clock, ch in enumerate(text, start=1):
+            nid: NodeId = (clock, sid)
+            node = RGANode(node_id=nid, parent_id=parent_id, char=ch, deleted=False)
+            seq.append(node)
+            by_id[nid] = node
+            parent_id = nid
+        doc.clock = len(seq)
+        doc._seq = seq
+        doc._by_id = by_id
+        doc._pos_dirty = True
+        doc._last_pos_hint = (seq[-1].node_id, len(seq) - 1)
         return doc
 
     @classmethod
@@ -63,17 +100,27 @@ class RGADocument:
         for raw in nodes:
             if not isinstance(raw, (list, tuple)) or len(raw) < 6:
                 continue
-            nid: NodeId = (int(raw[0]), str(raw[1]))
-            pid: NodeId = (int(raw[2]), str(raw[3]))
-            ch = str(raw[4])
+            raw_c, raw_pc = raw[0], raw[2]
+            if isinstance(raw_c, bool) or isinstance(raw_pc, bool):
+                continue
+            nid: NodeId = (int(raw_c), str(raw[1]))
+            pid: NodeId = (int(raw_pc), str(raw[3]))
+            raw_ch = raw[4]
+            if not _is_valid_node_id(nid) or not _is_valid_parent_id(pid) or not _is_valid_char(raw_ch):
+                continue
+            if nid in by_id:
+                continue
             deleted = bool(raw[5])
-            node = RGANode(node_id=nid, parent_id=pid, char=ch, deleted=deleted)
+            node = RGANode(node_id=nid, parent_id=pid, char=raw_ch, deleted=deleted)
             seq.append(node)
             by_id[nid] = node
             if nid[0] > max_clock:
                 max_clock = nid[0]
         doc._seq = seq
         doc._by_id = by_id
+        doc._pos_dirty = True
+        if seq:
+            doc._last_pos_hint = (seq[-1].node_id, len(seq) - 1)
         doc.clock = max_clock
         return doc
 
@@ -106,24 +153,45 @@ class RGADocument:
         """Return index of `node_id` in `self._seq`, or `-1` for `ROOT_ID`."""
         if node_id == ROOT_ID:
             return -1
-        for idx, node in enumerate(self._seq):
-            if node.node_id == node_id:
-                return idx
-        raise KeyError(f"Parent node {node_id!r} not present.")
+        if node_id not in self._by_id:
+            raise KeyError(f"Parent node {node_id!r} not present.")
+        hint = self._last_pos_hint
+        if hint is not None:
+            h_id, h_idx = hint
+            if h_id == node_id and 0 <= h_idx < len(self._seq) and self._seq[h_idx].node_id == node_id:
+                return h_idx
+        if self._pos_dirty:
+            self._pos_by_id = {node.node_id: idx for idx, node in enumerate(self._seq)}
+            self._pos_dirty = False
+        idx = self._pos_by_id.get(node_id)
+        if idx is None:
+            self._pos_by_id = {node.node_id: i for i, node in enumerate(self._seq)}
+            self._pos_dirty = False
+            idx = self._pos_by_id.get(node_id)
+        if idx is None:
+            raise KeyError(f"Parent node {node_id!r} not present.")
+        return idx
 
-    def _visible_predecessor_id(self, visible_index: int) -> NodeId:
-        """Return the `NodeId` immediately preceding visible position `visible_index`."""
+    def _visible_predecessor_with_index(self, visible_index: int) -> tuple[NodeId, int]:
+        """Return `(node_id, seq_index)` immediately preceding `visible_index`."""
         if visible_index <= 0:
-            return ROOT_ID
+            return ROOT_ID, -1
         seen = 0
         last_id: NodeId = ROOT_ID
-        for node in self._seq:
+        last_idx = -1
+        for idx, node in enumerate(self._seq):
             if not node.deleted:
                 seen += 1
                 last_id = node.node_id
+                last_idx = idx
                 if seen >= visible_index:
-                    return last_id
-        return last_id
+                    return last_id, last_idx
+        return last_id, last_idx
+
+    def _visible_predecessor_id(self, visible_index: int) -> NodeId:
+        """Return the `NodeId` immediately preceding visible position `visible_index`."""
+        node_id, _ = self._visible_predecessor_with_index(visible_index)
+        return node_id
 
     def _visible_ids_slice(self, visible_index: int, length: int) -> list[NodeId]:
         """Collect up to `length` visible `NodeId`s starting at `visible_index`."""
@@ -164,26 +232,54 @@ class RGADocument:
 
     def _insert_node_now(self, node_id: NodeId, parent_id: NodeId, char: str) -> bool:
         """Insert a node whose parent is already present, returning True if newly inserted."""
+        if not _is_valid_node_id(node_id) or not _is_valid_parent_id(parent_id) or not _is_valid_char(char):
+            return False
         if node_id in self._by_id:
             return False
         if parent_id != ROOT_ID and parent_id not in self._by_id:
             return False
 
         parent_idx = self._index_of_id(parent_id)
+        seq = self._seq
+        seq_len = len(seq)
         pos = parent_idx + 1
-        while pos < len(self._seq) and self._seq[pos].node_id > node_id:
+        while pos < seq_len and seq[pos].node_id > node_id:
             pos += 1
 
-        is_deleted = node_id in self._pending_deletes
-        if is_deleted:
+        is_deleted = False
+        if self._pending_deletes and node_id in self._pending_deletes:
             self._pending_deletes.discard(node_id)
+            is_deleted = True
 
         node = RGANode(node_id=node_id, parent_id=parent_id, char=char, deleted=is_deleted)
-        self._seq.insert(pos, node)
+        if pos == seq_len:
+            seq.append(node)
+            if not self._pos_dirty:
+                self._pos_by_id[node_id] = pos
+        else:
+            seq.insert(pos, node)
+            self._pos_dirty = True
+        self._last_pos_hint = (node_id, pos)
         self._by_id[node_id] = node
         if node_id[0] > self.clock:
             self.clock = node_id[0]
         return True
+
+    def _insert_chain_at(self, pos: int, nodes: list[RGANode]) -> None:
+        """Splice a pre-validated contiguous node chain into `self._seq` at `pos`."""
+        if not nodes:
+            return
+        seq = self._seq
+        seq_len = len(seq)
+        if pos == seq_len:
+            seq.extend(nodes)
+            if not self._pos_dirty:
+                for offset, node in enumerate(nodes):
+                    self._pos_by_id[node.node_id] = pos + offset
+        else:
+            seq[pos:pos] = nodes
+            self._pos_dirty = True
+        self._last_pos_hint = (nodes[-1].node_id, pos + len(nodes) - 1)
 
     def _flush_pending(self) -> None:
         """Apply any buffered out-of-order inserts whose parents have now arrived."""
@@ -191,6 +287,7 @@ class RGADocument:
         while progressed and self._pending_inserts:
             progressed = False
             remaining: list[tuple[NodeId, NodeId, str]] = []
+            remaining_ids: set[NodeId] = set()
             for nid, pid, ch in self._pending_inserts:
                 if nid in self._by_id:
                     progressed = True
@@ -200,10 +297,14 @@ class RGADocument:
                     progressed = True
                 else:
                     remaining.append((nid, pid, ch))
+                    remaining_ids.add(nid)
             self._pending_inserts = remaining
+            self._pending_insert_ids = remaining_ids
 
     def apply_insert(self, node_id: NodeId, parent_id: NodeId, char: str) -> bool:
         """Apply an insert operation idempotently (buffering if parent has not arrived yet)."""
+        if not _is_valid_node_id(node_id) or not _is_valid_parent_id(parent_id) or not _is_valid_char(char):
+            return False
         if node_id[0] > self.clock:
             self.clock = node_id[0]
         if node_id in self._by_id:
@@ -211,23 +312,31 @@ class RGADocument:
         if parent_id != ROOT_ID and parent_id not in self._by_id:
             if (
                 len(self._pending_inserts) < MAX_PENDING_OPS
-                and not any(item[0] == node_id for item in self._pending_inserts)
+                and node_id not in self._pending_insert_ids
             ):
                 self._pending_inserts.append((node_id, parent_id, char))
+                self._pending_insert_ids.add(node_id)
             return False
         inserted = self._insert_node_now(node_id, parent_id, char)
-        if inserted:
+        if inserted and self._pending_inserts:
             self._flush_pending()
         return inserted
 
+    def apply_remote_insert(self, node_id: NodeId, parent_id: NodeId, char: str) -> bool:
+        """Alias for `apply_insert` with full single-character and positive-clock validation."""
+        return self.apply_insert(node_id, parent_id, char)
+
     def apply_delete(self, node_id: NodeId) -> bool:
         """Apply a delete operation idempotently (recording pending tombstone if out-of-order)."""
+        if not _is_valid_node_id(node_id):
+            return False
         node = self._by_id.get(node_id)
         if node is None:
-            for idx, (pnid, ppid, pch) in enumerate(self._pending_inserts):
-                if pnid == node_id:
+            if node_id in self._pending_insert_ids:
+                if node_id not in self._pending_deletes:
                     self._pending_deletes.add(node_id)
                     return True
+                return False
             if node_id not in self._pending_deletes and len(self._pending_deletes) < MAX_PENDING_OPS:
                 self._pending_deletes.add(node_id)
                 return True
@@ -243,46 +352,158 @@ class RGADocument:
         if op_type == "i":
             nid = _norm_id(op["id"])
             pid = _norm_id(op["p"])
-            ch = str(op["c"])
-            return self.apply_insert(nid, pid, ch)
+            raw_ch = op.get("c")
+            if not _is_valid_char(raw_ch) or not _is_valid_node_id(nid) or not _is_valid_parent_id(pid):
+                return False
+            return self.apply_insert(nid, pid, raw_ch)
         if op_type == "d":
             nid = _norm_id(op["id"])
+            if not _is_valid_node_id(nid):
+                return False
             return self.apply_delete(nid)
         raise ValueError(f"Unknown CRDT op type: {op_type!r}")
 
     def apply_ops(self, ops: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Apply a list of wire ops, returning the ops that were accepted/new."""
+        """Apply a list of wire ops (batching contiguous insert chains), returning accepted/new ops."""
         applied: list[dict[str, Any]] = []
-        for op in ops:
+        n_ops = len(ops)
+        idx = 0
+        while idx < n_ops:
+            op = ops[idx]
+            idx += 1
             if not isinstance(op, dict):
                 continue
             op_type = op.get("t")
             if op_type == "i":
+                if "id" not in op or "p" not in op or "c" not in op:
+                    continue
                 nid = _norm_id(op["id"])
                 pid = _norm_id(op["p"])
-                ch = str(op["c"])
-                was_present = nid in self._by_id or any(x[0] == nid for x in self._pending_inserts)
-                self.apply_insert(nid, pid, ch)
-                if not was_present:
-                    applied.append({"t": "i", "id": [nid[0], nid[1]], "p": [pid[0], pid[1]], "c": ch})
+                raw_ch = op["c"]
+                if not _is_valid_node_id(nid) or not _is_valid_parent_id(pid) or not _is_valid_char(raw_ch):
+                    continue
+                if nid in self._by_id or nid in self._pending_insert_ids:
+                    if nid[0] > self.clock:
+                        self.clock = nid[0]
+                    continue
+
+                if pid != ROOT_ID and pid not in self._by_id:
+                    if nid[0] > self.clock:
+                        self.clock = nid[0]
+                    if len(self._pending_inserts) < MAX_PENDING_OPS:
+                        self._pending_inserts.append((nid, pid, raw_ch))
+                        self._pending_insert_ids.add(nid)
+                        applied.append({"t": "i", "id": [nid[0], nid[1]], "p": [pid[0], pid[1]], "c": raw_ch})
+                    continue
+
+                # Fast-path: splice contiguous increasing insert chains in O(N + M)
+                parent_idx = self._index_of_id(pid)
+                seq = self._seq
+                seq_len = len(seq)
+                pos = parent_idx + 1
+                while pos < seq_len and seq[pos].node_id > nid:
+                    pos += 1
+
+                batch_nodes: list[RGANode] = []
+                by_id = self._by_id
+                pending_deletes = self._pending_deletes
+
+                cur_nid = nid
+                cur_pid = pid
+                cur_ch: str = raw_ch
+                while True:
+                    is_deleted = False
+                    if pending_deletes and cur_nid in pending_deletes:
+                        pending_deletes.discard(cur_nid)
+                        is_deleted = True
+                    node = RGANode(node_id=cur_nid, parent_id=cur_pid, char=cur_ch, deleted=is_deleted)
+                    batch_nodes.append(node)
+                    by_id[cur_nid] = node
+                    if cur_nid[0] > self.clock:
+                        self.clock = cur_nid[0]
+                    applied.append(
+                        {"t": "i", "id": [cur_nid[0], cur_nid[1]], "p": [cur_pid[0], cur_pid[1]], "c": cur_ch}
+                    )
+
+                    if idx >= n_ops:
+                        break
+                    nxt = ops[idx]
+                    if not isinstance(nxt, dict) or nxt.get("t") != "i":
+                        break
+                    if "id" not in nxt or "p" not in nxt or "c" not in nxt:
+                        break
+                    try:
+                        nxt_nid = _norm_id(nxt["id"])
+                        nxt_pid = _norm_id(nxt["p"])
+                    except ValueError:
+                        break
+                    nxt_ch = nxt["c"]
+                    if (
+                        not _is_valid_node_id(nxt_nid)
+                        or not _is_valid_char(nxt_ch)
+                        or nxt_pid != cur_nid
+                        or not (nxt_nid > cur_nid)
+                        or nxt_nid in by_id
+                        or nxt_nid in self._pending_insert_ids
+                    ):
+                        break
+                    cur_nid = nxt_nid
+                    cur_pid = nxt_pid
+                    cur_ch = nxt_ch
+                    idx += 1
+
+                self._insert_chain_at(pos, batch_nodes)
+                if self._pending_inserts:
+                    self._flush_pending()
             elif op_type == "d":
+                if "id" not in op:
+                    continue
                 nid = _norm_id(op["id"])
+                if not _is_valid_node_id(nid):
+                    continue
                 if self.apply_delete(nid):
                     applied.append({"t": "d", "id": [nid[0], nid[1]]})
         return applied
 
     def local_insert_text(self, visible_index: int, text: str) -> list[dict[str, Any]]:
-        """Insert `text` locally at `visible_index` and return generated wire ops."""
+        """Insert `text` locally at `visible_index` in O(N + len(text)) and return generated wire ops."""
         if not text:
             return []
-        parent_id = self._visible_predecessor_id(max(0, int(visible_index)))
+        parent_id, parent_idx = self._visible_predecessor_with_index(max(0, int(visible_index)))
+        first_clock = max(self.clock, parent_id[0]) + 1
+        sid = self.site_id
+        first_nid: NodeId = (first_clock, sid)
+
+        seq = self._seq
+        seq_len = len(seq)
+        pos = parent_idx + 1
+        while pos < seq_len and seq[pos].node_id > first_nid:
+            pos += 1
+
+        new_nodes: list[RGANode] = []
         ops: list[dict[str, Any]] = []
+        by_id = self._by_id
+        pending_deletes = self._pending_deletes
+        cur_parent = parent_id
+        cur_clock = first_clock - 1
+
         for ch in text:
-            self.clock = max(self.clock, parent_id[0]) + 1
-            nid: NodeId = (self.clock, self.site_id)
-            self._insert_node_now(nid, parent_id, ch)
-            ops.append({"t": "i", "id": [nid[0], nid[1]], "p": [parent_id[0], parent_id[1]], "c": ch})
-            parent_id = nid
+            cur_clock += 1
+            nid: NodeId = (cur_clock, sid)
+            is_deleted = False
+            if pending_deletes and nid in pending_deletes:
+                pending_deletes.discard(nid)
+                is_deleted = True
+            node = RGANode(node_id=nid, parent_id=cur_parent, char=ch, deleted=is_deleted)
+            new_nodes.append(node)
+            by_id[nid] = node
+            ops.append({"t": "i", "id": [cur_clock, sid], "p": [cur_parent[0], cur_parent[1]], "c": ch})
+            cur_parent = nid
+
+        self.clock = cur_clock
+        self._insert_chain_at(pos, new_nodes)
+        if self._pending_inserts:
+            self._flush_pending()
         return ops
 
     def local_delete_range(self, visible_index: int, length: int) -> list[dict[str, Any]]:

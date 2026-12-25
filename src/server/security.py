@@ -70,9 +70,12 @@ _INTERNAL_PROXY_NETS = (
 
 
 def _is_trusted_proxy_hop(ip_str: str) -> bool:
-    """Return True if `ip_str` is an RFC1918/ULA/loopback/link-local internal proxy address."""
+    """Return True if `ip_str` is an RFC1918/ULA/loopback/link-local internal proxy address (or in-process 'local')."""
+    cleaned = ip_str.strip().strip("[]")
+    if cleaned == "local":
+        return True
     try:
-        ip_obj = ipaddress.ip_address(ip_str.strip().strip("[]"))
+        ip_obj = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
     return any(ip_obj in net for net in _INTERNAL_PROXY_NETS)
@@ -87,8 +90,13 @@ def resolve_direct_peer_ip(handler: Any) -> str:
 
 
 def resolve_client_ip(handler: Any, *, trust_proxy: bool = False) -> str:
-    """Resolve client IP address, honoring `X-Forwarded-For` right-to-left when `trust_proxy=True`."""
-    if trust_proxy and getattr(handler, "headers", None) is not None:
+    """Resolve client IP address, honoring forwarded headers only when the direct peer is a trusted proxy."""
+    direct_ip = resolve_direct_peer_ip(handler)
+    if (
+        trust_proxy
+        and _is_trusted_proxy_hop(direct_ip)
+        and getattr(handler, "headers", None) is not None
+    ):
         xff = (handler.headers.get("X-Forwarded-For") or "").strip()
         if xff:
             hops = [part.strip() for part in xff.split(",") if part.strip()]
@@ -97,13 +105,17 @@ def resolve_client_ip(handler: Any, *, trust_proxy: bool = False) -> str:
             for hop in reversed(hops):
                 if not _is_trusted_proxy_hop(hop):
                     return hop
-            if hops:
-                return hops[-1]
+            # If all hops are internal, prefer the rightmost non-loopback internal IP so a client
+            # behind an internal proxy cannot spoof loopback (`127.0.0.1` / `::1`).
+            for hop in reversed(hops):
+                if hop.strip("[]") not in LOOPBACK_HOSTS:
+                    return hop
+            return direct_ip
         x_real = (handler.headers.get("X-Real-IP") or "").strip()
-        if x_real:
+        if x_real and x_real.strip("[]") not in LOOPBACK_HOSTS:
             return x_real
 
-    return resolve_direct_peer_ip(handler)
+    return direct_ip
 
 
 def validate_outbound_base_url(
@@ -142,7 +154,11 @@ def is_request_https(handler: Any, *, tls_enabled: bool, trust_proxy: bool = Fal
     """Return True when the client connection arrived over HTTPS directly or via trusted proxy."""
     if tls_enabled:
         return True
-    if trust_proxy and getattr(handler, "headers", None) is not None:
+    if (
+        trust_proxy
+        and _is_trusted_proxy_hop(resolve_direct_peer_ip(handler))
+        and getattr(handler, "headers", None) is not None
+    ):
         proto = (handler.headers.get("X-Forwarded-Proto") or "").strip().lower()
         if proto == "https":
             return True

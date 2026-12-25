@@ -721,6 +721,7 @@ class OpsRoutesMixin:
                 provider=provider,
                 model=model,
                 mode=mode,
+                workspace_id=target_ws,
             )
         self.db.set_book_workspace(slug, target_ws)
         send_json(handler, 201, result)

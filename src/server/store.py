@@ -139,17 +139,38 @@ def _create_backup(path: Path) -> None:
         shutil.copy2(path, bak_path)
 
 
-def atomic_write_bytes(path: Path, data: bytes, *, backup: bool = False) -> None:
-    """Atomically write bytes to `path` via a temp file + `os.replace`."""
+def atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    backup: bool = False,
+    mode: int | None = None,
+) -> None:
+    """Atomically write bytes to `path` via a temp file + `os.replace` (optional POSIX `mode`)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if backup:
         _create_backup(path)
     tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
-        with tmp_path.open("wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
+        if mode is not None and os.name != "nt":
+            fd = os.open(
+                str(tmp_path),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                mode,
+            )
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        else:
+            with tmp_path.open("wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
         replace_file_with_retry(tmp_path, path)
     finally:
         if tmp_path.exists():
@@ -159,15 +180,27 @@ def atomic_write_bytes(path: Path, data: bytes, *, backup: bool = False) -> None
                 pass
 
 
-def atomic_write_text(path: Path, content: str, *, backup: bool = False) -> None:
+def atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    backup: bool = False,
+    mode: int | None = None,
+) -> None:
     """Atomically write UTF-8 text to `path` via temp file + `os.replace`."""
-    atomic_write_bytes(path, content.encode("utf-8"), backup=backup)
+    atomic_write_bytes(path, content.encode("utf-8"), backup=backup, mode=mode)
 
 
-def atomic_write_json(path: Path, data: Any, *, backup: bool = False) -> None:
-    """Atomically write pretty UTF-8 JSON to `path`."""
+def atomic_write_json(
+    path: Path,
+    data: Any,
+    *,
+    backup: bool = False,
+    mode: int | None = None,
+) -> None:
+    """Atomically write pretty-printed UTF-8 JSON to `path`."""
     serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    atomic_write_text(path, serialized, backup=backup)
+    atomic_write_text(path, serialized, backup=backup, mode=mode)
 
 
 def _format_env_value(value: str) -> str:
@@ -727,9 +760,12 @@ class WorkspaceStore:
             loose_raw = resolve_contained_path(self.raw_dir, f"{valid}.txt")
             export_names = (
                 f"{valid}.epub",
+                f"{valid}_bilingual.epub",
+                f"{valid}_read_along.epub",
                 f"{valid}.html",
                 f"{valid}_bilingual.html",
                 f"{valid}_bilingual.md",
+                f"{valid}_anki.tsv",
                 f"{valid}.m4b",
                 f"{valid}_mp3.zip",
             )
@@ -1564,6 +1600,12 @@ class WorkspaceStore:
                     val, current_env.get(env_key)
                 ):
                     return
+                if env_key.endswith("_BASE_URL"):
+                    from .security import validate_outbound_base_url
+
+                    val = validate_outbound_base_url(
+                        val, allow_private=(env_key == "LOCAL_BASE_URL")
+                    )
                 updates[env_key] = val
 
             providers_block = payload.get("providers")

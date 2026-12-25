@@ -284,6 +284,49 @@ def list_chapters(
     safe_size = max(1, int(page_size))
 
     if not translated_path.is_file():
+        chapters_path = book_dir / "chapters.json"
+        if chapters_path.is_file():
+            raw_chapters = _load_raw_chapters(chapters_path)
+            raw_summaries = [
+                {
+                    "index": int(ch.get("index", idx_pos)),
+                    "source_title": str(ch.get("title") or ""),
+                    "en_title": str(ch.get("title") or f"Chapter {ch.get('index', idx_pos)}"),
+                    "hanzi_count": int(ch.get("hanzi_count") or ch.get("source_char_count") or 0),
+                    "english_word_count": 0,
+                    "completeness_ratio": 0.0,
+                    "qa_status": "untranslated",
+                    "qa_issues": [],
+                    "qa_issue_count": 0,
+                }
+                for idx_pos, ch in enumerate(raw_chapters, start=1)
+                if isinstance(ch, dict)
+            ]
+            if status and status.strip().lower() not in ("", "all", "untranslated"):
+                raw_summaries = []
+            if search and search.strip():
+                q = search.strip().lower()
+                raw_summaries = [
+                    s
+                    for s in raw_summaries
+                    if q in str(s["index"]) or q in s["source_title"].lower()
+                ]
+            total = len(raw_summaries)
+            start = (safe_page - 1) * safe_size
+            return {
+                "slug": slug,
+                "total": total,
+                "page": safe_page,
+                "page_size": safe_size,
+                "counts": {
+                    "all": total,
+                    "passed_first_try": 0,
+                    "auto_healed": 0,
+                    "flagged": 0,
+                    "untranslated": total,
+                },
+                "chapters": raw_summaries[start : start + safe_size],
+            }
         return {
             "slug": slug,
             "total": 0,
@@ -382,6 +425,9 @@ def get_chapter(work_dir: Path, slug: str, index: int) -> dict[str, Any]:
     }
 
 
+_READER_WRITE_LOCK = threading.RLock()
+
+
 def update_chapter_translation(
     work_dir: Path,
     slug: str,
@@ -390,6 +436,19 @@ def update_chapter_translation(
     tl_notes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Sanitize edited chapter translation, recompute QA metrics, save translated.json (.bak) + translated.md."""
+    with _READER_WRITE_LOCK:
+        return _update_chapter_translation_locked(
+            work_dir, slug, index, translation, tl_notes=tl_notes
+        )
+
+
+def _update_chapter_translation_locked(
+    work_dir: Path,
+    slug: str,
+    index: int,
+    translation: str,
+    tl_notes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     book_dir = _validate_book_dir(work_dir, slug)
     translated_path = book_dir / "translated.json"
     if not translated_path.is_file():

@@ -1,7 +1,8 @@
 # Winget package manifest template for LoreLock Studio
-# Submit to https://github.com/microsoft/winget-pkgs after publishing a signed GitHub Release.
+# Release workflow populates PackageVersion, InstallerUrl, and InstallerSha256 into
+# dist/hairo786.LoreLockStudio.yaml for submission to https://github.com/microsoft/winget-pkgs.
 PackageIdentifier: hairo786.LoreLockStudio
-PackageVersion: 1.5.0
+PackageVersion: 1.5.1
 PackageLocale: en-US
 Publisher: LoreLock Studio
 PublisherUrl: https://github.com/hairo786/lorelock
@@ -21,7 +22,7 @@ InstallerType: inno
 Scope: user
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/hairo786/lorelock/releases/download/v1.5.0/LoreLockStudio-v1.5.0-Setup.exe
+    InstallerUrl: https://github.com/hairo786/lorelock/releases/download/v1.5.1/LoreLockStudio-v1.5.1-Setup.exe
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256
 ManifestType: singleton
 ManifestVersion: 1.9.0

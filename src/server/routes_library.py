@@ -72,26 +72,28 @@ class LibraryRoutesMixin:
     """Health, dashboard, catalog, books, covers, exports, library sync, analytics, search, and OPDS handlers."""
 
     def _handle_health(self, handler: BaseHTTPRequestHandler, _params: dict[str, str]) -> None:
-        books_count = self.store.count_books()
         db_status = self.db.status()
-        send_json(
-            handler,
-            200,
-            {
-                "status": "ok",
-                "version": SERVER_VERSION,
-                "python": platform.python_version(),
-                "workspace": str(self.root_dir),
-                "books_count": books_count,
-                "active_jobs": self.jobs.active_count(),
-                "auth_enabled": self.auth.is_enabled(),
-                "tracker_running": False,
-                "tls_enabled": self.tls_enabled,
-                "scheme": self.scheme,
-                "db_wal": bool(db_status.get("wal_active", False)),
-                "byo_only": self.byo_only,
-            },
+        auth_enabled = self.auth.is_enabled()
+        user = getattr(handler, "current_user", None)
+        is_admin = (not auth_enabled) or (
+            isinstance(user, dict) and role_allows(str(user.get("role") or ""), "admin")
         )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "version": SERVER_VERSION,
+            "python": platform.python_version(),
+            "active_jobs": self.jobs.active_count(),
+            "auth_enabled": auth_enabled,
+            "tracker_running": False,
+            "tls_enabled": self.tls_enabled,
+            "scheme": self.scheme,
+            "db_wal": bool(db_status.get("wal_active", False)),
+            "byo_only": self.byo_only,
+        }
+        if is_admin:
+            payload["workspace"] = str(self.root_dir)
+            payload["books_count"] = self.store.count_books()
+        send_json(handler, 200, payload)
 
     def _handle_dashboard(self, handler: BaseHTTPRequestHandler, _params: dict[str, str]) -> None:
         allowed = self._effective_workspaces(handler)
@@ -165,6 +167,12 @@ class LibraryRoutesMixin:
             valid_slug = validate_slug(str(slug).strip())
             if self.store.work_book_dir(valid_slug).exists() or self.store.raw_book_dir(valid_slug).exists():
                 self._assert_book_access(handler, valid_slug)
+        elif filename:
+            derived = re.sub(r"[^a-z0-9_-]+", "_", Path(filename).stem.lower()).strip("_-")[:64]
+            if derived and (
+                self.store.work_book_dir(derived).exists() or self.store.raw_book_dir(derived).exists()
+            ):
+                self._assert_book_access(handler, derived)
 
         result = self.store.save_inbox_upload(
             filename, data_bytes, slug=slug, overwrite=overwrite
@@ -600,7 +608,17 @@ class LibraryRoutesMixin:
             except PermissionError as exc:
                 raise ForbiddenError(str(exc)) from exc
         if isinstance(result, dict) and result.get("slug"):
-            self.db.set_book_workspace(str(result["slug"]), target_ws)
+            imported_slug = str(result["slug"])
+            self.db.set_book_workspace(imported_slug, target_ws)
+            try:
+                self.db.sync_single_book(imported_slug, self.root_dir)
+            except Exception:
+                pass
+            try:
+                reader_api_mod = self._import_module("server.reader_api")
+                reader_api_mod.invalidate_book_cache(self.store.work_dir, imported_slug)
+            except Exception:
+                pass
         send_json(handler, 201, result)
 
     def _handle_analytics_global(self, handler: BaseHTTPRequestHandler, _params: dict[str, str]) -> None:
@@ -711,7 +729,10 @@ class LibraryRoutesMixin:
         local_url = f"{scheme}://127.0.0.1:{port}"
         lan_url = f"{scheme}://{lan_ip}:{port}"
         opds_url = f"{scheme}://{lan_ip}:{port}/opds"
-        epub_count = int(self.store.get_dashboard().get("totals", {}).get("epub_count", 0))
+        allowed_ws = self._effective_workspaces(handler)
+        epub_count = int(
+            self.store.get_dashboard(allowed_workspaces=allowed_ws).get("totals", {}).get("epub_count", 0)
+        )
         send_json(
             handler,
             200,

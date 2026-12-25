@@ -49,8 +49,16 @@ def _compile_search_pattern(
     if use_regex:
         if len(find_text) > 512:
             raise ValueError("Regular expression exceeds maximum length of 512 characters.")
-        if re.search(r"\([^)]*[+*][^)]*\)[+*]", find_text):
-            raise ValueError("Nested quantifiers in regular expression are disallowed (ReDoS protection).")
+        if (
+            re.search(r"\([^)]*[+*][^)]*\)\s*(?:[+*]|\{\d+,\d*\})", find_text)
+            or re.search(r"\([^)]*\{\d+,\d*\}[^)]*\)\s*(?:[+*]|\{\d+,\d*\})", find_text)
+            or re.search(r"\([^)]*\|[^)]*\)\s*(?:[+*]|\{\d+,\d*\})", find_text)
+            or re.search(r"\(\([^)]*\)[+*?]\)[+*]", find_text)
+            or re.search(r"\\[1-9]\s*(?:[+*]|\{\d+,\d*\})", find_text)
+        ):
+            raise ValueError(
+                "Nested quantifiers, quantified alternations, or quantified backreferences in regular expression are disallowed (ReDoS protection)."
+            )
         try:
             compiled = re.compile(find_text, flags)
         except re.error as exc:

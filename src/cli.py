@@ -307,7 +307,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     bind_host = "0.0.0.0" if getattr(args, "lan", False) else args.host
     require_auth = bool(getattr(args, "require_auth", False))
-    lan_mode = bool(getattr(args, "lan", False)) or bind_host in ("0.0.0.0", "::")
+    bind_norm = str(bind_host or "").strip().lower().strip("[]")
+    lan_mode = bool(getattr(args, "lan", False)) or bind_norm not in ("127.0.0.1", "localhost", "::1")
     use_tls = bool(getattr(args, "tls", False))
     app_mode = bool(getattr(args, "app", False))
 

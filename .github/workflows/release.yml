@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 1.5.0)"
+        description: "Release version without leading v (e.g. 1.5.1)"
         required: true
-        default: "1.5.0"
+        default: "1.5.1"
 
 permissions:
   contents: write
@@ -50,6 +50,49 @@ jobs:
             throw "Could not determine release version."
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Verify version parity across packaging metadata
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          @'
+          import os, pathlib, re, sys, tomllib
+
+          expected = os.environ["RELEASE_VERSION"].strip()
+          pyproj = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          v_pyproj = pyproj["project"]["version"]
+
+          ver_src = pathlib.Path("src/_version.py").read_text(encoding="utf-8")
+          m_ver = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', ver_src, re.M)
+          assert m_ver, "Could not parse __version__ in src/_version.py"
+          v_src = m_ver.group(1)
+
+          ps1 = pathlib.Path("scripts/build_windows.ps1").read_text(encoding="utf-8")
+          m_ps1 = re.search(r'\[string\]\$Version\s*=\s*"([^"]+)"', ps1)
+          assert m_ps1, "Could not parse $Version in scripts/build_windows.ps1"
+          v_ps1 = m_ps1.group(1)
+
+          iss = pathlib.Path("scripts/LoreLockStudio.iss").read_text(encoding="utf-8")
+          m_iss = re.search(r'#define\s+MyAppVersion\s+"([^"]+)"', iss)
+          assert m_iss, "Could not parse MyAppVersion in scripts/LoreLockStudio.iss"
+          v_iss = m_iss.group(1)
+
+          versions = {
+              "pyproject.toml": v_pyproj,
+              "src/_version.py": v_src,
+              "scripts/build_windows.ps1": v_ps1,
+              "scripts/LoreLockStudio.iss": v_iss,
+          }
+          print("Release version:", expected, "| Metadata:", versions)
+          mismatches = {k: v for k, v in versions.items() if v != expected}
+          if mismatches:
+              print(f"ERROR: Version parity check failed for release {expected}: {mismatches}", file=sys.stderr)
+              sys.exit(1)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) {
+            throw "Version parity check failed with exit code $LASTEXITCODE"
+          }
 
       - name: Build Windows app bundle (unsigned)
         shell: powershell
@@ -128,6 +171,39 @@ jobs:
           $hash = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $setupName" | Set-Content -Path "$setupExe.sha256" -Encoding ascii
 
+      - name: Generate Winget manifest for release
+        if: ${{ steps.inno.outputs.built == 'true' }}
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $setupName = "LoreLockStudio-v$ver-Setup.exe"
+          $setupExe = "dist/$setupName"
+          if (-not (Test-Path $setupExe)) {
+            throw "Missing installer for Winget manifest: $setupExe"
+          }
+          $shaUpper = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToUpperInvariant()
+          $templatePath = "packaging/winget/hairo786.LoreLockStudio.yaml"
+          $outPath = "dist/hairo786.LoreLockStudio.yaml"
+          $yaml = (Get-Content -Path $templatePath -Raw -Encoding utf8) -replace "`r`n", "`n"
+          $yaml = [regex]::Replace($yaml, '(?m)^PackageVersion:\s*.+$', "PackageVersion: $ver")
+          $yaml = [regex]::Replace(
+            $yaml,
+            '(?m)^(\s*InstallerUrl:\s*).*$',
+            "`${1}https://github.com/hairo786/lorelock/releases/download/v$ver/$setupName"
+          )
+          $yaml = $yaml.Replace("REPLACE_WITH_RELEASE_SHA256", $shaUpper)
+          if ($yaml -match "REPLACE_WITH_RELEASE_SHA256") {
+            throw "Failed to substitute InstallerSha256 placeholder in Winget manifest."
+          }
+          if ($yaml -notmatch "(?m)^PackageVersion:\s*$([regex]::Escape($ver))$") {
+            throw "Failed to update PackageVersion in Winget manifest."
+          }
+          if ($yaml -notmatch [regex]::Escape("v$ver/$setupName")) {
+            throw "Failed to update InstallerUrl in Winget manifest."
+          }
+          [System.IO.File]::WriteAllText($outPath, $yaml, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Generated Winget manifest: $outPath (SHA256=$shaUpper)"
+
       - name: Verify release artifacts
         shell: pwsh
         env:
@@ -142,11 +218,19 @@ jobs:
           Get-Content $sha
           $setupExe = "dist/LoreLockStudio-v$ver-Setup.exe"
           $setupSha = "$setupExe.sha256"
+          $wingetManifest = "dist/hairo786.LoreLockStudio.yaml"
           if (Test-Path $setupExe) {
             if (-not (Test-Path $setupSha)) {
               throw "Missing installer checksum: $setupSha"
             }
             Get-Content $setupSha
+            if (-not (Test-Path $wingetManifest)) {
+              throw "Missing Winget manifest: $wingetManifest"
+            }
+            $wingetText = Get-Content -Path $wingetManifest -Raw -Encoding utf8
+            if ($wingetText -match "REPLACE_WITH_RELEASE_SHA256") {
+              throw "Winget manifest still contains unreplaced SHA-256 placeholder: $wingetManifest"
+            }
           }
           if ($env:SIGNING_ENABLED -eq "true") {
             $toCheck = @("dist/LoreLockStudio/LoreLockStudio.exe")
@@ -174,3 +258,4 @@ jobs:
             dist/LoreLockStudio-v${{ steps.meta.outputs.version }}-Windows.zip.sha256
             dist/LoreLockStudio-v${{ steps.meta.outputs.version }}-Setup.exe
             dist/LoreLockStudio-v${{ steps.meta.outputs.version }}-Setup.exe.sha256
+            dist/hairo786.LoreLockStudio.yaml

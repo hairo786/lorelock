@@ -12,6 +12,7 @@ catalog.json.bak
 raw/
 work/
 library/
+data/
 tools/
 
 # Logs & OS artifacts

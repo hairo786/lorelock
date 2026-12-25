@@ -240,15 +240,17 @@ class CollabRoutesMixin:
                     continue
                 evt_name = str(event.get("event") or "message")
                 evt_data = dict(event.get("data") or {})
-                if allowed_slugs is not None:
+                current_allowed_slugs = self._allowed_slugs_for_request(handler)
+                if current_allowed_slugs is not None:
                     evt_slug = str(evt_data.get("slug") or "").strip()
-                    if evt_slug and evt_slug not in allowed_slugs:
+                    if evt_slug and evt_slug not in current_allowed_slugs:
                         continue
                     if evt_name == "presence_update" and isinstance(evt_data.get("presence"), list):
                         evt_data["presence"] = [
                             p
                             for p in evt_data["presence"]
-                            if isinstance(p, dict) and (not p.get("slug") or str(p["slug"]) in allowed_slugs)
+                            if isinstance(p, dict)
+                            and (not p.get("slug") or str(p["slug"]) in current_allowed_slugs)
                         ]
                 if not send_sse_event(handler, evt_name, evt_data):
                     break
@@ -408,7 +410,7 @@ class CollabRoutesMixin:
                     snap = self.collab.get_room_snapshot_for_save(slug, idx)
                     if snap is None:
                         continue
-                    room_text, _room_ver, saved_clock = snap
+                    room_text, room_ver, saved_clock = snap
                     clean_text = room_text.strip()
                     if not clean_text:
                         ws.send_json({"type": "error", "error": "Cannot save empty translation."})
@@ -418,7 +420,7 @@ class CollabRoutesMixin:
                             slug,
                             idx,
                             clean_text,
-                            expected_version=None,
+                            expected_version=room_ver,
                             editor_name=user_id,
                             edit_comment=str(msg.get("comment") or "CRDT live save").strip(),
                         )

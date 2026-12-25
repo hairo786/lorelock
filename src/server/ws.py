@@ -199,6 +199,10 @@ class WebSocketConnection:
                 masked = bool(b2 & 0x80)
                 length = b2 & 0x7F
 
+                if not masked:
+                    self.close(1002, "Protocol error: client frames must be masked")
+                    raise WebSocketProtocolError("Unmasked client-to-server WebSocket frame.")
+
                 if length == 126:
                     length = struct.unpack("!H", _recv_exact(self._sock, 2))[0]
                 elif length == 127:

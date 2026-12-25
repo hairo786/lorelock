@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import sqlite3
+import tempfile
 import threading
 import uuid
+import weakref
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,57 +73,178 @@ class VersionConflictError(ConflictError):
         self.updated_at = str(updated_at)
 
 
+class _PooledConnection:
+    """Weak-referenceable SQLite connection wrapper closed cleanly on `close()` or GC."""
+
+    __slots__ = ("conn", "closed", "__weakref__")
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.closed = False
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.conn.close()
+        except sqlite3.Error:
+            pass
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class LoreLockDB:
     """Thread-safe SQLite WAL database for books, chapters, revisions, comments, FTS5, and offline jobs."""
 
-    def __init__(self, root_dir: Path | str) -> None:
+    def __init__(
+        self,
+        root_dir: Path | str,
+        *,
+        pool_connections: bool | None = None,
+    ) -> None:
         self.root_dir = Path(root_dir).resolve()
         self.work_dir = resolve_contained_path(self.root_dir, "work")
         self.db_path = resolve_contained_path(self.work_dir, "lorelock.db")
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._local = threading.local()
+        self._pool_lock = threading.Lock()
+        self._pooled_conns: weakref.WeakSet[_PooledConnection] = weakref.WeakSet()
+        if pool_connections is None:
+            # On Windows, an open SQLite handle blocks TemporaryDirectory cleanup (WinError 32)
+            # for callers/tests that don't invoke `db.close()`. Keep pooling enabled for all
+            # non-temp workspaces on Windows and everywhere on POSIX (or when opted in explicitly).
+            self._pool_enabled = not (os.name == "nt" and self._is_under_tempdir(self.db_path))
+        else:
+            self._pool_enabled = bool(pool_connections)
         self._init_schema()
+
+    @staticmethod
+    def _is_under_tempdir(path: Path) -> bool:
+        """Return True if `path` resides inside the OS temporary directory."""
+        try:
+            temp_root = os.path.normcase(str(Path(tempfile.gettempdir()).resolve()))
+            target = os.path.normcase(str(path.resolve()))
+            return os.path.commonpath([temp_root, target]) == temp_root
+        except (OSError, ValueError):
+            return False
+
+    def _open_read_connection(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=5.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA query_only=ON;")
+        return conn
+
+    def _open_write_connection(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=5.0,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    def _register_pooled(self, conn: sqlite3.Connection) -> _PooledConnection:
+        entry = _PooledConnection(conn)
+        with self._pool_lock:
+            self._pooled_conns.add(entry)
+        return entry
 
     @contextmanager
     def _read_conn(self) -> Iterator[sqlite3.Connection]:
-        """Open a read-only WAL connection without acquiring the write RLock."""
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        conn.row_factory = sqlite3.Row
+        """Yield a read-only WAL connection without acquiring the write RLock."""
+        if not self._pool_enabled:
+            conn = self._open_read_connection()
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
+
+        entry: _PooledConnection | None = getattr(self._local, "read_entry", None)
+        if entry is None or entry.closed:
+            entry = self._register_pooled(self._open_read_connection())
+            self._local.read_entry = entry
         try:
-            conn.execute("PRAGMA busy_timeout=5000;")
-            conn.execute("PRAGMA query_only=ON;")
-            yield conn
-        finally:
-            conn.close()
+            yield entry.conn
+        except (sqlite3.ProgrammingError, sqlite3.DatabaseError):
+            entry.close()
+            if getattr(self._local, "read_entry", None) is entry:
+                self._local.read_entry = None
+            raise
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        """Open a write connection inside the instance RLock and close cleanly on exit."""
+        """Yield a write connection inside the instance RLock, committing on outermost exit."""
         with self._lock:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-            conn.row_factory = sqlite3.Row
-            try:
-                conn.execute("PRAGMA foreign_keys=ON;")
-                conn.execute("PRAGMA busy_timeout=5000;")
-                yield conn
-                conn.commit()
-            except BaseException:
+            depth = int(getattr(self._local, "tx_depth", 0))
+            if not self._pool_enabled:
+                if depth > 0:
+                    active_conn = getattr(self._local, "active_tx_conn", None)
+                    if active_conn is not None:
+                        self._local.tx_depth = depth + 1
+                        try:
+                            yield active_conn
+                        finally:
+                            self._local.tx_depth = depth
+                        return
+                conn = self._open_write_connection()
+                self._local.active_tx_conn = conn
+                self._local.tx_depth = depth + 1
                 try:
-                    conn.rollback()
-                except sqlite3.Error:
-                    pass
+                    yield conn
+                    conn.commit()
+                except BaseException:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    raise
+                finally:
+                    self._local.tx_depth = depth
+                    self._local.active_tx_conn = None
+                    conn.close()
+                return
+
+            entry: _PooledConnection | None = getattr(self._local, "write_entry", None)
+            if entry is None or entry.closed:
+                entry = self._register_pooled(self._open_write_connection())
+                self._local.write_entry = entry
+            self._local.tx_depth = depth + 1
+            try:
+                yield entry.conn
+                if depth == 0:
+                    entry.conn.commit()
+            except BaseException:
+                if depth == 0:
+                    try:
+                        entry.conn.rollback()
+                    except sqlite3.Error:
+                        entry.close()
+                        if getattr(self._local, "write_entry", None) is entry:
+                            self._local.write_entry = None
                 raise
             finally:
-                conn.close()
+                self._local.tx_depth = depth
 
     def _init_schema(self) -> None:
-        """Create tables, FTS5 virtual table, sync triggers, and indexes if missing."""
+        """Create tables, external-content FTS5 virtual table, sync triggers, and indexes if missing."""
         with self._transaction() as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.executescript(
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS books (
                     slug TEXT PRIMARY KEY,
@@ -129,8 +253,11 @@ class LoreLockDB:
                     target_lang TEXT,
                     workspace_id TEXT DEFAULT 'default',
                     updated_at TEXT
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS chapters (
                     slug TEXT,
                     chapter_index INTEGER,
@@ -144,8 +271,11 @@ class LoreLockDB:
                     updated_by TEXT DEFAULT '',
                     updated_at TEXT,
                     PRIMARY KEY (slug, chapter_index)
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS chapter_revisions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     slug TEXT,
@@ -155,8 +285,11 @@ class LoreLockDB:
                     editor TEXT,
                     comment TEXT,
                     created_at TEXT
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS chapter_comments (
                     id TEXT PRIMARY KEY,
                     slug TEXT,
@@ -167,15 +300,11 @@ class LoreLockDB:
                     resolved INTEGER DEFAULT 0,
                     created_at TEXT,
                     updated_at TEXT
-                );
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS chapters_fts USING fts5(
-                    slug,
-                    chapter_index UNINDEXED,
-                    en_title,
-                    translation
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS offline_queue (
                     id TEXT PRIMARY KEY,
                     job_type TEXT,
@@ -186,57 +315,153 @@ class LoreLockDB:
                     last_error TEXT DEFAULT '',
                     created_at TEXT,
                     updated_at TEXT
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_chapter_revisions_lookup
-                    ON chapter_revisions (slug, chapter_index, version DESC, id DESC);
-
+                    ON chapter_revisions (slug, chapter_index, version DESC, id DESC)
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_chapter_comments_lookup
-                    ON chapter_comments (slug, chapter_index, paragraph_index ASC, created_at ASC);
-
+                    ON chapter_comments (slug, chapter_index, paragraph_index ASC, created_at ASC)
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_offline_queue_status
-                    ON offline_queue (status, created_at ASC);
-
-                CREATE TRIGGER IF NOT EXISTS trg_chapters_fts_insert
-                AFTER INSERT ON chapters
-                BEGIN
-                    DELETE FROM chapters_fts
-                    WHERE slug = NEW.slug AND chapter_index = NEW.chapter_index;
-                    INSERT INTO chapters_fts(slug, chapter_index, en_title, translation)
-                    VALUES (
-                        NEW.slug,
-                        NEW.chapter_index,
-                        COALESCE(NEW.en_title, ''),
-                        COALESCE(NEW.translation, '')
-                    );
-                END;
-
-                CREATE TRIGGER IF NOT EXISTS trg_chapters_fts_update
-                AFTER UPDATE ON chapters
-                BEGIN
-                    DELETE FROM chapters_fts
-                    WHERE slug = OLD.slug AND chapter_index = OLD.chapter_index;
-                    INSERT INTO chapters_fts(slug, chapter_index, en_title, translation)
-                    VALUES (
-                        NEW.slug,
-                        NEW.chapter_index,
-                        COALESCE(NEW.en_title, ''),
-                        COALESCE(NEW.translation, '')
-                    );
-                END;
-
-                CREATE TRIGGER IF NOT EXISTS trg_chapters_fts_delete
-                AFTER DELETE ON chapters
-                BEGIN
-                    DELETE FROM chapters_fts
-                    WHERE slug = OLD.slug AND chapter_index = OLD.chapter_index;
-                END;
+                    ON offline_queue (status, created_at ASC)
                 """
             )
 
+            fts_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chapters_fts'"
+            ).fetchone()
+            existing_fts_sql = str(fts_row[0] or "") if fts_row is not None else ""
+            normalized_fts_sql = existing_fts_sql.lower().replace(" ", "")
+            is_external_content = (
+                "content='chapters'" in normalized_fts_sql
+                or 'content="chapters"' in normalized_fts_sql
+            )
+
+            needs_rebuild = False
+            if fts_row is not None and not is_external_content:
+                conn.execute("DROP TRIGGER IF EXISTS trg_chapters_fts_insert")
+                conn.execute("DROP TRIGGER IF EXISTS trg_chapters_fts_update")
+                conn.execute("DROP TRIGGER IF EXISTS trg_chapters_fts_delete")
+                conn.execute("DROP TABLE IF EXISTS chapters_fts")
+                needs_rebuild = True
+            elif fts_row is None:
+                has_chapters = (
+                    conn.execute("SELECT 1 FROM chapters LIMIT 1").fetchone() is not None
+                )
+                if has_chapters:
+                    needs_rebuild = True
+
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS chapters_fts USING fts5(
+                    slug,
+                    chapter_index UNINDEXED,
+                    en_title,
+                    translation,
+                    content='chapters',
+                    content_rowid='rowid'
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_chapters_fts_insert
+                AFTER INSERT ON chapters
+                BEGIN
+                    INSERT INTO chapters_fts(rowid, slug, chapter_index, en_title, translation)
+                    VALUES (
+                        NEW.rowid,
+                        NEW.slug,
+                        NEW.chapter_index,
+                        COALESCE(NEW.en_title, ''),
+                        COALESCE(NEW.translation, '')
+                    );
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_chapters_fts_update
+                AFTER UPDATE ON chapters
+                WHEN OLD.rowid != NEW.rowid
+                  OR OLD.slug IS NOT NEW.slug
+                  OR OLD.chapter_index IS NOT NEW.chapter_index
+                  OR COALESCE(OLD.en_title, '') != COALESCE(NEW.en_title, '')
+                  OR COALESCE(OLD.translation, '') != COALESCE(NEW.translation, '')
+                BEGIN
+                    INSERT INTO chapters_fts(chapters_fts, rowid, slug, chapter_index, en_title, translation)
+                    VALUES (
+                        'delete',
+                        OLD.rowid,
+                        OLD.slug,
+                        OLD.chapter_index,
+                        COALESCE(OLD.en_title, ''),
+                        COALESCE(OLD.translation, '')
+                    );
+                    INSERT INTO chapters_fts(rowid, slug, chapter_index, en_title, translation)
+                    VALUES (
+                        NEW.rowid,
+                        NEW.slug,
+                        NEW.chapter_index,
+                        COALESCE(NEW.en_title, ''),
+                        COALESCE(NEW.translation, '')
+                    );
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_chapters_fts_delete
+                AFTER DELETE ON chapters
+                BEGIN
+                    INSERT INTO chapters_fts(chapters_fts, rowid, slug, chapter_index, en_title, translation)
+                    VALUES (
+                        'delete',
+                        OLD.rowid,
+                        OLD.slug,
+                        OLD.chapter_index,
+                        COALESCE(OLD.en_title, ''),
+                        COALESCE(OLD.translation, '')
+                    );
+                END
+                """
+            )
+            if needs_rebuild:
+                conn.execute("INSERT INTO chapters_fts(chapters_fts) VALUES('rebuild')")
+
     def close(self) -> None:
-        """No-op hook provided for lifecycle symmetry; connections are closed per transaction."""
-        return None
+        """Close all cached thread-local SQLite connections cleanly."""
+        with self._lock:
+            with self._pool_lock:
+                entries = list(self._pooled_conns)
+                self._pooled_conns.clear()
+            for entry in entries:
+                entry.close()
+            for attr in ("read_entry", "write_entry"):
+                if hasattr(self._local, attr):
+                    delattr(self._local, attr)
+
+    def __enter__(self) -> LoreLockDB:
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @staticmethod
     def _row_to_chapter(row: sqlite3.Row) -> dict[str, Any]:
@@ -313,7 +538,7 @@ class LoreLockDB:
 
     def status(self) -> dict[str, Any]:
         """Return SQLite file metrics, WAL status, and row counts across all core tables."""
-        with self._transaction() as conn:
+        with self._read_conn() as conn:
             jm_row = conn.execute("PRAGMA journal_mode;").fetchone()
             journal_mode = str(jm_row[0]).lower() if jm_row else ""
             counts = {
@@ -372,10 +597,12 @@ class LoreLockDB:
         now = _utc_now_iso()
         books_synced = 0
         chapters_synced = 0
+        valid_discovered_slugs: set[str] = set()
 
         with self._transaction() as conn:
             for slug in sorted(discovered_slugs):
                 valid_slug = validate_slug(slug)
+                valid_discovered_slugs.add(valid_slug)
                 book_work = resolve_contained_path(ws_work, valid_slug)
 
                 cat_entry = dict(catalog_by_slug.get(valid_slug, {}))
@@ -499,6 +726,33 @@ class LoreLockDB:
                     )
                     chapters_synced += 1
 
+                # Prune chapters removed from this book's workspace JSON files
+                existing_indices = {
+                    int(r[0])
+                    for r in conn.execute(
+                        "SELECT chapter_index FROM chapters WHERE slug = ?",
+                        (valid_slug,),
+                    ).fetchall()
+                }
+                stale_indices = existing_indices - set(all_indices)
+                if stale_indices:
+                    conn.executemany(
+                        "DELETE FROM chapters WHERE slug = ? AND chapter_index = ?",
+                        [(valid_slug, idx) for idx in sorted(stale_indices)],
+                    )
+
+            # Prune books and chapters whose slugs no longer exist in catalog.json or work/<slug>/
+            existing_book_slugs = {
+                str(r[0]) for r in conn.execute("SELECT slug FROM books").fetchall()
+            }
+            existing_chapter_slugs = {
+                str(r[0]) for r in conn.execute("SELECT DISTINCT slug FROM chapters").fetchall()
+            }
+            stale_slugs = (existing_book_slugs | existing_chapter_slugs) - valid_discovered_slugs
+            for stale_slug in sorted(stale_slugs):
+                conn.execute("DELETE FROM chapters WHERE slug = ?", (stale_slug,))
+                conn.execute("DELETE FROM books WHERE slug = ?", (stale_slug,))
+
         return {"books": books_synced, "chapters": chapters_synced}
 
     def sync_single_book(self, slug: str, root_dir: Path | None = None) -> dict[str, int]:
@@ -583,7 +837,8 @@ class LoreLockDB:
                     now,
                 ),
             )
-            for idx in sorted(set(raw_by_idx.keys()) | set(tr_by_idx.keys())):
+            all_indices = sorted(set(raw_by_idx.keys()) | set(tr_by_idx.keys()))
+            for idx in all_indices:
                 raw_ch = raw_by_idx.get(idx, {})
                 tr_ch = tr_by_idx.get(idx, {})
                 raw_title = str(tr_ch.get("source_title") or raw_ch.get("title") or raw_ch.get("source_title") or "")
@@ -624,6 +879,20 @@ class LoreLockDB:
                     ),
                 )
                 chapters_synced += 1
+
+            existing_indices = {
+                int(r[0])
+                for r in conn.execute(
+                    "SELECT chapter_index FROM chapters WHERE slug = ?",
+                    (valid_slug,),
+                ).fetchall()
+            }
+            stale_indices = existing_indices - set(all_indices)
+            if stale_indices:
+                conn.executemany(
+                    "DELETE FROM chapters WHERE slug = ? AND chapter_index = ?",
+                    [(valid_slug, idx) for idx in sorted(stale_indices)],
+                )
         return {"books": 1, "chapters": chapters_synced}
 
     def get_chapter(self, slug: str, chapter_index: int) -> dict[str, Any] | None:
@@ -798,7 +1067,7 @@ class LoreLockDB:
         valid_slug = validate_slug(slug)
         idx = int(chapter_index)
         safe_limit = max(1, min(500, int(limit)))
-        with self._transaction() as conn:
+        with self._read_conn() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM chapter_revisions
@@ -855,7 +1124,7 @@ class LoreLockDB:
         """List all comments for a chapter ordered by paragraph and creation time."""
         valid_slug = validate_slug(slug)
         idx = int(chapter_index)
-        with self._transaction() as conn:
+        with self._read_conn() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM chapter_comments
@@ -1028,15 +1297,14 @@ class LoreLockDB:
                 bm25(chapters_fts) AS rank
             FROM chapters_fts
             JOIN chapters AS c
-              ON c.slug = chapters_fts.slug
-             AND c.chapter_index = chapters_fts.chapter_index
+              ON c.rowid = chapters_fts.rowid
             LEFT JOIN books AS b
               ON b.slug = c.slug
             WHERE chapters_fts MATCH ?
         """
         params: list[Any] = [fts_query]
         if valid_slug is not None:
-            sql += " AND chapters_fts.slug = ?"
+            sql += " AND c.slug = ?"
             params.append(valid_slug)
         if allowed_workspaces is not None:
             ws_sorted = sorted(allowed_workspaces)
@@ -1101,7 +1369,7 @@ class LoreLockDB:
 
     def list_offline_jobs(self, *, status: str | None = None) -> list[dict[str, Any]]:
         """List offline queue jobs, optionally filtered by status."""
-        with self._transaction() as conn:
+        with self._read_conn() as conn:
             if status is not None and str(status).strip():
                 rows = conn.execute(
                     """
@@ -1177,7 +1445,6 @@ class LoreLockDB:
         """Delete all SQLite database rows for `slug`."""
         valid = validate_slug(slug)
         with self._transaction() as conn:
-            conn.execute("DELETE FROM chapters_fts WHERE slug = ?", (valid,))
             conn.execute("DELETE FROM chapter_revisions WHERE slug = ?", (valid,))
             conn.execute("DELETE FROM chapter_comments WHERE slug = ?", (valid,))
             conn.execute("DELETE FROM chapters WHERE slug = ?", (valid,))

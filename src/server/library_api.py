@@ -22,6 +22,7 @@ from .store import (
     WorkspaceStore,
     atomic_write_bytes,
     atomic_write_json,
+    replace_file_with_retry,
     resolve_contained_path,
     validate_slug,
 )
@@ -604,10 +605,12 @@ def sync_library_to_folder(
                 continue
             src_path, dest_name = resolved_src
             dest_path = resolve_contained_path(target_path, dest_name)
-            tmp_dest = dest_path.with_name(f"{dest_path.name}.tmp.{os.getpid()}")
+            tmp_dest = dest_path.with_name(
+                f"{dest_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            )
             try:
                 shutil.copy2(src_path, tmp_dest)
-                os.replace(tmp_dest, dest_path)
+                replace_file_with_retry(tmp_dest, dest_path)
             finally:
                 if tmp_dest.exists():
                     try:

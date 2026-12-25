@@ -8,6 +8,68 @@ permissions:
   contents: read
 
 jobs:
+  py-compile-check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check Python sources and tests
+        run: python -m compileall -q src tests
+
+      - name: Check version parity across packaging metadata
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, pathlib, re, sys, tomllib
+
+          pyproj = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          v_pyproj = pyproj["project"]["version"]
+
+          ver_src = pathlib.Path("src/_version.py").read_text(encoding="utf-8")
+          m_ver = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', ver_src, re.M)
+          assert m_ver, "Could not parse __version__ in src/_version.py"
+          v_src = m_ver.group(1)
+
+          ps1 = pathlib.Path("scripts/build_windows.ps1").read_text(encoding="utf-8")
+          m_ps1 = re.search(r'\[string\]\$Version\s*=\s*"([^"]+)"', ps1)
+          assert m_ps1, "Could not parse $Version in scripts/build_windows.ps1"
+          v_ps1 = m_ps1.group(1)
+
+          iss = pathlib.Path("scripts/LoreLockStudio.iss").read_text(encoding="utf-8")
+          m_iss = re.search(r'#define\s+MyAppVersion\s+"([^"]+)"', iss)
+          assert m_iss, "Could not parse MyAppVersion in scripts/LoreLockStudio.iss"
+          v_iss = m_iss.group(1)
+
+          versions = {
+              "pyproject.toml": v_pyproj,
+              "src/_version.py": v_src,
+              "scripts/build_windows.ps1": v_ps1,
+              "scripts/LoreLockStudio.iss": v_iss,
+          }
+          print("Version metadata:", versions)
+
+          ref = os.environ.get("GITHUB_REF", "")
+          is_release_tag = ref.startswith("refs/tags/v")
+          unique = set(versions.values())
+          if len(unique) != 1:
+              msg = f"Version mismatch across packaging files: {versions}"
+              if is_release_tag:
+                  print(f"::error::{msg}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"::warning::{msg}")
+          elif is_release_tag:
+              tag_ver = ref.removeprefix("refs/tags/v")
+              if v_src != tag_ver:
+                  print(f"::error::Release tag v{tag_ver} does not match packaging version {v_src}", file=sys.stderr)
+                  sys.exit(1)
+          PY
+
   test:
     runs-on: ubuntu-latest
     strategy:

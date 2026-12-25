@@ -8,11 +8,16 @@ lorelock.example.com {
 	reverse_proxy lorelock:8765 {
 		# Disable response buffering so SSE job & collaboration streams arrive in real time
 		flush_interval -1
-		header_up X-Forwarded-Proto {scheme}
-		header_up X-Forwarded-For {remote_host}
-		# Strip client-supplied SSO proxy headers so only Caddy/Tailscale can assert them
+		# Strip spoofable incoming client-IP and SSO proxy headers before setting trusted values
+		header_up -X-Real-IP
 		header_up -Tailscale-User-Login
 		header_up -Tailscale-User-Name
 		header_up -Remote-User
+		header_up -X-Forwarded-User
+		header_up -X-Forwarded-Email
+		header_up -X-Remote-User
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
 	}
 }

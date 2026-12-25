@@ -224,7 +224,12 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             allow_query_token=is_opds_path,
         )
         if self.current_user is None and studio.trust_proxy:
-            trusted = studio.sso.resolve_trusted_header_user(self.headers, trust_proxy=True)
+            from .security import _is_trusted_proxy_hop, resolve_direct_peer_ip
+
+            if _is_trusted_proxy_hop(resolve_direct_peer_ip(self)):
+                trusted = studio.sso.resolve_trusted_header_user(self.headers, trust_proxy=True)
+            else:
+                trusted = None
             if trusted is not None:
                 try:
                     self.current_user = studio.auth.ensure_sso_user(
@@ -283,12 +288,17 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             else:
                 send_error_json(self, 404, f"Route not found: {self.path}")
         except AuthRateLimitError as exc:
+            self.close_connection = True
             send_error_json(self, 429, str(exc))
         except UnauthorizedError as exc:
+            self.close_connection = True
             send_error_json(self, 401, str(exc))
         except ForbiddenError as exc:
+            self.close_connection = True
             send_error_json(self, 403, str(exc))
         except HttpRequestError as exc:
+            if exc.status >= 400:
+                self.close_connection = True
             send_error_json(self, exc.status, exc.message)
         except VersionConflictError as exc:
             send_error_json(
@@ -306,10 +316,15 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
         except ConflictError as exc:
             send_error_json(self, 409, str(exc))
         except (InvalidSlugError, PathTraversalError, ValueError) as exc:
+            if int(self.headers.get("Content-Length") or 0) > 0:
+                self.close_connection = True
             send_error_json(self, 400, str(exc))
         except (FileNotFoundError, KeyError) as exc:
+            if int(self.headers.get("Content-Length") or 0) > 0:
+                self.close_connection = True
             send_error_json(self, 404, str(exc))
         except Exception as exc:
+            self.close_connection = True
             print(f"[lorelock] Unhandled server error on {self.path}: {exc}", file=sys.stderr)
             send_error_json(self, 500, "Internal server error.")
 
@@ -462,8 +477,15 @@ class LoreLockServer(
             self._thread.join(timeout=3.0)
 
     def server_close(self) -> None:
-        """Close the underlying listening socket."""
-        self.httpd.server_close()
+        """Close the underlying listening socket and pooled SQLite handles."""
+        try:
+            self.httpd.server_close()
+        finally:
+            if getattr(self, "db", None) is not None and hasattr(self.db, "close"):
+                try:
+                    self.db.close()
+                except Exception:
+                    pass
 
     def __enter__(self) -> LoreLockServer:
         return self.start()

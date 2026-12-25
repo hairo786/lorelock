@@ -8,11 +8,13 @@ services:
     ports:
       - "127.0.0.1:8765:8765"
     env_file:
-      - .env
+      - path: .env
+        required: false
+    environment:
+      - LORELOCK_DATA_DIR=/data
     volumes:
-      - ./raw:/app/raw
-      - ./work:/app/work
-      - ./library:/app/library
+      # Single persistent data volume (stores catalog.json, raw/, work/, library/, _secrets.vault.json, custom calques)
+      - ./data:/data
     command:
       [
         "python",

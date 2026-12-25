@@ -1059,6 +1059,10 @@ class JobManager:
             command = self._build_command(clean_type, valid_slug, opts)
 
         with self._lock:
+            if clean_type == "factory" and not valid_slug and self.active_job_count() > 0:
+                raise ConflictError(
+                    "Cannot start a full-workspace factory job while another job is active."
+                )
             if valid_slug and self.has_active_job_for_slug(valid_slug):
                 raise ConflictError(
                     f"Another job is already queued or running for book {valid_slug!r}."
@@ -1136,6 +1140,9 @@ class JobManager:
             job, f"[{job.started_at}] $ {' '.join(job.command)}"
         )
 
+        popen_extra = dict(subprocess_no_window_kwargs())
+        if os.name != "nt":
+            popen_extra["start_new_session"] = True
         try:
             proc = subprocess.Popen(
                 job.command,
@@ -1147,7 +1154,7 @@ class JobManager:
                 errors="replace",
                 bufsize=1,
                 env=env,
-                **subprocess_no_window_kwargs(),
+                **popen_extra,
             )
         except Exception as exc:
             job.status = "failed"
@@ -1362,11 +1369,25 @@ class JobManager:
                 except Exception:
                     pass
             if proc.poll() is None:
+                if os.name != "nt":
+                    try:
+                        import signal as _sig
+
+                        os.killpg(os.getpgid(proc.pid), _sig.SIGTERM)
+                    except (OSError, ProcessLookupError, AttributeError):
+                        pass
                 try:
                     proc.terminate()
                     try:
                         proc.wait(timeout=4.0)
                     except subprocess.TimeoutExpired:
+                        if os.name != "nt":
+                            try:
+                                import signal as _sig
+
+                                os.killpg(os.getpgid(proc.pid), _sig.SIGKILL)
+                            except (OSError, ProcessLookupError, AttributeError):
+                                pass
                         proc.kill()
                         proc.wait(timeout=2.0)
                 except OSError:

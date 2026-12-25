@@ -257,9 +257,12 @@ def required_role_for_request(method: str, raw_path: str) -> str | None:
         or path == "/api/settings/providers"
         or path.startswith("/api/settings/providers/")
         or path == "/api/library/sync"
+        or path == "/api/security/tls"
         or (upper_method == "POST" and path == "/api/security/tls/generate")
         or (upper_method == "POST" and path == "/api/db/sync")
+        or path == "/api/system/paths"
         or (upper_method == "POST" and path == "/api/system/shutdown")
+        or path == "/api/scheduler/windows"
         or (
             upper_method == "POST"
             and path
@@ -360,7 +363,7 @@ class AuthStore:
 
     def _save_users_doc_unlocked(self, doc: dict[str, Any]) -> None:
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(self.users_path, doc, backup=self.users_path.is_file())
+        atomic_write_json(self.users_path, doc, backup=self.users_path.is_file(), mode=0o600)
 
     def _load_sessions_doc_unlocked(self) -> dict[str, Any]:
         if not self.sessions_path.is_file():
@@ -375,7 +378,7 @@ class AuthStore:
 
     def _save_sessions_doc_unlocked(self, doc: dict[str, Any]) -> None:
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(self.sessions_path, doc, backup=False)
+        atomic_write_json(self.sessions_path, doc, backup=False, mode=0o600)
 
     def _load_reset_tokens_doc_unlocked(self) -> dict[str, Any]:
         if not self.reset_tokens_path.is_file():
@@ -390,7 +393,7 @@ class AuthStore:
 
     def _save_reset_tokens_doc_unlocked(self, doc: dict[str, Any]) -> None:
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(self.reset_tokens_path, doc, backup=False)
+        atomic_write_json(self.reset_tokens_path, doc, backup=False, mode=0o600)
 
     @staticmethod
     def _sanitize_user(user: dict[str, Any], *, include_tokens: bool = False) -> dict[str, Any]:
@@ -897,7 +900,6 @@ class AuthStore:
             r_doc = self._load_reset_tokens_doc_unlocked()
             entry = r_doc["tokens"].pop(token_hash, None)
             if not isinstance(entry, dict):
-                self._save_reset_tokens_doc_unlocked(r_doc)
                 raise UnauthorizedError("Invalid or already-used password reset token.")
 
             exp_dt = _parse_utc_iso(entry.get("expires_at"))
@@ -1217,8 +1219,11 @@ class AuthStore:
                     if isinstance(tok, dict) and hmac.compare_digest(
                         str(tok.get("token_hash") or ""), tok_hash
                     ):
-                        tok["last_used_at"] = _utc_iso()
-                        self._save_users_doc_unlocked(doc)
+                        now = _utc_now()
+                        prev_used = _parse_utc_iso(tok.get("last_used_at"))
+                        if prev_used is None or (now - prev_used).total_seconds() >= 300.0:
+                            tok["last_used_at"] = _utc_iso(now)
+                            self._save_users_doc_unlocked(doc)
                         return self._sanitize_user(u)
         return None
 
