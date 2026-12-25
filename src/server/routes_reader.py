@@ -921,6 +921,7 @@ class ReaderRoutesMixin:
                 "slug": slug,
                 "has_audio": True,
                 "audio_url": f"/api/books/{slug}/audio/chapter/{chapter_idx}",
+                "segments": list(timings.get("sentences") or []),
                 **timings,
             },
         )

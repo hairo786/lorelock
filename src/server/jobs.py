@@ -483,6 +483,7 @@ class JobManager:
                 elif not options["parallel_recaps"] and "--no-parallel-recaps" in flags:
                     cmd.append("--no-parallel-recaps")
             self._append_opt(cmd, "--source-lang", options.get("source_lang"), flags)
+            self._append_opt(cmd, "--target-lang", options.get("target_lang"), flags)
             self._append_opt(cmd, "--glossary-pack", options.get("glossary_pack"), flags)
             safe_seed = self._validate_contained_option_path(
                 options.get("seed_glossary"), field_name="seed_glossary"
@@ -611,7 +612,7 @@ class JobManager:
                 elif "--style" in flags:
                     self._append_opt(cmd, "--style", style_guidance, flags)
 
-            if job_type == "repair" or options.get("repair_critical"):
+            if options.get("repair_critical"):
                 if "--repair-critical" in flags:
                     cmd.append("--repair-critical")
             elif "resume" in options:
@@ -622,9 +623,7 @@ class JobManager:
 
             meta = self._lookup_book_meta(valid_slug)
             out_epub_opt = options.get("out_epub")
-            should_export_epub = bool(out_epub_opt) or (
-                job_type == "repair" and options.get("out_epub") is not False
-            )
+            should_export_epub = bool(out_epub_opt)
             if should_export_epub:
                 if isinstance(out_epub_opt, str) and out_epub_opt.strip():
                     epub_path = resolve_contained_path(self.work_dir, out_epub_opt.strip())
@@ -679,11 +678,6 @@ class JobManager:
                 cmd.append("--fail-on-critical")
             self._append_opt(cmd, "--sample", options.get("sample"), flags)
             self._append_opt(cmd, "--source-lang", options.get("source_lang"), flags)
-            self._append_opt(cmd, "--glossary-pack", options.get("glossary_pack"), flags)
-            safe_seed = self._validate_contained_option_path(
-                options.get("seed_glossary"), field_name="seed_glossary"
-            )
-            self._append_opt(cmd, "--seed-glossary", safe_seed, flags)
             return cmd
 
         if job_type == "factory":
@@ -827,6 +821,9 @@ class JobManager:
             self._append_opt(cmd, "--ambient-volume", options.get("ambient_volume"), flags)
             if options.get("intro_chime") and "--intro-chime" in flags:
                 cmd.append("--intro-chime")
+            if (options.get("no_loudnorm") or options.get("loudnorm") is False) and "--no-loudnorm" in flags:
+                cmd.append("--no-loudnorm")
+            self._append_opt(cmd, "--instructions", options.get("instructions"), flags)
             return cmd
 
         if job_type == "smoke":
@@ -1540,5 +1537,4 @@ class JobManager:
 
     def active_count(self) -> int:
         """Return the number of currently queued or running jobs."""
-        with self._lock:
-            return sum(1 for j in self._jobs.values() if j.status in ("queued", "running"))
+        return self.active_job_count()

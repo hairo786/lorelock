@@ -28,6 +28,7 @@ DEFAULT_TAGGER_MODELS: dict[str, str] = {
     "deepseek": "deepseek-flash",
     "local": "qwen3.5-9b",
     "openrouter": "google/gemini-3.8-flash",
+    "openai": "gpt-5-mini",
 }
 
 
@@ -221,6 +222,24 @@ VOICE_POOLS: dict[str, dict[str, Any]] = {
         "male": ["onyx", "echo", "fable"],
         "female": ["nova", "shimmer", "alloy"],
         "neutral": ["alloy", "fable"],
+    },
+    "qwen3_tts": {
+        "narrator": "warm, articulate audiobook narrator",
+        "system": "crisp, neutral synthetic system announcement voice",
+        "male": [
+            "calm, resonant male narrator",
+            "energetic young protagonist",
+            "raspy, wise elderly martial sect elder",
+        ],
+        "female": [
+            "crisp, expressive female narrator",
+            "warm, poised young woman voice",
+            "cool, authoritative noblewoman voice",
+        ],
+        "neutral": [
+            "warm, articulate audiobook narrator",
+            "clear, calm storyteller voice",
+        ],
     },
     "sapi": {
         "narrator": "default",
@@ -795,7 +814,7 @@ def _invoke_tagger_llm(
         )
         return parsed
 
-    if norm_provider in ("deepseek", "local", "openrouter"):
+    if norm_provider in ("deepseek", "local", "openrouter", "openai"):
         client = llm_client.get_openai_client(norm_provider)
         parsed, _usage = llm_client.call_openai_json(
             client,

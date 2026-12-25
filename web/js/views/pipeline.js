@@ -1292,9 +1292,11 @@ export async function render(container, params = {}) {
     });
     container.querySelector("#cfg-model")?.addEventListener("input", (e) => {
       config.model = e.target.value;
+      scheduleEstimate();
     });
     container.querySelector("#cfg-anchor-model")?.addEventListener("input", (e) => {
       config.anchor_model = e.target.value;
+      scheduleEstimate();
     });
     container.querySelector("#cfg-workers")?.addEventListener("input", (e) => {
       config.workers = Number(e.target.value) || 6;

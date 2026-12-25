@@ -121,10 +121,11 @@ First, identify this specific novel's:
 - discovered_topics (define 8–15 broad, reusable worldbuilding topics/pillars actually present in this text—e.g., gods, factions, realms, abilities, artifacts, currencies, system_ui, locations—rather than hyper-specific one-off categories)
 
 Then extract:
-1) characters: recurring named characters with their Chinese name (zh), chosen English name (en), Chinese aliases/nicknames (aliases), gender ("male", "female", "neutral", or "unknown"), role, speech_style (a concise 2-4 word voice tag like "aloof, formal" or "brash, uses slang"), and forms of address / honorific guidance (address_notes).
+1) characters: recurring named characters with their Chinese name (zh), chosen English name (en), Chinese aliases/nicknames (aliases), gender ("male", "female", "neutral", or "unknown"), role, speech_style (a concise 2-4 word voice tag like "aloof, formal" or "brash, uses slang"), forms of address / honorific guidance (address_notes), first_appearance_chapter (integer chapter index where first introduced), pronunciation (short phonetic hint for tricky proper nouns, or ""), and evolution_notes (list of {chapter, note} objects for notable character progression milestones).
 2) hierarchies: any ordered progression, power, or ranking ladders (lowest to highest, 1-based order).
-3) lore_entries: recurring proper nouns, institutions, abilities, items, currencies, system prompts, or concepts tagged under discovered_topics with a brief usage_note.
-4) chapter_recaps: a concise 2-sentence English recap for EVERY chapter index provided in the input, focusing on who is present and the exact ending state.
+3) lore_entries: recurring proper nouns, institutions, abilities, items, currencies, system prompts, or concepts tagged under discovered_topics with a brief usage_note, first_appearance_chapter (integer chapter index where first introduced), and pronunciation (short phonetic hint for tricky proper nouns, or "").
+4) relationships: directional character pairs with source, target, relation, address_form (how source addresses target), register (tone/politeness), and chapter (integer chapter index where established).
+5) chapter_recaps: a concise 2-sentence English recap for EVERY chapter index provided in the input, focusing on who is present and the exact ending state.
 
 Glossary quality rules:
 - Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., `资源`, `演化`, `力量`, `世界`) in lore_entries unless they appear as a specific proper-noun skill, talent, or system phrase (e.g., `资源天赋`, `SSS级天赋演化`).
@@ -150,10 +151,11 @@ Rules for extending the Story Bible:
 2. Reuse existing `world_profile.discovered_topics` for new lore entries whenever possible; ONLY add to `new_discovered_topics` if a genuinely distinct major worldbuilding system appears (hard cap of 20 topics total).
 3. Return ONLY newly introduced items discovered in the current batch:
    - new_discovered_topics: only genuinely distinct major worldbuilding topics not already covered by world_profile.discovered_topics.
-   - new_characters: newly introduced recurring named characters whose `zh` is not already in characters (include a 2-4 word `speech_style` voice tag like "aloof, formal" or "brash, uses slang").
+   - new_characters: newly introduced recurring named characters whose `zh` is not already in characters (include `speech_style` 2-4 word voice tag, `first_appearance_chapter`, optional `pronunciation` hint for tricky proper nouns, and `evolution_notes` as `[{chapter, note}]` for notable progression milestones; you may also include an already-locked character's exact `zh` solely to append new `evolution_notes` or backfill unknown gender/pronunciation without renaming).
    - character_alias_updates: newly discovered Chinese aliases/nicknames for already-locked characters, keyed by the character's exact locked `zh`.
    - new_hierarchies: brand-new hierarchy ladders OR existing ladder names containing ONLY newly discovered tiers not already locked.
-   - new_lore_entries: newly introduced recurring proper nouns, institutions, abilities, items, currencies, or system terms not already in lore_entries.
+   - new_lore_entries: newly introduced recurring proper nouns, institutions, abilities, items, currencies, or system terms not already in lore_entries (include `first_appearance_chapter` and optional `pronunciation` hint for tricky proper nouns).
+   - relationships: newly established or changed directional character pairs (`source`, `target`, `relation`, `address_form`, `register`, `chapter`).
    - chapter_recaps: a concise 2-sentence English recap for EVERY chapter index in the current batch.
 4. Glossary quality rule: Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., `资源`, `演化`, `力量`, `世界`) in new_lore_entries unless they appear as a specific proper-noun skill, talent, or system phrase (e.g., `资源天赋`, `SSS级天赋演化`).
 5. Critical consistency rule: Every newly added Chinese term across new_hierarchies and new_lore_entries MUST receive a distinct English translation (case-insensitive) that does not collide with any already-locked English term or other new term.
@@ -281,10 +283,11 @@ def build_system_instruction(source_lang: str = "zh", target_lang: str = "en") -
             "Editorial normalization guidance:\n"
             f"{profile.localization_guidance}\n\n"
             "Then extract (storing the primary raw/variant source spelling found in the text in `zh` and any alternate/drifted spellings in `aliases` for schema compatibility and glossary enforcement):\n"
-            "1) characters: recurring named characters with their raw/variant name (`zh`), chosen canonical English name (`en`), drifted/alternate spellings or nicknames (`aliases`), gender (\"male\", \"female\", \"neutral\", or \"unknown\"), role, speech_style (a concise 2-4 word voice tag like \"aloof, formal\" or \"brash, uses slang\"), and forms of address / honorific guidance (`address_notes`).\n"
+            "1) characters: recurring named characters with their raw/variant name (`zh`), chosen canonical English name (`en`), drifted/alternate spellings or nicknames (`aliases`), gender (\"male\", \"female\", \"neutral\", or \"unknown\"), role, speech_style (a concise 2-4 word voice tag like \"aloof, formal\" or \"brash, uses slang\"), forms of address / honorific guidance (`address_notes`), `first_appearance_chapter` (integer chapter index where first introduced), `pronunciation` (short phonetic hint for tricky proper nouns, or \"\"), and `evolution_notes` (`[{chapter, note}]` for notable character progression milestones).\n"
             "2) hierarchies: any ordered progression, power, or ranking ladders (lowest to highest, 1-based order).\n"
-            "3) lore_entries: recurring proper nouns, institutions, abilities, items, currencies, system prompts, or concepts tagged under discovered_topics with a brief usage_note (store the raw/MTL term in `zh` and the canonical polished rendering in `en`).\n"
-            "4) chapter_recaps: a concise 2-sentence English recap for EVERY chapter index provided in the input, focusing on who is present and the exact ending state.\n\n"
+            "3) lore_entries: recurring proper nouns, institutions, abilities, items, currencies, system prompts, or concepts tagged under discovered_topics with a brief usage_note, `first_appearance_chapter`, and optional `pronunciation` hint (store the raw/MTL term in `zh` and the canonical polished rendering in `en`).\n"
+            "4) relationships: directional character pairs (`source`, `target`, `relation`, `address_form`, `register`, `chapter`).\n"
+            "5) chapter_recaps: a concise 2-sentence English recap for EVERY chapter index provided in the input, focusing on who is present and the exact ending state.\n\n"
             "Glossary quality rules:\n"
             "- Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., `power`, `world`, `sword`, `mana` vs `Nine Heavens Sword Art`, `S-Rank Awakening`) unless they appear as a specific proper-noun skill, talent, or system phrase.\n\n"
             "Critical consistency rules:\n"
@@ -307,10 +310,11 @@ def build_system_instruction(source_lang: str = "zh", target_lang: str = "en") -
         "- discovered_topics (define 8–15 broad, reusable worldbuilding topics/pillars actually present in this text—e.g., gods, factions, realms, abilities, artifacts, currencies, system_ui, locations—rather than hyper-specific one-off categories)\n\n"
         f"Localization guidance for {profile.name}:\n{profile.localization_guidance}\n\n"
         "Then extract (storing the original source-language term in the `zh` JSON field for schema compatibility):\n"
-        f"1) characters: recurring named characters with their {profile.name} name (`zh`), chosen English name (`en`), {profile.name} aliases/nicknames (`aliases`), gender (\"male\", \"female\", \"neutral\", or \"unknown\"), role, speech_style (a concise 2-4 word voice tag like \"aloof, formal\" or \"brash, uses slang\"), and forms of address / honorific guidance (`address_notes`).\n"
+        f"1) characters: recurring named characters with their {profile.name} name (`zh`), chosen English name (`en`), {profile.name} aliases/nicknames (`aliases`), gender (\"male\", \"female\", \"neutral\", or \"unknown\"), role, speech_style (a concise 2-4 word voice tag like \"aloof, formal\" or \"brash, uses slang\"), forms of address / honorific guidance (`address_notes`), `first_appearance_chapter` (integer chapter index where first introduced), `pronunciation` (short phonetic hint for tricky proper nouns, or \"\"), and `evolution_notes` (`[{{chapter, note}}]` for notable character progression milestones).\n"
         "2) hierarchies: any ordered progression, power, or ranking ladders (lowest to highest, 1-based order).\n"
-        "3) lore_entries: recurring proper nouns, institutions, abilities, items, currencies, system prompts, or concepts tagged under discovered_topics with a brief usage_note.\n"
-        "4) chapter_recaps: a concise 2-sentence English recap for EVERY chapter index provided in the input, focusing on who is present and the exact ending state.\n\n"
+        "3) lore_entries: recurring proper nouns, institutions, abilities, items, currencies, system prompts, or concepts tagged under discovered_topics with a brief usage_note, `first_appearance_chapter`, and optional `pronunciation` hint.\n"
+        "4) relationships: directional character pairs (`source`, `target`, `relation`, `address_form`, `register`, `chapter`).\n"
+        "5) chapter_recaps: a concise 2-sentence English recap for EVERY chapter index provided in the input, focusing on who is present and the exact ending state.\n\n"
         "Glossary quality rules:\n"
         f"- Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., {generic_ex}) unless they appear as a specific proper-noun skill, talent, or system phrase.\n\n"
         "Critical consistency rules:\n"
@@ -344,10 +348,11 @@ def build_delta_system_instruction(source_lang: str = "zh", target_lang: str = "
             "2. Reuse existing `world_profile.discovered_topics` for new lore entries whenever possible; ONLY add to `new_discovered_topics` if a genuinely distinct major worldbuilding system appears (hard cap of 20 topics total).\n"
             "3. Return ONLY newly introduced items discovered in the current batch:\n"
             "   - new_discovered_topics: only genuinely distinct major worldbuilding topics not already covered by world_profile.discovered_topics.\n"
-            "   - new_characters: newly introduced recurring named characters whose raw/canonical name is not already in characters (include a 2-4 word `speech_style` voice tag).\n"
+            "   - new_characters: newly introduced recurring named characters whose raw/canonical name is not already in characters (include a 2-4 word `speech_style` voice tag, `first_appearance_chapter`, optional `pronunciation` hint, and `evolution_notes` as `[{chapter, note}]` for notable progression milestones).\n"
             "   - character_alias_updates: newly discovered drifted spellings, MTL variants, or nicknames for already-locked characters, keyed by the character's exact locked `zh`.\n"
             "   - new_hierarchies: brand-new hierarchy ladders OR existing ladder names containing ONLY newly discovered tiers not already locked.\n"
-            "   - new_lore_entries: newly introduced recurring proper nouns, institutions, abilities, items, currencies, or system terms not already in lore_entries.\n"
+            "   - new_lore_entries: newly introduced recurring proper nouns, institutions, abilities, items, currencies, or system terms not already in lore_entries (include `first_appearance_chapter` and optional `pronunciation` hint).\n"
+            "   - relationships: newly established or changed directional character pairs (`source`, `target`, `relation`, `address_form`, `register`, `chapter`).\n"
             "   - chapter_recaps: a concise 2-sentence English recap for EVERY chapter index in the current batch.\n"
             "4. Glossary quality rule: Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., `power`, `world`, `sword` vs `Nine Heavens Sword Art`, `S-Rank Awakening`) in new_lore_entries unless they appear as a specific proper-noun skill, talent, or system phrase.\n"
             "5. Critical consistency rule: Every newly added term across new_hierarchies and new_lore_entries MUST receive a distinct canonical English rendering (case-insensitive) that does not collide with any already-locked English term or other new term.\n"
@@ -375,10 +380,11 @@ def build_delta_system_instruction(source_lang: str = "zh", target_lang: str = "
         "2. Reuse existing `world_profile.discovered_topics` for new lore entries whenever possible; ONLY add to `new_discovered_topics` if a genuinely distinct major worldbuilding system appears (hard cap of 20 topics total).\n"
         "3. Return ONLY newly introduced items discovered in the current batch:\n"
         "   - new_discovered_topics: only genuinely distinct major worldbuilding topics not already covered by world_profile.discovered_topics.\n"
-        "   - new_characters: newly introduced recurring named characters whose `zh` is not already in characters (include a 2-4 word `speech_style` voice tag).\n"
+        "   - new_characters: newly introduced recurring named characters whose `zh` is not already in characters (include a 2-4 word `speech_style` voice tag, `first_appearance_chapter`, optional `pronunciation` hint, and `evolution_notes` as `[{chapter, note}]` for notable progression milestones).\n"
         f"   - character_alias_updates: newly discovered {profile.name} aliases/nicknames for already-locked characters, keyed by the character's exact locked `zh`.\n"
         "   - new_hierarchies: brand-new hierarchy ladders OR existing ladder names containing ONLY newly discovered tiers not already locked.\n"
-        "   - new_lore_entries: newly introduced recurring proper nouns, institutions, abilities, items, currencies, or system terms not already in lore_entries.\n"
+        "   - new_lore_entries: newly introduced recurring proper nouns, institutions, abilities, items, currencies, or system terms not already in lore_entries (include `first_appearance_chapter` and optional `pronunciation` hint).\n"
+        "   - relationships: newly established or changed directional character pairs (`source`, `target`, `relation`, `address_form`, `register`, `chapter`).\n"
         "   - chapter_recaps: a concise 2-sentence English recap for EVERY chapter index in the current batch.\n"
         f"4. Glossary quality rule: Explicitly DO NOT lock generic everyday single-concept nouns or verbs (e.g., {generic_ex}) in new_lore_entries unless they appear as a specific proper-noun skill, talent, or system phrase.\n"
         f"5. Critical consistency rule: Every newly added {profile.name} term across new_hierarchies and new_lore_entries MUST receive a distinct English translation (case-insensitive) that does not collide with any already-locked English term or other new term.\n"
@@ -635,6 +641,14 @@ class StoryBibleLintPatch(BaseModel):
     refine_characters: list[LoreRefinement] = Field(default_factory=list)
 
 
+class _TrackExplicitTargetLang(argparse.Action):
+    """Store --target-lang and flag that it was explicitly supplied on the CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_target_lang_explicit", True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create and configure the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -733,6 +747,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=lang_profiles.normalize_target_lang,
         choices=list(lang_profiles.SUPPORTED_TARGET_LANGS),
         default="en",
+        action=_TrackExplicitTargetLang,
         help='Target translation language for canonical Story Bible renderings (default: "en").',
     )
     parser.add_argument(
@@ -832,8 +847,9 @@ def _generate_content_with_backoff(
     contents: str,
     config: types.GenerateContentConfig,
 ) -> types.GenerateContentResponse:
-    """Call client.models.generate_content with exponential backoff + jitter on 429/503."""
+    """Call client.models.generate_content with exponential backoff + jitter and Gemini cooldown on 429/5xx."""
     for attempt in range(MAX_API_BACKOFF_ATTEMPTS + 1):
+        llm_client.wait_for_provider_cooldown("gemini")
         try:
             return client.models.generate_content(
                 model=model,
@@ -844,6 +860,15 @@ def _generate_content_with_backoff(
             if attempt >= MAX_API_BACKOFF_ATTEMPTS or not _is_retryable_gemini_error(exc):
                 raise
             delay = min(30.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+            retry_after = llm_client._extract_retry_after_seconds(exc)
+            if retry_after is not None:
+                delay = max(delay, retry_after)
+            if (
+                llm_client._is_rate_limit_exception(exc)
+                or getattr(exc, "code", None) == 429
+                or "RESOURCE_EXHAUSTED" in str(getattr(exc, "status", "") or "").upper()
+            ):
+                llm_client.note_provider_rate_limit("gemini", delay)
             time.sleep(delay)
     raise RuntimeError("Exhausted API backoff attempts.")
 
@@ -1261,20 +1286,17 @@ def _format_delta_prompt(bible: StoryBible, batch_chapters: list[dict]) -> str:
 
 
 def _usage_to_tuple(usage: dict[str, int]) -> tuple[int, ...]:
-    """Convert llm_client usage dict to (input, output, thought[, cached_input]) tuple."""
+    """Convert llm_client usage dict to (input, output, thought[, cached_input[, cache_write_input]]) tuple."""
+    u_in = int(usage.get("input", 0))
+    u_out = int(usage.get("output", 0))
+    u_thought = int(usage.get("thought", 0))
     cached = int(usage.get("cached_input", 0))
+    cache_write = int(usage.get("cache_write_input", 0))
+    if cache_write > 0:
+        return (u_in, u_out, u_thought, cached, cache_write)
     if cached > 0:
-        return (
-            int(usage.get("input", 0)),
-            int(usage.get("output", 0)),
-            int(usage.get("thought", 0)),
-            cached,
-        )
-    return (
-        int(usage.get("input", 0)),
-        int(usage.get("output", 0)),
-        int(usage.get("thought", 0)),
-    )
+        return (u_in, u_out, u_thought, cached)
+    return (u_in, u_out, u_thought)
 
 
 def _parallel_recap_note(skip_recaps: bool) -> str:
@@ -2854,6 +2876,7 @@ def generate_parallel_recaps(
     out_tok = 0
     thought_tok = 0
     cached_tok = 0
+    cache_write_tok = 0
     with ThreadPoolExecutor(max_workers=min(max_workers, len(missing))) as executor:
         futures = [
             executor.submit(
@@ -2875,8 +2898,11 @@ def generate_parallel_recaps(
             out_tok += int(toks[1]) if len(toks) > 1 else 0
             thought_tok += int(toks[2]) if len(toks) > 2 else 0
             cached_tok += int(toks[3]) if len(toks) > 3 else 0
+            cache_write_tok += int(toks[4]) if len(toks) > 4 else 0
             _save_recaps_cache(recaps, cache_path)
 
+    if cache_write_tok > 0:
+        return recaps, (in_tok, out_tok, thought_tok, cached_tok, cache_write_tok)
     if cached_tok > 0:
         return recaps, (in_tok, out_tok, thought_tok, cached_tok)
     return recaps, (in_tok, out_tok, thought_tok)
@@ -2891,6 +2917,7 @@ def _compute_pass1_cost_usd(
     model: str | None = None,
     service_tier: str = "standard",
     cached_tok: int = 0,
+    cache_write_tok: int = 0,
 ) -> float:
     """Estimate Pass 1 USD cost using provider rates, cached discounts, and Gemini Flex 50% discount."""
     if provider == "local":
@@ -2898,10 +2925,11 @@ def _compute_pass1_cost_usd(
     c_in = min(max(0, int(in_tok)), max(0, int(cached_tok)))
     u_in = max(0, int(in_tok) - c_in)
     if provider == "deepseek":
+        # OpenAI/DeepSeek completion_tokens (`out_tok`) already includes reasoning_tokens (`thought_tok`).
         return round(
             (u_in / 1_000_000) * llm_client.DEEPSEEK_INPUT_COST_PER_M
             + (c_in / 1_000_000) * llm_client.DEEPSEEK_CACHED_INPUT_COST_PER_M
-            + ((out_tok + thought_tok) / 1_000_000) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M,
+            + (out_tok / 1_000_000) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M,
             6,
         )
     if provider == "openrouter":
@@ -2932,8 +2960,11 @@ def _compute_pass1_cost_usd(
         )
     if provider == "anthropic":
         rates = llm_client.get_anthropic_pricing(model)
+        w_in = min(max(0, int(in_tok) - c_in), max(0, int(cache_write_tok)))
+        a_uncached = max(0, int(in_tok) - c_in - w_in)
         return round(
-            (u_in / 1_000_000) * rates["input"]
+            (a_uncached / 1_000_000) * rates["input"]
+            + (w_in / 1_000_000) * rates["cache_write"]
             + (c_in / 1_000_000) * rates["cache_read"]
             + (out_tok / 1_000_000) * rates["output"],
             6,
@@ -3012,11 +3043,7 @@ def main(argv: list[str] | None = None) -> int:
     target_lang = lang_profiles.normalize_target_lang(
         getattr(args, "target_lang", "en")
     )
-    lang_kw: dict[str, object] = {}
-    if source_lang != "zh":
-        lang_kw["source_lang"] = source_lang
-    if target_lang != "en":
-        lang_kw["target_lang"] = target_lang
+    target_lang_explicit = bool(getattr(args, "_target_lang_explicit", False))
 
     combined_seed: dict | None = None
     seed_prompt = ""
@@ -3040,7 +3067,7 @@ def main(argv: list[str] | None = None) -> int:
     if seed_sources:
         combined_seed = glossary_packs.combine_glossaries(seed_sources)
         matched_seed = glossary_packs.filter_glossary_to_chapters(combined_seed, chapters)
-        seed_prompt = glossary_packs.format_seed_glossary_for_prompt(combined_seed)
+        seed_prompt = glossary_packs.format_seed_glossary_for_prompt(matched_seed)
         print(
             f"Pass 1 glossary seed active: "
             f"{len(matched_seed.get('hierarchies', []))} matched hierarchy ladder(s), "
@@ -3053,7 +3080,21 @@ def main(argv: list[str] | None = None) -> int:
     bible: StoryBible | None = None
     if args.resume and out_path.is_file():
         try:
-            bible = StoryBible.model_validate_json(out_path.read_text(encoding="utf-8"))
+            raw_checkpoint_text = out_path.read_text(encoding="utf-8")
+            bible = StoryBible.model_validate_json(raw_checkpoint_text)
+            if not target_lang_explicit:
+                try:
+                    raw_checkpoint_obj = json.loads(raw_checkpoint_text)
+                    if isinstance(raw_checkpoint_obj, dict):
+                        existing_target = str(
+                            raw_checkpoint_obj.get("target_lang") or ""
+                        ).strip()
+                        if existing_target:
+                            target_lang = lang_profiles.normalize_target_lang(
+                                existing_target
+                            )
+                except (ValueError, json.JSONDecodeError):
+                    pass
             print(
                 f"Resuming from checkpoint {out_path} "
                 f"({len(bible.chapter_recaps)} recaps covered)."
@@ -3066,6 +3107,12 @@ def main(argv: list[str] | None = None) -> int:
             bible = None
     elif not args.resume and recaps_cache_path.exists():
         recaps_cache_path.unlink()
+
+    lang_kw: dict[str, object] = {}
+    if source_lang != "zh":
+        lang_kw["source_lang"] = source_lang
+    if target_lang != "en":
+        lang_kw["target_lang"] = target_lang
 
     effective_service_tier = getattr(args, "service_tier", "standard")
     if effective_service_tier != "standard" and args.provider != "gemini":
@@ -3091,7 +3138,8 @@ def main(argv: list[str] | None = None) -> int:
     out_tok = 0
     thought_tok = 0
     cached_tok = 0
-    tokens_by_model: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+    cache_write_tok = 0
+    tokens_by_model: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0, 0])
     ran_any_batch = False
     seed_modified = False
 
@@ -3109,20 +3157,23 @@ def main(argv: list[str] | None = None) -> int:
             seed_modified = True
 
     def _record_tokens(model_name: str, usage_tuple: tuple[int, ...]) -> None:
-        nonlocal in_tok, out_tok, thought_tok, cached_tok
+        nonlocal in_tok, out_tok, thought_tok, cached_tok, cache_write_tok
         u_in = int(usage_tuple[0]) if len(usage_tuple) > 0 else 0
         u_out = int(usage_tuple[1]) if len(usage_tuple) > 1 else 0
         u_thought = int(usage_tuple[2]) if len(usage_tuple) > 2 else 0
         u_cached = int(usage_tuple[3]) if len(usage_tuple) > 3 else 0
+        u_cache_write = int(usage_tuple[4]) if len(usage_tuple) > 4 else 0
         in_tok += u_in
         out_tok += u_out
         thought_tok += u_thought
         cached_tok += u_cached
+        cache_write_tok += u_cache_write
         bucket = tokens_by_model[model_name]
         bucket[0] += u_in
         bucket[1] += u_out
         bucket[2] += u_thought
         bucket[3] += u_cached
+        bucket[4] += u_cache_write
 
     precomputed_recaps: dict[int, str] = {}
     if parallel_recaps:
@@ -3468,8 +3519,15 @@ def main(argv: list[str] | None = None) -> int:
                 model=m_name,
                 service_tier=effective_service_tier,
                 cached_tok=m_cached,
+                cache_write_tok=m_cache_write,
             )
-            for m_name, (m_in, m_out, m_thought, m_cached) in tokens_by_model.items()
+            for m_name, (
+                m_in,
+                m_out,
+                m_thought,
+                m_cached,
+                m_cache_write,
+            ) in tokens_by_model.items()
         )
     else:
         est_cost = _compute_pass1_cost_usd(
@@ -3480,6 +3538,7 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             service_tier=effective_service_tier,
             cached_tok=cached_tok,
+            cache_write_tok=cache_write_tok,
         )
     tier_suffix = (
         f", service_tier={effective_service_tier}"
@@ -3488,7 +3547,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"Estimated cost: ${est_cost:.4f} USD (provider={args.provider}{tier_suffix})")
     if anchor_model is not None and tokens_by_model:
-        for m_name, (m_in, m_out, m_thought, _m_cached) in tokens_by_model.items():
+        for m_name, (
+            m_in,
+            m_out,
+            m_thought,
+            _m_cached,
+            _m_cache_write,
+        ) in tokens_by_model.items():
             if m_name == effective_anchor_model and m_name == args.model:
                 role = "anchor+worker"
             elif m_name == effective_anchor_model:

@@ -162,6 +162,14 @@ function normalizeCalquesResponse(res) {
 export async function render(container) {
   let aborted = false;
 
+  const onBeforeUnload = (event) => {
+    if (calqueDirty) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  };
+  window.addEventListener("beforeunload", onBeforeUnload);
+
   let providerStates = {
     gemini: { configured: false, masked: "" },
     anthropic: { configured: false, masked: "" },
@@ -1343,44 +1351,76 @@ export async function render(container) {
   }
 
   function bindEvents() {
+    const switchSettingsTab = async (nextTab) => {
+      activeSettingsTab = nextTab;
+      renderView();
+      if (nextTab === "calques" && !calquesLoaded && !calquesLoading) {
+        calquesLoading = true;
+        renderView();
+        try {
+          const calquesRes = await apiGet(`/api/calques?lang=${encodeURIComponent(activeCalqueLang)}`);
+          if (aborted) return;
+          const parsedCalques = normalizeCalquesResponse(calquesRes);
+          calquesWrapped = parsedCalques.wrapped;
+          calqueEntries = Object.entries(parsedCalques.dict).map(([key, value]) => ({
+            id: nextEntryId++,
+            key,
+            value: String(value ?? ""),
+          }));
+          calquesLoaded = true;
+        } catch (err) {
+          if (!aborted) showToast(`Failed to load calques: ${err?.message || err}`, "error");
+        } finally {
+          calquesLoading = false;
+          if (!aborted) renderView();
+        }
+      } else if (nextTab === "system" && !systemLoaded && !systemLoading) {
+        systemLoading = true;
+        renderView();
+        try {
+          await Promise.allSettled([reloadAuthState(), loadV6SystemData()]);
+          if (aborted) return;
+          systemLoaded = true;
+        } finally {
+          systemLoading = false;
+          if (!aborted) renderView();
+        }
+      }
+    };
+
     container.querySelectorAll("[data-settings-tab]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const nextTab = btn.getAttribute("data-settings-tab") || "ai";
         if (nextTab === activeSettingsTab) return;
-        activeSettingsTab = nextTab;
-        renderView();
-        if (nextTab === "calques" && !calquesLoaded && !calquesLoading) {
-          calquesLoading = true;
-          renderView();
-          try {
-            const calquesRes = await apiGet(`/api/calques?lang=${encodeURIComponent(activeCalqueLang)}`);
-            if (aborted) return;
-            const parsedCalques = normalizeCalquesResponse(calquesRes);
-            calquesWrapped = parsedCalques.wrapped;
-            calqueEntries = Object.entries(parsedCalques.dict).map(([key, value]) => ({
-              id: nextEntryId++,
-              key,
-              value: String(value ?? ""),
-            }));
-            calquesLoaded = true;
-          } catch (err) {
-            if (!aborted) showToast(`Failed to load calques: ${err?.message || err}`, "error");
-          } finally {
-            calquesLoading = false;
-            if (!aborted) renderView();
-          }
-        } else if (nextTab === "system" && !systemLoaded && !systemLoading) {
-          systemLoading = true;
-          renderView();
-          try {
-            await Promise.allSettled([reloadAuthState(), loadV6SystemData()]);
-            if (aborted) return;
-            systemLoaded = true;
-          } finally {
-            systemLoading = false;
-            if (!aborted) renderView();
-          }
+        if (calqueDirty) {
+          const currentMeta = getActiveCalqueLangMeta();
+          const targetTabLabel = btn.textContent?.trim() || nextTab;
+          showModal({
+            title: "Discard Unsaved Calque Changes?",
+            bodyHtml: `
+              <div style="display:flex; flex-direction:column; gap:12px;">
+                <p style="margin:0; font-size:0.9rem;">
+                  You have unsaved edits in the <strong>${escapeHtml(currentMeta.label)}</strong> anti-calque dictionary.
+                  Switch to <strong>${escapeHtml(targetTabLabel)}</strong> and discard those edits?
+                </p>
+                <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+                  <button type="button" class="btn btn-secondary btn-sm" data-modal-close="1">Keep Editing</button>
+                  <button type="button" class="btn btn-danger btn-sm" id="settings-tab-discard-confirm-btn">Discard &amp; Switch</button>
+                </div>
+              </div>
+            `,
+            onMount: (modalEl) => {
+              modalEl.querySelector("#settings-tab-discard-confirm-btn")?.addEventListener("click", () => {
+                closeModal();
+                calqueDirty = false;
+                calquesLoaded = false;
+                switchSettingsTab(nextTab);
+              });
+            },
+          });
+          return;
         }
+        switchSettingsTab(nextTab);
       });
     });
 
@@ -1902,7 +1942,10 @@ export async function render(container) {
 
   try {
     const providersRes = await apiGet("/api/settings/providers");
-    if (aborted) return null;
+    if (aborted) {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      return null;
+    }
 
     const parsedProviders = normalizeProvidersResponse(providersRes);
     providerStates = parsedProviders.providerStates;
@@ -1923,5 +1966,6 @@ export async function render(container) {
 
   return () => {
     aborted = true;
+    window.removeEventListener("beforeunload", onBeforeUnload);
   };
 }

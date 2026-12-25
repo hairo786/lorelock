@@ -130,7 +130,7 @@ def build_tracker_task_xml(
     python_exe: Path | None = None,
     dry_run_flag: bool = False,
 ) -> str:
-    """Build Windows Task Scheduler 1.2 XML for `python -m src.cli track run-once`."""
+    """Build Windows Task Scheduler 1.2 XML for `python -m src.cli factory`."""
     minutes = int(interval_minutes)
     if minutes < 1:
         raise ValueError("interval_minutes must be at least 1.")
@@ -138,7 +138,9 @@ def build_tracker_task_xml(
     root = Path(root_dir).resolve()
     if app_paths.is_frozen() and python_exe is None:
         py = Path(sys.executable).resolve()
-        cli_args = ["--internal-cli", "factory", "--dry-run" if dry_run_flag else "--check"]
+        cli_args = ["--internal-cli", "factory"]
+        if dry_run_flag:
+            cli_args.append("--dry-run")
     else:
         py = (
             Path(python_exe)
@@ -187,13 +189,16 @@ def build_logon_server_task_xml(
         raise ValueError("port must be between 1 and 65535.")
 
     root = Path(root_dir).resolve()
-    py = (
-        Path(python_exe)
-        if python_exe is not None
-        else resolve_python_executable(root, windowless=True)
-    )
-
-    cli_args = ["-m", "src.cli", "serve", "--host", str(host), "--port", str(port_num)]
+    if app_paths.is_frozen() and python_exe is None:
+        py = Path(sys.executable).resolve()
+        cli_args = ["--internal-cli", "serve", "--host", str(host), "--port", str(port_num)]
+    else:
+        py = (
+            Path(python_exe)
+            if python_exe is not None
+            else resolve_python_executable(root, windowless=True)
+        )
+        cli_args = ["-m", "src.cli", "serve", "--host", str(host), "--port", str(port_num)]
     if lan:
         cli_args.append("--lan")
     if require_auth:
@@ -582,15 +587,15 @@ def get_scheduler_overview(
         }
 
     cron_snippet = (
-        f"0 * * * * cd {root} && {py} -m src.cli track run-once >> {root / 'work' / 'tracker.log'} 2>&1"
+        f"0 * * * * cd {root} && {py} -m src.cli factory >> {root / 'work' / 'tracker.log'} 2>&1"
     )
     systemd_snippet = (
         "[Unit]\n"
-        "Description=LoreLock Ongoing Novel Tracker\n\n"
+        "Description=LoreLock Scheduled Factory Runner\n\n"
         "[Service]\n"
         "Type=oneshot\n"
         f"WorkingDirectory={root}\n"
-        f"ExecStart={py} -m src.cli track run-once\n\n"
+        f"ExecStart={py} -m src.cli factory\n\n"
         "[Install]\n"
         "WantedBy=default.target"
     )

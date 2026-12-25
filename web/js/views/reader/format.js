@@ -17,17 +17,17 @@ export const VALID_THEMES = new Set(["dark", "sepia", "light"]);
 export const VALID_MODES = new Set(["reading", "bilingual", "edit"]);
 export const VALID_FONT_FAMILIES = new Set(["serif", "sans", "dyslexic", "arabic"]);
 export const FONT_FAMILY_OPTIONS = [
-  { id: "serif", label: "Serif (Georgia)", css: 'Georgia, "Iowan Old Style", "Times New Roman", serif' },
-  { id: "sans", label: "Sans-Serif (System)", css: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' },
+  { id: "serif", label: "Serif (Georgia)", css: "Georgia, 'Iowan Old Style', 'Times New Roman', serif" },
+  { id: "sans", label: "Sans-Serif (System)", css: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" },
   {
     id: "dyslexic",
     label: "OpenDyslexic / Readable",
-    css: '"OpenDyslexic", "Lexend", "Atkinson Hyperlegible", Verdana, sans-serif',
+    css: "'OpenDyslexic', 'Lexend', 'Atkinson Hyperlegible', Verdana, sans-serif",
   },
   {
     id: "arabic",
     label: "Arabic Naskh (Amiri)",
-    css: '"Amiri", "Noto Naskh Arabic", "Traditional Arabic", Georgia, serif',
+    css: "'Amiri', 'Noto Naskh Arabic', 'Traditional Arabic', Georgia, serif",
   },
 ];
 
@@ -611,20 +611,55 @@ export function decorateGlossaryTermsHtml(html, terms) {
 
     if (tagStack.length > 0) continue;
 
-    // Split around HTML entities so we never match inside &quot; / &#39; / &amp;
-    const segments = part.split(/(&[a-zA-Z0-9#]+;)/g);
-    for (let s = 0; s < segments.length; s += 1) {
-      const seg = segments[s];
-      if (!seg || (seg.startsWith("&") && seg.endsWith(";"))) continue;
-      matcher.lastIndex = 0;
-      segments[s] = seg.replace(matcher, (matched) => {
-        const entry = byExact.get(matched) || byLower.get(matched.toLowerCase());
-        if (!entry) return matched;
-        const cat = escapeHtml(entry.category);
-        return `<button type="button" class="lore-term-chip" data-lore-term-idx="${entry.idx}" data-lore-cat="${cat}" title="Story Bible (${cat}): ${escapeHtml(entry.raw)}">${matched}</button>`;
-      });
+    // Collect HTML entity spans so terms containing entities (e.g. Heaven&#39;s Dao)
+    // match across whole entities without ever matching mid-entity (e.g. "amp" inside &amp;).
+    const entitySpans = [];
+    const entityRe = /&(?:[a-zA-Z][a-zA-Z0-9]*|#\d+|#x[0-9a-fA-F]+);/g;
+    let entMatch;
+    while ((entMatch = entityRe.exec(part)) !== null) {
+      entitySpans.push([entMatch.index, entMatch.index + entMatch[0].length]);
     }
-    parts[p] = segments.join("");
+
+    let out = "";
+    let cursor = 0;
+    matcher.lastIndex = 0;
+    let m;
+    while ((m = matcher.exec(part)) !== null) {
+      const matched = m[0];
+      const matchStart = m.index;
+      const matchEnd = matchStart + matched.length;
+      if (matchEnd === matchStart) {
+        matcher.lastIndex = matchStart + 1;
+        continue;
+      }
+
+      let blockedNextIndex = -1;
+      for (let e = 0; e < entitySpans.length; e += 1) {
+        const [entStart, entEnd] = entitySpans[e];
+        if (entEnd <= matchStart) continue;
+        if (entStart >= matchEnd) break;
+        if (!(matchStart <= entStart && entEnd <= matchEnd)) {
+          blockedNextIndex = matchStart >= entStart && matchStart < entEnd ? entEnd : matchStart + 1;
+          break;
+        }
+      }
+      if (blockedNextIndex >= 0) {
+        matcher.lastIndex = blockedNextIndex;
+        continue;
+      }
+
+      const entry = byExact.get(matched) || byLower.get(matched.toLowerCase());
+      if (!entry) continue;
+
+      const cat = escapeHtml(entry.category);
+      out += part.slice(cursor, matchStart);
+      out += `<button type="button" class="lore-term-chip" data-lore-term-idx="${entry.idx}" data-lore-cat="${cat}" title="Story Bible (${cat}): ${escapeHtml(entry.raw)}">${matched}</button>`;
+      cursor = matchEnd;
+    }
+
+    if (cursor > 0) {
+      parts[p] = out + part.slice(cursor);
+    }
   }
 
   return parts.join("");
@@ -643,7 +678,8 @@ export function decorateReadAlongSentencesHtml(html, segments) {
 
   const SKIP_TAGS = new Set(["button", "a", "code", "pre", "script", "style"]);
   const parts = input.split(/(<[^>]+>)/g);
-  const usedSegments = new Set();
+  let startPart = 0;
+  let startTagStack = [];
 
   for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
     const seg = segments[segIdx];
@@ -653,8 +689,8 @@ export function decorateReadAlongSentencesHtml(html, segments) {
     const startSec = Number(seg?.start_sec ?? 0);
     const endSec = Number(seg?.end_sec ?? startSec);
 
-    const tagStack = [];
-    for (let p = 0; p < parts.length; p += 1) {
+    const tagStack = startTagStack.slice();
+    for (let p = startPart; p < parts.length; p += 1) {
       const part = parts[p];
       if (!part) continue;
       if (part.startsWith("<") && part.endsWith(">")) {
@@ -676,13 +712,14 @@ export function decorateReadAlongSentencesHtml(html, segments) {
       }
       if (tagStack.length > 0) continue;
       const pos = part.indexOf(escapedSeg);
-      if (pos >= 0 && !usedSegments.has(segIdx)) {
+      if (pos >= 0) {
         const before = part.slice(0, pos);
         const match = part.slice(pos, pos + escapedSeg.length);
         const after = part.slice(pos + escapedSeg.length);
-        parts[p] =
-          `${before}<span class="reader-ral-seg" data-ral-idx="${segIdx}" data-ral-start="${escapeHtml(String(startSec))}" data-ral-end="${escapeHtml(String(endSec))}" tabindex="0" role="button" title="Jump read-along audio here">${match}</span>${after}`;
-        usedSegments.add(segIdx);
+        const wrapped = `<span class="reader-ral-seg" data-ral-idx="${segIdx}" data-ral-start="${escapeHtml(String(startSec))}" data-ral-end="${escapeHtml(String(endSec))}" title="Jump read-along audio here">${match}</span>`;
+        parts.splice(p, 1, before, wrapped, after);
+        startPart = p + 2;
+        startTagStack = tagStack.slice();
         break;
       }
     }
@@ -734,12 +771,21 @@ export function openLoreTermCardModal(termObj, currentChapter = 1) {
           ${relationships
             .map((rel) => {
               if (typeof rel === "string") return `<li>${escapeHtml(rel)}</li>`;
-              const target = String(rel?.target || rel?.to || rel?.other || rel?.character || "").trim();
+              const rawTarget = String(rel?.target || rel?.to || rel?.other || rel?.character || "").trim();
+              const rawSource = String(rel?.source || rel?.from || "").trim();
+              const termLower = term.trim().toLowerCase();
+              const isIncoming =
+                Boolean(rawTarget && termLower && rawTarget.toLowerCase() === termLower) &&
+                Boolean(rawSource && rawSource.toLowerCase() !== termLower);
+              const otherParty = isIncoming ? rawSource : (rawTarget || rawSource);
+              const dirPrefix = isIncoming
+                ? `<span class="lore-card-muted" title="Incoming relationship">&larr;</span> `
+                : "";
               const label = String(rel?.relation || rel?.type || rel?.label || "").trim();
               const addr = String(rel?.address_form || rel?.register || "").trim();
               const ch = rel?.since_chapter ?? rel?.chapter;
               const bits = [
-                target ? `<strong>${escapeHtml(target)}</strong>` : "",
+                otherParty ? `${dirPrefix}<strong>${escapeHtml(otherParty)}</strong>` : "",
                 label ? `<span>${escapeHtml(label)}</span>` : "",
                 addr ? `<span class="lore-card-muted">(${escapeHtml(addr)})</span>` : "",
                 ch ? `<span class="lore-card-muted">· Ch. ${escapeHtml(String(ch))}</span>` : "",

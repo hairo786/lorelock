@@ -290,3 +290,25 @@ export async function isBookOffline(slug) {
     }
   });
 }
+
+/**
+ * Wipe all offline cached books and chapters from IndexedDB (e.g. on sign-out).
+ * @returns {Promise<boolean>}
+ */
+export async function clearAllOfflineBooks() {
+  const db = await openOfflineDb();
+  if (!db) return false;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction([STORE_BOOKS, STORE_CHAPTERS], "readwrite");
+      tx.objectStore(STORE_BOOKS).clear();
+      tx.objectStore(STORE_CHAPTERS).clear();
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}

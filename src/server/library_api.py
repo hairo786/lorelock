@@ -167,7 +167,7 @@ def _load_state_unlocked(work_dir: Path) -> dict[str, Any]:
     """Load and normalize `_reader_library.json` (caller must hold `_LIBRARY_LOCK`)."""
     path = _state_path(work_dir)
     if not path.is_file():
-        return {"books": {}, "sync_targets": {}, "users": {}} if False else {"books": {}, "sync_targets": []}
+        return {"books": {}, "sync_targets": []}
 
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))

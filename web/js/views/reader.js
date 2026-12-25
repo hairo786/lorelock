@@ -91,6 +91,7 @@ export async function render(container, params = {}) {
     exporting: false,
     noTranslation: false,
     loadingChapter: false,
+    chapterLoadError: null,
     disposed: false,
     // v1.5 Spoiler-Safe Tooltips, Read-Along Audio, Continuous Scroll & Offline PWA
     glossaryTerms: [],
@@ -623,8 +624,14 @@ export async function render(container, params = {}) {
         `/api/books/${encodeURIComponent(activeSlug)}/audio/chapter/${encodeURIComponent(targetIdx)}/timings`
       );
       if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return;
-      const hasAudio = Boolean(res?.has_audio && Array.isArray(res?.segments) && res.segments.length > 0);
-      const val = hasAudio ? res : null;
+      const segs =
+        Array.isArray(res?.segments) && res.segments.length
+          ? res.segments
+          : Array.isArray(res?.sentences)
+            ? res.sentences
+            : [];
+      const hasAudio = Boolean(res?.has_audio && segs.length > 0);
+      const val = hasAudio ? { ...res, segments: segs } : null;
       readAlongCache.set(cacheKey, val);
       state.readAlong = val;
       state.readAlongActiveIdx = -1;
@@ -678,8 +685,30 @@ export async function render(container, params = {}) {
     }
   }
 
+  function confirmDiscardUnsavedChanges(targetIdx) {
+    if (!state.dirty) return true;
+    const isSameChapter = Number(targetIdx) === Number(state.currentIndex);
+    const msg = isSameChapter
+      ? "You have unsaved edits to this chapter. Reload and discard your changes?"
+      : "You have unsaved edits to the current chapter. Discard your changes and switch chapters?";
+    if (typeof window !== "undefined" && typeof window.confirm === "function") {
+      return window.confirm(msg);
+    }
+    return true;
+  }
+
   async function loadChapterDetail(chapterIndex, syncUrl = true, opts = {}) {
-    if (!state.slug || chapterIndex === null || chapterIndex === undefined) return;
+    if (!state.slug || chapterIndex === null || chapterIndex === undefined) return false;
+    const targetIdx = Number(chapterIndex);
+    if (!opts?.skipDirtyCheck && state.dirty) {
+      if (!confirmDiscardUnsavedChanges(targetIdx)) {
+        const chapterSel = container.querySelector("#reader-chapter-select");
+        if (chapterSel && state.currentIndex !== null && state.currentIndex !== undefined) {
+          chapterSel.value = String(state.currentIndex);
+        }
+        return false;
+      }
+    }
     if (!opts?.keepTts) {
       tts.stopTts(true);
     }
@@ -688,9 +717,9 @@ export async function render(container, params = {}) {
 
     const reqSeq = ++state.chapterReqSeq;
     const activeSlug = state.slug;
-    const targetIdx = Number(chapterIndex);
     const cachedEntry = !opts?.forceReload ? chapterDetailCache.get(targetIdx) : null;
     state.currentIndex = targetIdx;
+    state.chapterLoadError = null;
     state.activeFnId = "";
     state.remoteChapterUpdate = null;
     state.appendedChapters = [];
@@ -718,6 +747,7 @@ export async function render(container, params = {}) {
     const listItem = state.chapters.find((c) => Number(c.index) === targetIdx) || null;
     if (cachedEntry) {
       state.loadingChapter = false;
+      state.chapterLoadError = null;
       state.currentChapter = { ...(listItem || {}), ...(cachedEntry.chapter || {}) };
       state.chapterVersion = Number(cachedEntry.version ?? 1);
       state.draftText = String(state.currentChapter?.translation || "");
@@ -728,7 +758,7 @@ export async function render(container, params = {}) {
         collab.connectCrdtWs();
       }
       scheduleNeighborPrefetch();
-      return;
+      return true;
     }
 
     state.loadingChapter = true;
@@ -736,7 +766,7 @@ export async function render(container, params = {}) {
 
     try {
       const detail = await apiGet(`/api/books/${encodeURIComponent(activeSlug)}/chapters/${targetIdx}`);
-      if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return;
+      if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return false;
       const chapterObj = detail?.chapter && typeof detail.chapter === "object" ? detail.chapter : detail;
       const version = Number(detail?.version ?? chapterObj?.version ?? 1);
       if (chapterObj) {
@@ -745,18 +775,22 @@ export async function render(container, params = {}) {
       state.currentChapter = { ...(listItem || {}), ...(chapterObj || {}) };
       state.chapterVersion = version;
       state.readingFromOffline = false;
+      state.chapterLoadError = null;
     } catch (err) {
-      if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return;
+      if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return false;
       const offlineCh = await getOfflineChapter(activeSlug, targetIdx).catch(() => null);
+      if (state.disposed || reqSeq !== state.chapterReqSeq || state.slug !== activeSlug) return false;
       if (offlineCh) {
         state.currentChapter = { ...(listItem || {}), ...offlineCh };
         state.chapterVersion = Number(offlineCh?.version ?? 1);
         state.readingFromOffline = true;
-      } else if (listItem) {
-        state.currentChapter = { ...listItem };
-        state.chapterVersion = Number(listItem?.version ?? 1);
+        state.chapterLoadError = null;
       } else {
-        showToast?.(`Failed to load chapter ${targetIdx}: ${err.message || err}`, "error");
+        const errMsg = String(err?.message || err || "Failed to load chapter.");
+        state.chapterLoadError = errMsg;
+        state.currentChapter = null;
+        state.readingFromOffline = false;
+        showToast?.(`Failed to load chapter ${targetIdx}: ${errMsg}`, "error");
       }
     } finally {
       if (!state.disposed && reqSeq === state.chapterReqSeq && state.slug === activeSlug) {
@@ -764,13 +798,16 @@ export async function render(container, params = {}) {
         state.draftText = String(state.currentChapter?.translation || "");
         state.dirty = false;
         renderUI();
-        restoreSavedScrollPosition(activeSlug, targetIdx);
-        if (state.viewMode === "edit") {
-          collab.connectCrdtWs();
+        if (!state.chapterLoadError && state.currentChapter) {
+          restoreSavedScrollPosition(activeSlug, targetIdx);
+          if (state.viewMode === "edit") {
+            collab.connectCrdtWs();
+          }
+          scheduleNeighborPrefetch();
         }
-        scheduleNeighborPrefetch();
       }
     }
+    return !state.chapterLoadError;
   }
 
   async function handleSaveEdit() {
@@ -2017,12 +2054,24 @@ export async function render(container, params = {}) {
 
   function renderMainStage(ch, footnotes, workingBody) {
     const stageStyle = `--reader-font-size: ${state.fontSize}px; --reader-font-family: ${getFontFamilyCss(state.fontFamily)}; --reader-line-height: ${state.lineHeight}; --reader-max-width: ${state.maxWidth}px;`;
+    const stageStyleAttr = escapeHtml(stageStyle);
 
     if (state.loadingChapter) {
-      return `<div class="reader-stage reader-theme-${state.theme}" style="${stageStyle}"><p>Loading chapter ${state.currentIndex}...</p></div>`;
+      return `<div class="reader-stage reader-theme-${state.theme}" style="${stageStyleAttr}"><p>Loading chapter ${escapeHtml(String(state.currentIndex ?? ""))}...</p></div>`;
+    }
+    if (state.chapterLoadError) {
+      return `
+        <div class="reader-stage reader-theme-${state.theme}" style="${stageStyleAttr}">
+          <div class="reader-empty" role="alert">
+            <h2 style="margin:0;">Failed to Load Chapter ${escapeHtml(String(state.currentIndex ?? ""))}</h2>
+            <p style="margin:0; color:var(--reader-muted);">${escapeHtml(state.chapterLoadError)}</p>
+            <button type="button" id="reader-retry-chapter-btn" class="reader-btn reader-btn-primary">Retry</button>
+          </div>
+        </div>
+      `;
     }
     if (!ch) {
-      return `<div class="reader-stage reader-theme-${state.theme}" style="${stageStyle}"><p>Select a chapter to begin reading.</p></div>`;
+      return `<div class="reader-stage reader-theme-${state.theme}" style="${stageStyleAttr}"><p>Select a chapter to begin reading.</p></div>`;
     }
 
     const { heading } = extractHeadingAndBody(ch);
@@ -2096,7 +2145,7 @@ export async function render(container, params = {}) {
       const nextContinuous = lastPos >= 0 && lastPos < state.chapters.length - 1 ? state.chapters[lastPos + 1] : null;
 
       return `
-        <div class="reader-stage reader-theme-${state.theme}"${rtlAttr} style="${stageStyle}">
+        <div class="reader-stage reader-theme-${state.theme}"${rtlAttr} style="${stageStyleAttr}">
           <div class="reader-progress-track" aria-hidden="true">
             <div class="reader-progress-fill" id="reader-progress-fill"></div>
           </div>
@@ -2134,7 +2183,7 @@ export async function render(container, params = {}) {
         bilingualHtml = decorateGlossaryTermsHtml(bilingualHtml, state.glossaryTerms);
       }
       return `
-        <div class="reader-stage reader-theme-${state.theme}" style="${stageStyle}">
+        <div class="reader-stage reader-theme-${state.theme}" style="${stageStyleAttr}">
           ${bilingualHtml}
           ${renderFootnotesSection(footnotes, state.activeFnId)}
         </div>
@@ -2145,7 +2194,7 @@ export async function render(container, params = {}) {
     const ratioColor = ratioClassColor(ratio, ch.hanzi_count);
 
     return `
-      <div class="reader-stage reader-theme-${state.theme}" style="${stageStyle}">
+      <div class="reader-stage reader-theme-${state.theme}" style="${stageStyleAttr}">
         <div class="reader-edit-grid">
           <div class="reader-edit-pane">
             <div style="display:flex; justify-content:space-between; align-items:center;">
@@ -2465,6 +2514,12 @@ export async function render(container, params = {}) {
       });
     });
 
+    container.querySelector("#reader-retry-chapter-btn")?.addEventListener("click", () => {
+      if (state.currentIndex !== null && state.currentIndex !== undefined) {
+        loadChapterDetail(state.currentIndex, false, { forceReload: true, skipDirtyCheck: true });
+      }
+    });
+
     container.querySelector("#reader-focus-btn")?.addEventListener("click", () => {
       state.focusMode = !state.focusMode;
       setStoredSetting(STORAGE_FOCUS_KEY, state.focusMode ? "1" : "0");
@@ -2618,24 +2673,16 @@ export async function render(container, params = {}) {
         state.readAlongAutoScroll = Boolean(e.target.checked);
       });
 
-      container.querySelectorAll(".reader-ral-seg").forEach((segEl) => {
-        const seekToSeg = () => {
-          const start = Number(segEl.getAttribute("data-ral-start") || 0);
-          const idx = Number(segEl.getAttribute("data-ral-idx") || -1);
-          ralAudio.currentTime = Math.max(0, start);
-          syncReadAlongHighlight(idx);
-          ralAudio.play().catch(() => {});
-        };
-        segEl.addEventListener("click", (e) => {
-          if (e.target.closest?.(".lore-term-chip")) return;
-          seekToSeg();
-        });
-        segEl.addEventListener("keydown", (e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            seekToSeg();
-          }
-        });
+      const stageEl = container.querySelector(".reader-stage");
+      stageEl?.addEventListener("click", (e) => {
+        if (e.target.closest?.(".lore-term-chip")) return;
+        const segEl = e.target.closest?.(".reader-ral-seg");
+        if (!segEl) return;
+        const start = Number(segEl.getAttribute("data-ral-start") || 0);
+        const idx = Number(segEl.getAttribute("data-ral-idx") || -1);
+        ralAudio.currentTime = Math.max(0, start);
+        syncReadAlongHighlight(idx);
+        ralAudio.play().catch(() => {});
       });
     }
 
@@ -2948,8 +2995,16 @@ export async function render(container, params = {}) {
     }
   }
 
+  function onBeforeUnload(e) {
+    if (state.dirty === true) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  }
+
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("scroll", updateReadProgressBar, { passive: true });
+  window.addEventListener("beforeunload", onBeforeUnload);
   document.addEventListener("selectionchange", selection.onDocSelectionChange);
   document.addEventListener("mousedown", selection.onDocMouseDown);
   document.addEventListener("click", onDocClickForDropdown);
@@ -3005,6 +3060,7 @@ export async function render(container, params = {}) {
     selection.dispose();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("scroll", updateReadProgressBar);
+    window.removeEventListener("beforeunload", onBeforeUnload);
     document.removeEventListener("selectionchange", selection.onDocSelectionChange);
     document.removeEventListener("mousedown", selection.onDocMouseDown);
     document.removeEventListener("click", onDocClickForDropdown);

@@ -44,6 +44,7 @@ jobs:
       - name: Check frontend JavaScript syntax
         run: |
           find web/js -name '*.js' -print0 | xargs -0 -n1 node --check
+          node --check web/sw.js
 
   ui-smoke:
     runs-on: ubuntu-latest

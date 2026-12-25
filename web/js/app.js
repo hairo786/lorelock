@@ -5,6 +5,7 @@
 import { apiGet, apiPost, showModal, closeModal, showToast, escapeHtml } from "./api.js";
 import { store } from "./state.js";
 import { initCommandPalette } from "./command_palette.js";
+import { clearAllOfflineBooks } from "./offline_store.js";
 
 const THEME_KEY = "lorelock.theme";
 const SIDEBAR_KEY = "lorelock.sidebarCollapsed";
@@ -742,10 +743,8 @@ function schedulePolling() {
 
   pollTimer = window.setTimeout(async () => {
     try {
-      if (activeCount > 0) {
+      if (!document.hidden && navigator.onLine) {
         await Promise.allSettled([store.refreshJobs(), store.refreshHealth()]);
-      } else {
-        await Promise.allSettled([store.refreshHealth(), store.refreshJobs()]);
       }
     } finally {
       schedulePolling();
@@ -800,6 +799,27 @@ async function bootstrap() {
       } catch {
         // ignore
       }
+      if (typeof window !== "undefined" && "caches" in window && window.caches) {
+        try {
+          const cacheKeys = await window.caches.keys();
+          await Promise.all(
+            cacheKeys
+              .filter((key) => String(key).startsWith("lorelock-api-"))
+              .map((key) => window.caches.delete(key))
+          );
+        } catch {
+          // ignore cache cleanup errors
+        }
+      }
+      try {
+        await clearAllOfflineBooks();
+      } catch {
+        // ignore offline IndexedDB cleanup errors
+      }
+      previousJobStatusMap.clear();
+      hasInitializedJobTracker = false;
+      store.setState({ dashboard: null, jobs: [] });
+      store.setSelectedSlug("");
       const next = { ...currentAuthState, authenticated: false, user: null };
       updateAuthChrome(next);
       showToast("Signed out.", "info");

@@ -34,12 +34,44 @@ try:
 except ImportError:
     from src import pronunciation
 
+try:
+    import secret_store
+except ImportError:
+    from src import secret_store
+
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 VALID_FORMATS = ("m4b", "mp3_zip", "both")
 LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
 _PIPER_VOICE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _PITCH_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:Hz|%|st)$", re.IGNORECASE)
 _SAPI_PITCH_KEYWORDS = frozenset({"x-low", "low", "medium", "high", "x-high", "default"})
+_SAPI_XML_LANG_MAP: dict[str, str] = {
+    "en": "en-US",
+    "zh": "zh-CN",
+    "ja": "ja-JP",
+    "ko": "ko-KR",
+    "es": "es-ES",
+    "fr": "fr-FR",
+    "de": "de-DE",
+    "pt": "pt-BR",
+    "it": "it-IT",
+    "ru": "ru-RU",
+    "ar": "ar-SA",
+}
+_KOKORO_LANG_MAP: dict[str, str] = {
+    "en": "en-us",
+    "zh": "cmn",
+    "ja": "ja",
+    "ko": "ko",
+    "es": "es",
+    "fr": "fr-fr",
+    "de": "de",
+    "pt": "pt-br",
+    "it": "it",
+    "ru": "ru",
+    "ar": "ar",
+}
+_BCP47_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,4})*$")
 
 _COVER_EXTENSIONS = (".png", ".jpg", ".jpeg")
 _HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
@@ -437,6 +469,36 @@ def _is_default_pitch(pitch: str) -> bool:
     return low in ("", "default", "+0hz", "-0hz", "0hz", "+0%", "-0%", "0%", "+0st", "-0st", "0st")
 
 
+def _resolve_sapi_xml_lang(target_lang: str | None) -> str:
+    """Map target language code to a valid Windows SAPI SSML `xml:lang` locale."""
+    raw = str(target_lang or "").strip().lower().replace("_", "-")
+    if not raw:
+        return "en-US"
+    parts = [p for p in raw.split("-") if p]
+    if len(parts) >= 2 and _BCP47_RE.fullmatch(raw):
+        return f"{parts[0]}-{parts[1].upper()}"
+    primary = parts[0] if parts else "en"
+    if primary in _SAPI_XML_LANG_MAP:
+        return _SAPI_XML_LANG_MAP[primary]
+    return raw if _BCP47_RE.fullmatch(raw) else "en-US"
+
+
+def _resolve_kokoro_lang(target_lang: str | None) -> str:
+    """Map target language code to a Kokoro / espeak language identifier."""
+    raw = str(target_lang or "").strip().lower().replace("_", "-")
+    if not raw:
+        return "en-us"
+    parts = [p for p in raw.split("-") if p]
+    primary = parts[0] if parts else "en"
+    if primary == "zh":
+        return _KOKORO_LANG_MAP["zh"]
+    if len(parts) >= 2 and _BCP47_RE.fullmatch(raw):
+        return raw
+    if primary in _KOKORO_LANG_MAP:
+        return _KOKORO_LANG_MAP[primary]
+    return raw if _BCP47_RE.fullmatch(raw) else "en-us"
+
+
 def _find_binary(name: str, env_override: str) -> str | None:
     """Locate an executable on PATH, env override, or common Windows install paths."""
     override = os.getenv(env_override, "").strip()
@@ -449,7 +511,10 @@ def _find_binary(name: str, env_override: str) -> str | None:
 
     exe_name = f"{name}.exe" if sys.platform == "win32" else name
     repo_root = Path(__file__).resolve().parent.parent
+    data_dir = app_paths.get_data_dir()
     candidates: list[Path] = [
+        data_dir / "tools" / exe_name,
+        data_dir / "tools" / "ffmpeg" / "bin" / exe_name,
         repo_root / "tools" / exe_name,
         repo_root / "tools" / "ffmpeg" / "bin" / exe_name,
     ]
@@ -533,7 +598,7 @@ def list_backends() -> dict[str, Any]:
     gemini_installed = importlib.util.find_spec("google.genai") is not None
     requests_installed = importlib.util.find_spec("requests") is not None
     piper_installed = bool(_find_binary("piper", "PIPER_PATH")) or (
-        importlib.util.find_spec("piper") is not None
+        not app_paths.is_frozen() and importlib.util.find_spec("piper") is not None
     )
     piper_model_path = os.getenv("PIPER_MODEL_PATH", "").strip()
     piper_model_exists = bool(piper_model_path) and Path(piper_model_path).exists()
@@ -1346,6 +1411,7 @@ def synthesize_chapter_mp3(
     pronunciation_entries: list[dict[str, Any]] | None = None,
     book_dir: Path | None = None,
     use_ssml: bool = False,
+    target_lang: str | None = None,
 ) -> Path:
     """Synthesize spoken `text` into an MP3 file at `out_mp3` using the chosen backend."""
     resolved_voice = _resolve_backend_voice(backend, voice)
@@ -1521,6 +1587,7 @@ def synthesize_chapter_mp3(
                 env["LORELOCK_SAPI_PITCH"] = (
                     "" if _is_default_pitch(resolved_pitch) else resolved_pitch
                 )
+                env["LORELOCK_SAPI_LANG"] = _resolve_sapi_xml_lang(target_lang)
 
                 ps_script = (
                     "Add-Type -AssemblyName System.Speech; "
@@ -1532,7 +1599,8 @@ def synthesize_chapter_mp3(
                     "if ($env:LORELOCK_SAPI_PITCH) { "
                     "  $esc = [System.Security.SecurityElement]::Escape($txt); "
                     "  $p = [System.Security.SecurityElement]::Escape($env:LORELOCK_SAPI_PITCH); "
-                    "  $ssml = \"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><prosody pitch='$p'>$esc</prosody></speak>\"; "
+                    "  $lang = [System.Security.SecurityElement]::Escape($env:LORELOCK_SAPI_LANG); "
+                    "  $ssml = \"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='$lang'><prosody pitch='$p'>$esc</prosody></speak>\"; "
                     "  try { $synth.SpeakSsml($ssml) } catch { $synth.Speak($txt) } "
                     "} else { $synth.Speak($txt) }; "
                     "$synth.Dispose()"
@@ -1561,11 +1629,18 @@ def synthesize_chapter_mp3(
                 if not find_ffmpeg():
                     raise RuntimeError("ffmpeg is required for the 'piper' TTS backend.")
                 piper_bin = _find_binary("piper", "PIPER_PATH")
-                piper_mod = importlib.util.find_spec("piper") is not None
-                if not piper_bin and not piper_mod:
-                    raise RuntimeError(
-                        "piper CLI or python 'piper' package is required for the 'piper' backend."
-                    )
+                if not piper_bin:
+                    if app_paths.is_frozen():
+                        raise RuntimeError(
+                            "The standalone 'piper' executable was not found. In the desktop app, "
+                            "place 'piper.exe' on PATH, copy it into "
+                            f"'{app_paths.get_data_dir() / 'tools'}', or set the PIPER_PATH environment variable."
+                        )
+                    piper_mod = importlib.util.find_spec("piper") is not None
+                    if not piper_mod:
+                        raise RuntimeError(
+                            "piper CLI or python 'piper' package is required for the 'piper' backend."
+                        )
                 raw_model_path = (model or "").strip() or os.getenv("PIPER_MODEL_PATH", "").strip()
                 if not raw_model_path:
                     raise RuntimeError(
@@ -1672,10 +1747,11 @@ def synthesize_chapter_mp3(
                             "KOKORO_MODEL_PATH and KOKORO_VOICES_PATH (or KOKORO_BASE_URL) are required for 'kokoro'."
                         )
                     kokoro = Kokoro(kokoro_model, kokoro_voices)
+                    kokoro_lang = _resolve_kokoro_lang(target_lang)
                     chunk_files = []
                     for idx, chunk in enumerate(chunks):
                         samples, sample_rate = kokoro.create(
-                            chunk, voice=resolved_voice, speed=speed, lang="en-us"
+                            chunk, voice=resolved_voice, speed=speed, lang=kokoro_lang
                         )
                         pcm_bytes = b"".join(
                             struct.pack("<h", max(-32768, min(32767, int(float(s) * 32767.0))))
@@ -2155,7 +2231,11 @@ def _load_book_metadata(root_dir: Path, work_book_dir: Path, slug: str, translat
         try:
             fs_data = json.loads(factory_state_path.read_text(encoding="utf-8"))
             if isinstance(fs_data, dict) and isinstance(fs_data.get("books"), dict):
-                _merge(fs_data["books"].get(slug))
+                entry = fs_data["books"].get(slug)
+                if isinstance(entry, dict):
+                    _merge(entry)
+                    if isinstance(entry.get("meta"), dict):
+                        _merge(entry["meta"])
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -2235,9 +2315,13 @@ def build_chapter_timing_manifest(
     total_duration_sec: float,
     *,
     segments: list[dict[str, Any]] | None = None,
+    intro_offset_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Build per-sentence and per-paragraph timestamps (`s1`, `s2`, ...) matching chapter audio."""
     total_dur = max(0.0, float(total_duration_sec or 0.0))
+    intro_offset = max(0.0, float(intro_offset_sec or 0.0))
+    if total_dur > 0.0:
+        intro_offset = min(intro_offset, total_dur)
 
     def _char_weight(sentence: str) -> int:
         return max(1, len(re.sub(r"\s+", "", sentence)))
@@ -2276,13 +2360,14 @@ def build_chapter_timing_manifest(
     seg_raw_total = sum(s["duration_sec"] for s in usable_segments)
     if usable_segments and seg_raw_total > 0.0:
         timing_mode = "segments"
-        resolved_total = total_dur if total_dur > 0.0 else seg_raw_total
-        scale = resolved_total / seg_raw_total
+        resolved_total = total_dur if total_dur > 0.0 else (seg_raw_total + intro_offset)
+        speech_dur = max(0.0, resolved_total - intro_offset)
+        scale = speech_dur / seg_raw_total
         total_rounded = round(resolved_total, 3)
 
         sent_counter = 0
-        cursor_exact = 0.0
-        prev_end = 0.0
+        cursor_exact = intro_offset
+        prev_end = round(intro_offset, 3)
         for p_idx, seg in enumerate(usable_segments, start=1):
             p_id = f"p{p_idx}"
             seg_dur = seg["duration_sec"] * scale
@@ -2314,6 +2399,7 @@ def build_chapter_timing_manifest(
     else:
         resolved_total = total_dur
         total_rounded = round(resolved_total, 3)
+        speech_dur = max(0.0, resolved_total - intro_offset)
         normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
         raw_paragraphs = [
             p.strip() for p in re.split(r"\n\s*\n+", normalized) if p.strip()
@@ -2327,10 +2413,10 @@ def build_chapter_timing_manifest(
         if flat_items:
             weights = [_char_weight(s) for _, s in flat_items]
             w_sum = sum(weights) or 1
-            cursor_exact = 0.0
-            prev_end = 0.0
+            cursor_exact = intro_offset
+            prev_end = round(intro_offset, 3)
             for s_idx, ((p_id, s_text), w) in enumerate(zip(flat_items, weights), start=1):
-                s_dur = resolved_total * (w / w_sum)
+                s_dur = speech_dur * (w / w_sum)
                 cursor_exact += s_dur
                 if s_idx == len(flat_items):
                     end_val = total_rounded
@@ -2480,6 +2566,7 @@ def _synthesize_multivoice_chapter(
     bitrate: str = "128k",
     loudnorm: bool = True,
     pronunciation_entries: list[dict[str, Any]] | None = None,
+    target_lang: str | None = None,
 ) -> list[dict[str, Any]]:
     """Split chapter into attributed speaker segments, cache each segment, and master-concat."""
     import audiobook_cast
@@ -2531,6 +2618,7 @@ def _synthesize_multivoice_chapter(
 
     accepts_pitch = _callable_accepts_kwarg(synthesize_chapter_mp3, "pitch")
     accepts_instructions = _callable_accepts_kwarg(synthesize_chapter_mp3, "instructions")
+    accepts_target_lang = _callable_accepts_kwarg(synthesize_chapter_mp3, "target_lang")
 
     try:
         segment_files: list[Path] = []
@@ -2590,6 +2678,8 @@ def _synthesize_multivoice_chapter(
                     synth_kwargs["pitch"] = seg_pitch
                 if seg_instructions and accepts_instructions:
                     synth_kwargs["instructions"] = seg_instructions
+                if target_lang and accepts_target_lang:
+                    synth_kwargs["target_lang"] = target_lang
                 synthesize_chapter_mp3(tts_seg_text, seg_path, **synth_kwargs)
             segment_files.append(seg_path)
             seg_dur_ms = probe_duration_ms(seg_path)
@@ -2655,6 +2745,7 @@ def export_audiobook(
     loudnorm: bool = True,
     pronunciation_entries: list[dict[str, Any]] | None = None,
     instructions: str | None = None,
+    target_lang: str | None = None,
 ) -> dict[str, Any]:
     """Export translated chapters for `slug` to cached MP3s, MP3 ZIP, and/or chaptered M4B."""
     valid_slug = _validate_slug(slug)
@@ -2685,6 +2776,13 @@ def export_audiobook(
 
     book_meta = _load_book_metadata(root_path, work_book_dir, valid_slug, translated_raw)
     cover_path = _find_cover_path(work_book_dir)
+    resolved_target_lang: str | None = (target_lang or "").strip() or None
+    if resolved_target_lang is None and isinstance(translated_raw, dict):
+        tr_meta = translated_raw.get("metadata")
+        if isinstance(tr_meta, dict):
+            cand_lang = str(tr_meta.get("target_lang") or "").strip()
+            if cand_lang:
+                resolved_target_lang = cand_lang
 
     active_pronunciation_entries: list[dict[str, Any]] = []
     if pronunciation_entries is not None:
@@ -2713,7 +2811,10 @@ def export_audiobook(
             )
         else:
             active_cast = audiobook_cast.build_default_voice_cast(
-                story_bible, backend=backend, narrator_voice=resolved_voice
+                story_bible,
+                backend=backend,
+                target_lang=resolved_target_lang or "en",
+                narrator_voice=resolved_voice,
             )
 
     ambient_path = Path(ambient_audio) if ambient_audio is not None else None
@@ -2762,6 +2863,7 @@ def export_audiobook(
     chapter_records: list[dict[str, Any]] = []
     total_selected = len(selected)
     accepts_instructions = _callable_accepts_kwarg(synthesize_chapter_mp3, "instructions")
+    accepts_target_lang = _callable_accepts_kwarg(synthesize_chapter_mp3, "target_lang")
 
     print(
         f"[audiobook] Exporting '{book_meta['title']}' ({valid_slug}) "
@@ -2781,7 +2883,7 @@ def export_audiobook(
             rate,
             spoken_text,
             model=str(resolved_model_name or ""),
-            bitrate=bitrate,
+            bitrate="128k",
             ambient_mtime_ns=ambient_mtime_ns,
             pronunciation_hash=lexicon_hash or None,
             extra=mix_extra,
@@ -2811,6 +2913,7 @@ def export_audiobook(
                     ch_idx,
                     spoken_text,
                     duration_ms / 1000.0,
+                    intro_offset_sec=0.35 if intro_chime else 0.0,
                 )
                 _atomic_write_json(timing_path, timing_manifest)
             print(
@@ -2846,6 +2949,7 @@ def export_audiobook(
                     bitrate="128k",
                     loudnorm=loudnorm,
                     pronunciation_entries=active_pronunciation_entries or None,
+                    target_lang=resolved_target_lang,
                 )
             else:
                 tts_text = (
@@ -2865,6 +2969,8 @@ def export_audiobook(
                 }
                 if resolved_instructions and accepts_instructions:
                     synth_kwargs["instructions"] = resolved_instructions
+                if resolved_target_lang and accepts_target_lang:
+                    synth_kwargs["target_lang"] = resolved_target_lang
                 synthesize_chapter_mp3(tts_text, out_mp3, **synth_kwargs)
             if has_mix:
                 import audiobook_cast
@@ -2882,6 +2988,7 @@ def export_audiobook(
                 spoken_text,
                 duration_ms / 1000.0,
                 segments=seg_timings,
+                intro_offset_sec=0.35 if intro_chime else 0.0,
             )
             _atomic_write_json(timing_path, timing_manifest)
             synthesized_count += 1
@@ -3183,6 +3290,10 @@ def main(argv: list[str] | None = None) -> int:
         from dotenv import load_dotenv
 
         load_dotenv(dotenv_path=Path(args.root) / ".env", override=False)
+    except Exception:
+        pass
+    try:
+        secret_store.load_secrets_into_env(app_paths.get_data_dir(), override=False)
     except Exception:
         pass
 

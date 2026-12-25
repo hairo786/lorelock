@@ -6,6 +6,7 @@ import html
 import json
 import os
 import re
+import struct
 import threading
 import uuid
 import xml.etree.ElementTree as ET
@@ -509,7 +510,7 @@ def _render_chapter_xhtml(
     <link rel="stylesheet" type="text/css" href="../styles/book.css" />
   </head>
   <body{dir_attr}>
-    <h1 class="chapter-title">{escaped_heading}</h1>
+    <h1 id="h1" class="chapter-title">{escaped_heading}</h1>
 {body_html}
   </body>
 </html>
@@ -550,8 +551,6 @@ def _align_sentence_clips(
                 start_v = max(prev_end, float(t_item.get("start_sec", prev_end)))
             except (TypeError, ValueError):
                 start_v = prev_end
-            if idx == 0:
-                start_v = 0.0
             try:
                 end_v = max(start_v, float(t_item.get("end_sec", start_v)))
             except (TypeError, ValueError):
@@ -572,9 +571,28 @@ def _align_sentence_clips(
 
     if len(raw_t_sents) == m_count + 1:
         # Common case: timings included the spoken chapter title as entry 0, followed by exact body sentences.
-        prev_end = 0.0
+        heading_item = raw_t_sents[0]
+        try:
+            h_start = max(0.0, float(heading_item.get("start_sec", 0.0)))
+        except (TypeError, ValueError):
+            h_start = 0.0
+        try:
+            h_end = max(h_start, float(heading_item.get("end_sec", h_start)))
+        except (TypeError, ValueError):
+            h_end = h_start
+        clips.append(
+            {
+                "span_id": "h1",
+                "start_sec": round(h_start, 3),
+                "end_sec": round(h_end, 3),
+            }
+        )
+        prev_end = round(h_end, 3)
         for idx, (meta, t_item) in enumerate(zip(sentences_meta, raw_t_sents[1:])):
-            start_v = 0.0 if idx == 0 else prev_end
+            try:
+                start_v = max(prev_end, float(t_item.get("start_sec", prev_end)))
+            except (TypeError, ValueError):
+                start_v = prev_end
             try:
                 end_v = max(start_v, float(t_item.get("end_sec", start_v)))
             except (TypeError, ValueError):
@@ -661,11 +679,71 @@ def _build_container_xml() -> str:
 """
 
 
-def _build_cover_xhtml(title: str, cover_href: str, *, target_lang: str = "en") -> str:
+def _parse_image_dimensions(
+    image_bytes: bytes | None,
+    default: tuple[int, int] = (1200, 1800),
+) -> tuple[int, int]:
+    """Parse `(width, height)` from PNG or JPEG header bytes using stdlib `struct`."""
+    if not image_bytes:
+        return default
+    if (
+        len(image_bytes) >= 24
+        and image_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+        and image_bytes[12:16] == b"IHDR"
+    ):
+        w, h = struct.unpack(">II", image_bytes[16:24])
+        if w > 0 and h > 0:
+            return int(w), int(h)
+        return default
+    if len(image_bytes) >= 4 and image_bytes[:2] == b"\xff\xd8":
+        pos = 2
+        n = len(image_bytes)
+        sof_markers = {
+            0xC0, 0xC1, 0xC2, 0xC3,
+            0xC5, 0xC6, 0xC7,
+            0xC9, 0xCA, 0xCB,
+            0xCD, 0xCE, 0xCF,
+        }
+        while pos < n:
+            if image_bytes[pos] != 0xFF:
+                pos += 1
+                continue
+            while pos < n and image_bytes[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = image_bytes[pos]
+            pos += 1
+            if marker in (0xD9, 0xDA):
+                break
+            if marker == 0x01 or (0xD0 <= marker <= 0xD8):
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", image_bytes[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > n:
+                break
+            if marker in sof_markers and seg_len >= 7:
+                h, w = struct.unpack(">HH", image_bytes[pos + 3 : pos + 7])
+                if w > 0 and h > 0:
+                    return int(w), int(h)
+                break
+            pos += seg_len
+    return default
+
+
+def _build_cover_xhtml(
+    title: str,
+    cover_href: str,
+    *,
+    target_lang: str = "en",
+    cover_bytes: bytes | None = None,
+) -> str:
     """Build OEBPS/cover.xhtml using full-bleed SVG cover wrapper."""
     esc_lang = html.escape(lang_profiles.normalize_target_lang(target_lang), quote=True)
     esc_title = html.escape(strip_xml_control_chars(title), quote=False)
     esc_href = html.escape(strip_xml_control_chars(cover_href), quote=True)
+    w, h = _parse_image_dimensions(cover_bytes)
     return f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{esc_lang}" lang="{esc_lang}">
@@ -679,8 +757,8 @@ def _build_cover_xhtml(title: str, cover_href: str, *, target_lang: str = "en") 
     </style>
   </head>
   <body epub:type="cover">
-    <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="100%" height="100%" viewBox="0 0 1200 1800" preserveAspectRatio="xMidYMid meet">
-      <image width="1200" height="1800" href="{esc_href}" />
+    <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="100%" height="100%" viewBox="0 0 {w} {h}" preserveAspectRatio="xMidYMid meet">
+      <image width="{w}" height="{h}" preserveAspectRatio="xMidYMid meet" href="{esc_href}" />
     </svg>
   </body>
 </html>
@@ -1004,7 +1082,10 @@ def export_read_along_epub(
             if cover_href and cover_bytes is not None:
                 zf.writestr(f"OEBPS/{cover_href}", cover_bytes)
                 cover_xhtml = _build_cover_xhtml(
-                    resolved_title, cover_href, target_lang=resolved_target
+                    resolved_title,
+                    cover_href,
+                    target_lang=resolved_target,
+                    cover_bytes=cover_bytes,
                 )
                 xml_docs_to_validate.append(("OEBPS/cover.xhtml", cover_xhtml))
                 zf.writestr("OEBPS/cover.xhtml", cover_xhtml.encode("utf-8"))

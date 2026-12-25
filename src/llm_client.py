@@ -70,6 +70,7 @@ OPENAI_PRICING: dict[str, dict[str, float]] = {
 OPENROUTER_DEFAULT_INPUT_COST_PER_M = 0.75
 OPENROUTER_DEFAULT_OUTPUT_COST_PER_M = 3.75
 OPENROUTER_CACHED_INPUT_MULTIPLIER = 0.10
+OPENROUTER_CACHE_WRITE_MULTIPLIER = 1.25
 OPENROUTER_HEADERS: dict[str, str] = {
     "HTTP-Referer": "https://github.com/hairo786/lorelock",
     "X-Title": "LoreLock Studio",
@@ -101,6 +102,8 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
         "batch_output": 0.25,
         "cache_write": 0.125,
         "batch_cache_write": 0.0625,
+        "cache_write_1h": 0.20,
+        "batch_cache_write_1h": 0.10,
         "cache_read": 0.01,
         "batch_cache_read": 0.005,
     },
@@ -111,6 +114,8 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
         "batch_output": 5.00,
         "cache_write": 2.50,
         "batch_cache_write": 1.25,
+        "cache_write_1h": 4.00,
+        "batch_cache_write_1h": 2.00,
         "cache_read": 0.10,
         "batch_cache_read": 0.05,
     },
@@ -121,6 +126,8 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
         "batch_output": 5.00,
         "cache_write": 2.50,
         "batch_cache_write": 1.25,
+        "cache_write_1h": 4.00,
+        "batch_cache_write_1h": 2.00,
         "cache_read": 0.10,
         "batch_cache_read": 0.05,
     },
@@ -131,6 +138,8 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
         "batch_output": 10.00,
         "cache_write": 5.00,
         "batch_cache_write": 2.50,
+        "cache_write_1h": 8.00,
+        "batch_cache_write_1h": 4.00,
         "cache_read": 0.20,
         "batch_cache_read": 0.10,
     },
@@ -141,6 +150,8 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
         "batch_output": 10.00,
         "cache_write": 5.00,
         "batch_cache_write": 2.50,
+        "cache_write_1h": 8.00,
+        "batch_cache_write_1h": 4.00,
         "cache_read": 0.20,
         "batch_cache_read": 0.10,
     },
@@ -298,7 +309,11 @@ def get_gemini_pricing(
     return GEMINI_3_8_FLASH_INPUT_COST_PER_M, GEMINI_3_8_FLASH_OUTPUT_COST_PER_M
 
 
-def get_openrouter_pricing(model: str | None) -> tuple[float, float]:
+def get_openrouter_pricing(
+    model: str | None,
+    *,
+    as_of: datetime | None = None,
+) -> tuple[float, float]:
     """Return (input_per_1m, output_per_1m) USD pricing for an OpenRouter model."""
     lower = (model or "").strip().lower()
     if not lower:
@@ -316,13 +331,9 @@ def get_openrouter_pricing(model: str | None) -> tuple[float, float]:
             return 4.00, 20.00
         return 15.00, 75.00
     if "gemini" in lower:
-        if "flash-lite" in lower or "flash_lite" in lower or "lite" in lower:
-            return GEMINI_3_8_FLASH_LITE_INPUT_COST_PER_M, GEMINI_3_8_FLASH_LITE_OUTPUT_COST_PER_M
-        if "pro" in lower:
-            return 1.25, 10.00
-        if "2.5" in lower:
-            return 0.30, 1.20
-        return 0.75, 3.75
+        if as_of is not None:
+            return get_gemini_pricing(lower, as_of=as_of)
+        return get_gemini_pricing(lower)
     if "deepseek" in lower:
         if "v4-pro" in lower or "v4.pro" in lower or "v4_pro" in lower or ("v4" in lower and "pro" in lower):
             return 0.66, 1.98
@@ -337,7 +348,13 @@ def get_openrouter_pricing(model: str | None) -> tuple[float, float]:
         if "mini" in lower:
             return 0.25, 2.00
         return 1.25, 10.00
-    if "gpt-4o" in lower:
+    if "gpt-4.1" in lower or "gpt4.1" in lower:
+        if "nano" in lower:
+            return 0.10, 0.40
+        if "mini" in lower:
+            return 0.40, 1.60
+        return 2.00, 8.00
+    if "gpt-4o" in lower or "gpt4o" in lower:
         if "mini" in lower:
             return 0.15, 0.60
         return 2.50, 10.00
@@ -395,10 +412,24 @@ def estimate_openrouter_cost(model: str | None, usage: dict[str, int]) -> float:
         in_tok,
         max(0, int(u.get("cached_input", u.get("cached_tokens", 0)) or 0)),
     )
-    uncached_tok = max(0, in_tok - cached_tok)
+    cache_write_tok = min(
+        max(0, in_tok - cached_tok),
+        max(
+            0,
+            int(
+                u.get(
+                    "cache_write_input",
+                    u.get("cache_write_tokens", u.get("cache_creation_input_tokens", 0)),
+                )
+                or 0
+            ),
+        ),
+    )
+    uncached_tok = max(0, in_tok - cached_tok - cache_write_tok)
     out_tok = max(0, int(u.get("output", u.get("output_tokens", 0)) or 0))
     return (
         (uncached_tok / 1_000_000.0) * in_rate
+        + (cache_write_tok / 1_000_000.0) * (in_rate * OPENROUTER_CACHE_WRITE_MULTIPLIER)
         + (cached_tok / 1_000_000.0) * (in_rate * OPENROUTER_CACHED_INPUT_MULTIPLIER)
         + (out_tok / 1_000_000.0) * out_rate
     )
@@ -935,7 +966,9 @@ def call_openai_prose(
         provider, model, system_instruction, cached_context=cached_context
     )
 
-    def _build_req(deepseek_think_mode: str) -> dict[str, Any]:
+    def _build_req(
+        deepseek_think_mode: str, *, omit_temperature: bool = False
+    ) -> dict[str, Any]:
         req: dict[str, Any] = {
             "model": model,
             "messages": [
@@ -943,7 +976,7 @@ def call_openai_prose(
                 {"role": "user", "content": prompt},
             ],
         }
-        if temperature is not None:
+        if temperature is not None and not omit_temperature:
             req["temperature"] = temperature
         if provider == "local":
             req["extra_body"] = {
@@ -973,9 +1006,24 @@ def call_openai_prose(
                 if mode_idx == len(ds_order) - 1 or not _is_bad_request_error(exc):
                     raise
     else:
-        resp = _create_chat_completion_with_backoff(
-            client, _rate_limit_provider=provider, **_build_req("none")
-        )
+        try:
+            resp = _create_chat_completion_with_backoff(
+                client, _rate_limit_provider=provider, **_build_req("none")
+            )
+        except Exception as exc:
+            if (
+                provider == "openai"
+                and temperature is not None
+                and _is_bad_request_error(exc)
+                and "temperature" in _collect_error_text(exc).lower()
+            ):
+                resp = _create_chat_completion_with_backoff(
+                    client,
+                    _rate_limit_provider=provider,
+                    **_build_req("none", omit_temperature=True),
+                )
+            else:
+                raise
 
     text = strip_thinking_and_fences(_extract_choice_text(resp))
     if not text:
@@ -1066,6 +1114,62 @@ def get_anthropic_pricing(model: str | None) -> dict[str, float]:
     if "5-6" in lower or "5.6" in lower:
         return ANTHROPIC_PRICING["claude-sonnet-5-6"]
     return ANTHROPIC_PRICING["claude-sonnet-5-5"]
+
+
+def estimate_anthropic_cost(
+    model: str | None,
+    usage: dict[str, int],
+    *,
+    batch: bool = False,
+    cache_ttl: str = "5m",
+) -> float:
+    """Estimate USD cost for an Anthropic API call with 5m/1h cache write pricing."""
+    rates = get_anthropic_pricing(model)
+    u = usage or {}
+    in_tok = max(0, int(u.get("input", u.get("input_tokens", 0)) or 0))
+    cached_tok = min(
+        in_tok,
+        max(0, int(u.get("cached_input", u.get("cache_read_input_tokens", 0)) or 0)),
+    )
+    write_tok = min(
+        max(0, in_tok - cached_tok),
+        max(
+            0,
+            int(
+                u.get("cache_write_input", u.get("cache_creation_input_tokens", 0))
+                or 0
+            ),
+        ),
+    )
+    uncached_tok = max(0, in_tok - cached_tok - write_tok)
+    out_tok = max(0, int(u.get("output", u.get("output_tokens", 0)) or 0))
+
+    is_1h = str(cache_ttl or "5m").strip().lower() == "1h"
+    if batch:
+        in_rate = rates["batch_input"]
+        out_rate = rates["batch_output"]
+        read_rate = rates["batch_cache_read"]
+        write_rate = (
+            rates.get("batch_cache_write_1h", rates["input"])
+            if is_1h
+            else rates["batch_cache_write"]
+        )
+    else:
+        in_rate = rates["input"]
+        out_rate = rates["output"]
+        read_rate = rates["cache_read"]
+        write_rate = (
+            rates.get("cache_write_1h", rates["input"] * 2.0)
+            if is_1h
+            else rates["cache_write"]
+        )
+
+    return (
+        (uncached_tok / 1_000_000.0) * in_rate
+        + (write_tok / 1_000_000.0) * write_rate
+        + (cached_tok / 1_000_000.0) * read_rate
+        + (out_tok / 1_000_000.0) * out_rate
+    )
 
 
 def get_anthropic_client(

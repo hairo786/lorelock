@@ -177,6 +177,130 @@ def delete_series(work_dir: Path | str, series_id: str) -> dict[str, str]:
     return {"deleted": validate_series_id(series_id)}
 
 
+def _tier_order(tier: dict[str, Any]) -> int:
+    try:
+        return int(tier.get("order", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _merge_hierarchies(
+    existing_hierarchies: list[Any],
+    incoming_hierarchies: list[Any],
+    *,
+    overwrite: bool = False,
+) -> list[dict[str, Any]]:
+    """Merge hierarchy ladders by name, merging missing tiers by `zh` and re-sorting by `order`."""
+    hier_by_name: dict[str, dict[str, Any]] = {}
+    for raw_h in existing_hierarchies or []:
+        if not isinstance(raw_h, dict):
+            continue
+        hname = str(raw_h.get("name") or "").strip()
+        if not hname:
+            continue
+        key = hname.lower()
+        tiers = [dict(t) for t in (raw_h.get("tiers") or []) if isinstance(t, dict)]
+        tiers.sort(key=_tier_order)
+        if key not in hier_by_name:
+            copy_h = dict(raw_h)
+            copy_h["name"] = hname
+            copy_h["tiers"] = tiers
+            hier_by_name[key] = copy_h
+        else:
+            target = hier_by_name[key]
+            existing_tiers = list(target.get("tiers") or [])
+            seen_zh = {
+                str(t.get("zh") or "").strip()
+                for t in existing_tiers
+                if str(t.get("zh") or "").strip()
+            }
+            for t in tiers:
+                t_zh = str(t.get("zh") or "").strip()
+                if t_zh and t_zh not in seen_zh:
+                    existing_tiers.append(t)
+                    seen_zh.add(t_zh)
+            existing_tiers.sort(key=_tier_order)
+            target["tiers"] = existing_tiers
+
+    for raw_h in incoming_hierarchies or []:
+        if not isinstance(raw_h, dict):
+            continue
+        hname = str(raw_h.get("name") or "").strip()
+        if not hname:
+            continue
+        key = hname.lower()
+        incoming_tiers = [dict(t) for t in (raw_h.get("tiers") or []) if isinstance(t, dict)]
+        if key not in hier_by_name:
+            deduped: list[dict[str, Any]] = []
+            seen_zh: set[str] = set()
+            for t in incoming_tiers:
+                t_zh = str(t.get("zh") or "").strip()
+                if t_zh and t_zh in seen_zh:
+                    continue
+                if t_zh:
+                    seen_zh.add(t_zh)
+                deduped.append(t)
+            deduped.sort(key=_tier_order)
+            copy_h = dict(raw_h)
+            copy_h["name"] = hname
+            copy_h["tiers"] = deduped
+            hier_by_name[key] = copy_h
+        else:
+            target = hier_by_name[key]
+            existing_tiers = [dict(t) for t in (target.get("tiers") or []) if isinstance(t, dict)]
+            tier_idx_by_zh: dict[str, int] = {
+                str(t.get("zh") or "").strip(): idx
+                for idx, t in enumerate(existing_tiers)
+                if str(t.get("zh") or "").strip()
+            }
+            for t in incoming_tiers:
+                t_zh = str(t.get("zh") or "").strip()
+                if not t_zh:
+                    continue
+                if t_zh not in tier_idx_by_zh:
+                    tier_idx_by_zh[t_zh] = len(existing_tiers)
+                    existing_tiers.append(t)
+                elif overwrite:
+                    existing_tiers[tier_idx_by_zh[t_zh]] = t
+            existing_tiers.sort(key=_tier_order)
+            target["tiers"] = existing_tiers
+
+    return list(hier_by_name.values())
+
+
+def _merge_relationships(
+    existing_rels: list[Any],
+    incoming_rels: list[Any],
+    *,
+    overwrite: bool = False,
+) -> list[dict[str, Any]]:
+    """Merge relationships deduplicating case-insensitively on (source, target, relation)."""
+    rel_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for r in existing_rels or []:
+        if not isinstance(r, dict):
+            continue
+        src = str(r.get("source") or "").strip()
+        tgt = str(r.get("target") or "").strip()
+        if not src or not tgt:
+            continue
+        rel = str(r.get("relation") or "").strip()
+        key = (src.lower(), tgt.lower(), rel.lower())
+        if key not in rel_by_key:
+            rel_by_key[key] = dict(r)
+    for r in incoming_rels or []:
+        if not isinstance(r, dict):
+            continue
+        src = str(r.get("source") or "").strip()
+        tgt = str(r.get("target") or "").strip()
+        if not src or not tgt:
+            continue
+        rel = str(r.get("relation") or "").strip()
+        key = (src.lower(), tgt.lower(), rel.lower())
+        if key not in rel_by_key or overwrite:
+            rel_by_key[key] = dict(r)
+    return list(rel_by_key.values())
+
+
 def sync_book_to_series(
     work_dir: Path | str,
     series_id: str,
@@ -247,33 +371,19 @@ def sync_book_to_series(
                 lore_added += 1
         sg["lore_entries"] = list(lore_by_zh.values())
 
-        # Merge hierarchies by `name`
-        hier_by_name = {
-            str(h.get("name") or "").lower(): dict(h)
-            for h in (sg.get("hierarchies") or [])
-            if isinstance(h, dict) and str(h.get("name") or "").strip()
-        }
-        for h in bible.get("hierarchies") or []:
-            if not isinstance(h, dict):
-                continue
-            hname = str(h.get("name") or "").strip()
-            if hname and hname.lower() not in hier_by_name:
-                hier_by_name[hname.lower()] = dict(h)
-        sg["hierarchies"] = list(hier_by_name.values())
+        # Merge hierarchies by `name`, merging missing tiers by `zh` and re-sorting by `order`
+        sg["hierarchies"] = _merge_hierarchies(
+            sg.get("hierarchies") or [],
+            bible.get("hierarchies") or [],
+            overwrite=False,
+        )
 
-        # Merge relationships by (source, target)
-        rel_by_pair = {
-            (str(r.get("source") or ""), str(r.get("target") or "")): dict(r)
-            for r in (sg.get("relationships") or [])
-            if isinstance(r, dict) and r.get("source") and r.get("target")
-        }
-        for r in bible.get("relationships") or []:
-            if not isinstance(r, dict) or not r.get("source") or not r.get("target"):
-                continue
-            pair = (str(r["source"]), str(r["target"]))
-            if pair not in rel_by_pair:
-                rel_by_pair[pair] = dict(r)
-        sg["relationships"] = list(rel_by_pair.values())
+        # Merge relationships deduplicating case-insensitively on (source, target, relation)
+        sg["relationships"] = _merge_relationships(
+            sg.get("relationships") or [],
+            bible.get("relationships") or [],
+            overwrite=False,
+        )
 
         doc["updated_at"] = _utc_now_iso()
         atomic_write_json(_series_path(wd, valid_series), doc, backup=False)
@@ -311,7 +421,12 @@ def apply_series_to_book(
     else:
         bible = {
             "schema_version": 2,
-            "world_profile": {},
+            "world_profile": {
+                "genre": str(doc.get("genre") or "Unknown"),
+                "tone": "Consistent with series",
+                "naming_rules": "Preserve locked series terminology",
+                "discovered_topics": ["factions", "locations", "abilities", "items", "ranks"],
+            },
             "characters": [],
             "hierarchies": [],
             "lore_entries": [],
@@ -349,29 +464,17 @@ def apply_series_to_book(
             lore_applied += 1
     bible["lore_entries"] = list(lore_by_zh.values())
 
-    hier_by_name = {
-        str(h.get("name") or "").lower(): dict(h)
-        for h in (bible.get("hierarchies") or [])
-        if isinstance(h, dict) and str(h.get("name") or "").strip()
-    }
-    for h in sg.get("hierarchies") or []:
-        if isinstance(h, dict) and str(h.get("name") or "").strip():
-            key = str(h["name"]).strip().lower()
-            if key not in hier_by_name or overwrite:
-                hier_by_name[key] = dict(h)
-    bible["hierarchies"] = list(hier_by_name.values())
+    bible["hierarchies"] = _merge_hierarchies(
+        bible.get("hierarchies") or [],
+        sg.get("hierarchies") or [],
+        overwrite=overwrite,
+    )
 
-    rel_by_pair = {
-        (str(r.get("source") or ""), str(r.get("target") or "")): dict(r)
-        for r in (bible.get("relationships") or [])
-        if isinstance(r, dict) and r.get("source") and r.get("target")
-    }
-    for r in sg.get("relationships") or []:
-        if isinstance(r, dict) and r.get("source") and r.get("target"):
-            pair = (str(r["source"]), str(r["target"]))
-            if pair not in rel_by_pair or overwrite:
-                rel_by_pair[pair] = dict(r)
-    bible["relationships"] = list(rel_by_pair.values())
+    bible["relationships"] = _merge_relationships(
+        bible.get("relationships") or [],
+        sg.get("relationships") or [],
+        overwrite=overwrite,
+    )
 
     atomic_write_json(bible_path, bible, backup=bible_path.is_file())
     return {

@@ -131,33 +131,6 @@
   color: var(--text-secondary);
 }
 
-.sm-share-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  flex-wrap: wrap;
-  padding: 14px 18px;
-  border-radius: var(--radius-lg);
-  background: var(--accent-blue-dim);
-  border: 1px solid rgba(92, 156, 230, 0.38);
-}
-
-.sm-share-pill-on {
-  color: var(--status-pass);
-  font-weight: 600;
-}
-
-.sm-share-check-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
-  border-radius: var(--radius-md);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-}
-
 /* ========== Dropzone / Add Book ========== */
 .sm-add-card {
   background: var(--bg-surface);

@@ -231,6 +231,19 @@ def build_parser() -> argparse.ArgumentParser:
         help='Source novel language: "auto" (default) or any supported source code.',
     )
     parser.add_argument(
+        "--target-lang",
+        type=lang_profiles.normalize_target_lang,
+        choices=list(lang_profiles.SUPPORTED_TARGET_LANGS),
+        default="en",
+        help='Target translation language (default: "en").',
+    )
+    parser.add_argument(
+        "--style-guidance",
+        type=str,
+        default="",
+        help="Optional custom prose style or tone instructions forwarded to 03_translate.py.",
+    )
+    parser.add_argument(
         "--lookahead-pct",
         type=float,
         default=10.0,
@@ -307,6 +320,9 @@ def load_catalog(path: Path) -> list[dict[str, str]]:
         raw_lang = str(item.get("source_lang", "")).strip()
         if raw_lang:
             entry["source_lang"] = lang_profiles.normalize_source_lang(raw_lang)
+        raw_tlang = str(item.get("target_lang", "")).strip()
+        if raw_tlang:
+            entry["target_lang"] = lang_profiles.normalize_target_lang(raw_tlang)
         catalog.append(entry)
     return catalog
 
@@ -548,6 +564,9 @@ def discover_ready_books(
         source_lang = (
             cat_entry.get("source_lang") or prev_meta.get("source_lang") or ""
         )
+        target_lang = (
+            cat_entry.get("target_lang") or prev_meta.get("target_lang") or ""
+        )
 
         book_meta: dict[str, str] = {
             "slug": slug,
@@ -559,6 +578,8 @@ def discover_ready_books(
         }
         if source_lang:
             book_meta["source_lang"] = source_lang
+        if target_lang:
+            book_meta["target_lang"] = target_lang
 
         discovered.append(
             {
@@ -655,6 +676,8 @@ def _infer_pass1_provider(model: str, explicit_provider: str | None = None) -> s
         return "deepseek"
     if "gemini" in lower:
         return "gemini"
+    if lower.startswith(("gpt-", "gpt5", "gpt4", "o1", "o3", "o4")) or "openai" in lower:
+        return "openai"
     return "anthropic"
 
 
@@ -672,9 +695,18 @@ def _compute_pass1_role_usd(
     if resolved_provider == "local":
         return 0.0
     if resolved_provider == "deepseek":
+        # DeepSeek completion_tokens (output) already includes reasoning_tokens (thought).
         return round(
             (in_tok / 1_000_000.0) * llm_client.DEEPSEEK_INPUT_COST_PER_M
-            + ((out_tok + thought_tok) / 1_000_000.0) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M,
+            + (out_tok / 1_000_000.0) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M,
+            6,
+        )
+    if resolved_provider == "openai":
+        return round(
+            llm_client.estimate_openai_cost(
+                model,
+                {"input": in_tok, "output": out_tok, "thought": thought_tok},
+            ),
             6,
         )
     if resolved_provider == "openrouter":
@@ -709,6 +741,8 @@ def parse_pass1_usage_and_cost(
     worker_tokens = {"input": 0, "output": 0, "thought": 0}
     anchor_usd = 0.0
     worker_usd = 0.0
+    anchor_model = ""
+    worker_model = ""
     matched_role_line = False
 
     est_match = PASS1_EST_COST_RE.search(output)
@@ -737,11 +771,13 @@ def parse_pass1_usage_and_cost(
         )
 
         if "anchor" in role:
+            anchor_model = model
             anchor_tokens["input"] += u_in
             anchor_tokens["output"] += u_out
             anchor_tokens["thought"] += u_thought
             anchor_usd += cost
         else:
+            worker_model = model
             worker_tokens["input"] += u_in
             worker_tokens["output"] += u_out
             worker_tokens["thought"] += u_thought
@@ -763,6 +799,7 @@ def parse_pass1_usage_and_cost(
                     if eff_provider == "anthropic"
                     else llm_client.resolve_model(eff_provider, None)
                 )
+                worker_model = worker_model or fallback_model
                 worker_usd = _compute_pass1_role_usd(
                     fallback_model,
                     u_in,
@@ -794,6 +831,11 @@ def parse_pass1_usage_and_cost(
         "pass1_anchor_usd": anchor_usd,
         "pass1_worker_usd": worker_usd,
         "pass1_usd": round(anchor_usd + worker_usd, 6),
+        "provider": detected_provider or "",
+        "models": {
+            "anchor": anchor_model,
+            "worker": worker_model,
+        },
         "tokens": {
             "anchor": anchor_tokens,
             "worker": worker_tokens,
@@ -813,6 +855,9 @@ def parse_pass2_output_and_json(
     ratio_median = 0.0
     ratio_min = 0.0
     total_chapters = 0
+    pass2_provider = ""
+    pass2_model = ""
+    pass2_batch_mode: bool | None = None
 
     qa_match = PASS2_QA_RE.search(output)
     if qa_match:
@@ -857,6 +902,12 @@ def parse_pass2_output_and_json(
             tokens = {k: int(v) for k, v in meta["tokens"].items()}
         if "estimated_cost_usd" in meta and not cost_match:
             pass2_usd = float(meta.get("estimated_cost_usd", 0.0) or 0.0)
+        if meta.get("provider"):
+            pass2_provider = str(meta["provider"]).strip()
+        if meta.get("model"):
+            pass2_model = str(meta["model"]).strip()
+        if "batch_mode" in meta:
+            pass2_batch_mode = bool(meta["batch_mode"])
 
         meta_words = int(meta.get("english_words") or 0)
         summed_words = 0
@@ -894,6 +945,9 @@ def parse_pass2_output_and_json(
         "tokens": tokens,
         "pass2_usd": round(pass2_usd, 6),
         "run_cost_usd": run_cost_usd,
+        "provider": pass2_provider,
+        "model": pass2_model,
+        "batch_mode": pass2_batch_mode,
     }
 
 
@@ -1247,6 +1301,50 @@ def render_book_report(
     warnings_list = p1.get("warnings") or []
     warnings_text = ", ".join(warnings_list) if warnings_list else "None"
 
+    p1_provider = str(costs.get("pass1_provider") or "").strip()
+    p1_anchor_model = str(costs.get("pass1_anchor_model") or "").strip()
+    p1_worker_model = str(costs.get("pass1_worker_model") or "").strip()
+    if not p1_anchor_model:
+        p1_anchor_model = (
+            PASS1_ANCHOR_MODEL
+            if not p1_provider or p1_provider == "anthropic"
+            else llm_client.resolve_model(p1_provider, None)
+        )
+    if not p1_worker_model:
+        p1_worker_model = (
+            PASS1_WORKER_MODEL
+            if not p1_provider or p1_provider == "anthropic"
+            else llm_client.resolve_model(p1_provider, None)
+        )
+    p2_provider = str(costs.get("pass2_provider") or p2.get("provider") or "").strip()
+    p2_model = str(costs.get("pass2_model") or p2.get("model") or "").strip()
+    p2_batch_mode = costs.get("pass2_batch_mode")
+    if p2_batch_mode is None:
+        p2_batch_mode = p2.get("batch_mode")
+    if (not p2_model or not p2_provider) and (work_book_dir / "translated.json").is_file():
+        try:
+            tr_meta = json.loads(
+                (work_book_dir / "translated.json").read_text(encoding="utf-8")
+            ).get("metadata") or {}
+            if not p2_provider and tr_meta.get("provider"):
+                p2_provider = str(tr_meta["provider"]).strip()
+            if not p2_model and tr_meta.get("model"):
+                p2_model = str(tr_meta["model"]).strip()
+            if p2_batch_mode is None and "batch_mode" in tr_meta:
+                p2_batch_mode = bool(tr_meta["batch_mode"])
+        except Exception:
+            pass
+    if not p2_model:
+        p2_model = (
+            PASS2_MODEL
+            if not p2_provider or p2_provider == "anthropic"
+            else llm_client.resolve_model(p2_provider, None)
+        )
+    p2_mode_label = "Batch" if p2_batch_mode is not False else "Live"
+    p1_anchor_label = f"{p1_provider}: {p1_anchor_model}" if p1_provider else p1_anchor_model
+    p1_worker_label = f"{p1_provider}: {p1_worker_model}" if p1_provider else p1_worker_model
+    p2_label = f"{p2_provider}: {p2_model}" if p2_provider else p2_model
+
     lines = [
         f"# LoreLock Report: {meta.get('en_title', meta['slug'])}",
         "",
@@ -1298,18 +1396,18 @@ def render_book_report(
         "",
         "## Token & USD Cost Breakdown",
         (
-            f"- **Pass 1 Anchor (`{PASS1_ANCHOR_MODEL}`):** "
+            f"- **Pass 1 Anchor (`{p1_anchor_label}`):** "
             f"in={anchor_toks.get('input', 0):,}, out={anchor_toks.get('output', 0):,}, "
             f"thought={anchor_toks.get('thought', 0):,} — **${costs.get('pass1_anchor_usd', 0.0):.4f} USD**"
         ),
         (
-            f"- **Pass 1 Worker (`{PASS1_WORKER_MODEL}`):** "
+            f"- **Pass 1 Worker (`{p1_worker_label}`):** "
             f"in={worker_toks.get('input', 0):,}, out={worker_toks.get('output', 0):,}, "
             f"thought={worker_toks.get('thought', 0):,} — **${costs.get('pass1_worker_usd', 0.0):.4f} USD**"
         ),
         f"- **Pass 1 Total:** **${costs.get('pass1_usd', 0.0):.4f} USD**",
         (
-            f"- **Pass 2 Batch (`{PASS2_MODEL}`):** "
+            f"- **Pass 2 {p2_mode_label} (`{p2_label}`):** "
             f"in={p2_toks.get('input', 0):,}, out={p2_toks.get('output', 0):,}, "
             f"cached={p2_toks.get('cached_input', 0):,}, cache_write={p2_toks.get('cache_write_input', 0):,} "
             f"— **${costs.get('pass2_usd', 0.0):.4f} USD**"
@@ -1393,6 +1491,8 @@ class FactoryCoordinator:
         tl_notes: bool = False,
         auto_cover: bool = False,
         source_lang: str = "auto",
+        target_lang: str = "en",
+        style_guidance: str = "",
         lookahead_pct: float = 10.0,
         max_cost: float | None = None,
     ) -> None:
@@ -1421,6 +1521,8 @@ class FactoryCoordinator:
         self.tl_notes = bool(tl_notes)
         self.auto_cover = bool(auto_cover)
         self.source_lang = lang_profiles.normalize_source_lang(source_lang)
+        self.target_lang = lang_profiles.normalize_target_lang(target_lang)
+        self.style_guidance = str(style_guidance or "").strip()
         raw_pct = float(lookahead_pct)
         if not (0.0 <= raw_pct <= 25.0):
             raise ValueError(f"lookahead_pct must be between 0 and 25 (got {raw_pct}).")
@@ -1457,6 +1559,15 @@ class FactoryCoordinator:
             except Exception:
                 pass
         return ""
+
+    def _resolve_book_target_lang(self, meta: dict[str, str]) -> str:
+        """Resolve effective target_lang from coordinator flag or catalog metadata."""
+        if self.target_lang != "en":
+            return self.target_lang
+        meta_tlang = str(meta.get("target_lang") or "").strip()
+        if meta_tlang:
+            return lang_profiles.normalize_target_lang(meta_tlang)
+        return "en"
 
     def _resolve_book_cover(
         self,
@@ -1683,6 +1794,7 @@ class FactoryCoordinator:
                     "--model",
                     llm_client.resolve_model(p1_provider, None),
                 ]
+            p1_batch_size = 5 if p1_provider == "local" else PASS1_BATCH_SIZE
             pass1_cmd = app_paths.build_python_script_cmd(
                 "02_story_bible.py",
                 [
@@ -1694,7 +1806,7 @@ class FactoryCoordinator:
                     "--anchor-batch-size",
                     str(PASS1_ANCHOR_BATCH_SIZE),
                     "--batch-size",
-                    str(PASS1_BATCH_SIZE),
+                    str(p1_batch_size),
                     "--resume",
                 ],
                 src_dir=_SRC_DIR,
@@ -1702,11 +1814,32 @@ class FactoryCoordinator:
             effective_p1_lang = self._resolve_book_source_lang(meta, chapters_path)
             if effective_p1_lang:
                 pass1_cmd.extend(["--source-lang", effective_p1_lang])
+            effective_target_lang = self._resolve_book_target_lang(meta)
+            if effective_target_lang != "en":
+                pass1_cmd.extend(["--target-lang", effective_target_lang])
             code, output = run_stage_subprocess(pass1_cmd, log_path, "PASS1")
             pass1_usage = parse_pass1_usage_and_cost(output, provider=p1_provider)
 
             def _save_pass1(r: dict[str, Any]) -> None:
                 c = r["costs"]
+                c["pass1_provider"] = p1_provider
+                p1_models = pass1_usage.get("models") or {}
+                c["pass1_anchor_model"] = (
+                    p1_models.get("anchor")
+                    or (
+                        PASS1_ANCHOR_MODEL
+                        if p1_provider == "anthropic"
+                        else llm_client.resolve_model(p1_provider, None)
+                    )
+                )
+                c["pass1_worker_model"] = (
+                    p1_models.get("worker")
+                    or (
+                        PASS1_WORKER_MODEL
+                        if p1_provider == "anthropic"
+                        else llm_client.resolve_model(p1_provider, None)
+                    )
+                )
                 c["pass1_anchor_usd"] = round(
                     float(c.get("pass1_anchor_usd", 0.0)) + pass1_usage["pass1_anchor_usd"], 6
                 )
@@ -1727,15 +1860,7 @@ class FactoryCoordinator:
                 return False
             ran_pass1 = True
 
-        # Stage 3: PASS1_QA
-        if (
-            not ran_pass1
-            and "PASS1_QA" in completed_stages
-            and rec.get("status") == "PASS1_QA_FAILED"
-        ):
-            _append_log(log_path, f"[{_utc_now_iso()}] Stage PASS1_QA: previously failed, skipping Pass 2.\n")
-            return False
-
+        # Stage 3: PASS1_QA (always re-evaluate pure-Python gate so manual Story Bible fixes recover)
         qa_metrics = evaluate_pass1_qa(bible_path, chapters_path)
         _append_log(
             log_path,
@@ -1759,6 +1884,8 @@ class FactoryCoordinator:
             r["status"] = qa_metrics["status"]
             if not qa_metrics["passed"]:
                 r["error"] = "; ".join(qa_metrics["hard_failures"])
+            else:
+                r["error"] = ""
         self.update_book(slug, _save_pass1_qa)
         return bool(qa_metrics["passed"])
 
@@ -1795,6 +1922,10 @@ class FactoryCoordinator:
                     r["stages_completed"].append("PASS2")
                 r["english_words"] = pass2_info["english_words"]
                 r["pass2_qa"] = pass2_info
+                r["costs"]["pass2_provider"] = pass2_info.get("provider") or self.pass2_provider
+                r["costs"]["pass2_model"] = pass2_info.get("model") or self.pass2_model
+                if pass2_info.get("batch_mode") is not None:
+                    r["costs"]["pass2_batch_mode"] = bool(pass2_info["batch_mode"])
                 if float(r["costs"].get("pass2_usd", 0.0) or 0.0) == 0.0:
                     r["costs"]["pass2_usd"] = pass2_info["pass2_usd"]
                     r["costs"]["pass2_tokens"] = pass2_info["tokens"]
@@ -1859,6 +1990,11 @@ class FactoryCoordinator:
             effective_p2_lang = self._resolve_book_source_lang(meta, chapters_path)
             if effective_p2_lang:
                 pass2_cmd.extend(["--source-lang", effective_p2_lang])
+            effective_target_lang = self._resolve_book_target_lang(meta)
+            if effective_target_lang != "en":
+                pass2_cmd.extend(["--target-lang", effective_target_lang])
+            if self.style_guidance:
+                pass2_cmd.extend(["--style-guidance", self.style_guidance])
             pass2_cmd.extend(
                 [
                     "--out-epub",
@@ -1885,6 +2021,10 @@ class FactoryCoordinator:
                     r["status"] = "FAILED"
                     r["error"] = f"PASS2 failed (exit={code})"
                     r["pass2_qa"] = pass2_info
+                    r["costs"]["pass2_provider"] = pass2_info.get("provider") or self.pass2_provider
+                    r["costs"]["pass2_model"] = pass2_info.get("model") or self.pass2_model
+                    if pass2_info.get("batch_mode") is not None:
+                        r["costs"]["pass2_batch_mode"] = bool(pass2_info["batch_mode"])
                     r["costs"]["pass2_usd"] = pass2_info["pass2_usd"]
                     r["costs"]["pass2_tokens"] = pass2_info["tokens"]
                 self.update_book(slug, _fail_pass2)
@@ -1908,6 +2048,10 @@ class FactoryCoordinator:
                 def _pause_pass2(r: dict[str, Any]) -> None:
                     r["english_words"] = pass2_info["english_words"]
                     r["pass2_qa"] = pass2_info
+                    r["costs"]["pass2_provider"] = pass2_info.get("provider") or self.pass2_provider
+                    r["costs"]["pass2_model"] = pass2_info.get("model") or self.pass2_model
+                    if pass2_info.get("batch_mode") is not None:
+                        r["costs"]["pass2_batch_mode"] = bool(pass2_info["batch_mode"])
                     r["costs"]["pass2_usd"] = pass2_info["pass2_usd"]
                     r["costs"]["pass2_tokens"] = pass2_info["tokens"]
                     r["status"] = "BUDGET_PAUSED"
@@ -1923,6 +2067,12 @@ class FactoryCoordinator:
                     r["stages_completed"].append("PASS2")
                 r["english_words"] = pass2_info["english_words"]
                 r["pass2_qa"] = pass2_info
+                r["costs"]["pass2_provider"] = pass2_info.get("provider") or self.pass2_provider
+                r["costs"]["pass2_model"] = pass2_info.get("model") or self.pass2_model
+                if pass2_info.get("batch_mode") is not None:
+                    r["costs"]["pass2_batch_mode"] = bool(pass2_info["batch_mode"])
+                else:
+                    r["costs"]["pass2_batch_mode"] = self.pass2_provider in ("gemini", "anthropic")
                 r["costs"]["pass2_usd"] = pass2_info["pass2_usd"]
                 r["costs"]["pass2_tokens"] = pass2_info["tokens"]
                 r["status"] = "PASS2_DONE"
@@ -1948,6 +2098,9 @@ class FactoryCoordinator:
             effective_audit_lang = self._resolve_book_source_lang(meta, chapters_path)
             if effective_audit_lang:
                 audit_cmd.extend(["--source-lang", effective_audit_lang])
+            effective_audit_target = self._resolve_book_target_lang(meta)
+            if effective_audit_target != "en":
+                audit_cmd.extend(["--target-lang", effective_audit_target])
             audit_code, audit_output = run_stage_subprocess(audit_cmd, log_path, "AUDIT")
             audit_metrics = parse_audit_output(audit_output, audit_code)
 
@@ -2070,6 +2223,11 @@ class FactoryCoordinator:
         effective_repair_lang = self._resolve_book_source_lang(meta, chapters_path)
         if effective_repair_lang:
             repair_cmd.extend(["--source-lang", effective_repair_lang])
+        effective_repair_target = self._resolve_book_target_lang(meta)
+        if effective_repair_target != "en":
+            repair_cmd.extend(["--target-lang", effective_repair_target])
+        if self.style_guidance:
+            repair_cmd.extend(["--style-guidance", self.style_guidance])
 
         print(
             f"[1/3] Repairing critical chapters for '{slug}' using {eff_provider} ({eff_model})...",
@@ -2121,6 +2279,8 @@ class FactoryCoordinator:
         genre_tags = str(meta.get("genre") or "").strip()
         if genre_tags and genre_tags.lower() != "unknown":
             export_cmd.extend(["--tags", genre_tags])
+        if effective_repair_target != "en":
+            export_cmd.extend(["--target-lang", effective_repair_target])
         cover_path = self._resolve_book_cover(slug, meta, work_book_dir, log_path)
         if cover_path is not None:
             export_cmd.extend(["--cover", str(cover_path)])
@@ -2156,6 +2316,8 @@ class FactoryCoordinator:
             audit_cmd.extend(["--bible", str(bible_path)])
         if effective_repair_lang:
             audit_cmd.extend(["--source-lang", effective_repair_lang])
+        if effective_repair_target != "en":
+            audit_cmd.extend(["--target-lang", effective_repair_target])
         print(f"[3/3] Re-auditing '{slug}'...", flush=True)
         audit_code, audit_output = run_stage_subprocess(audit_cmd, log_path, "AUDIT")
         audit_metrics = parse_audit_output(audit_output, audit_code)
@@ -2174,6 +2336,10 @@ class FactoryCoordinator:
                 )
             else:
                 r["costs"]["pass2_usd"] = max(prev_pass2_usd, pass2_info["pass2_usd"])
+            r["costs"]["pass2_provider"] = pass2_info.get("provider") or eff_provider
+            r["costs"]["pass2_model"] = pass2_info.get("model") or eff_model
+            if pass2_info.get("batch_mode") is not None:
+                r["costs"]["pass2_batch_mode"] = bool(pass2_info["batch_mode"])
             r["costs"]["pass2_tokens"] = pass2_info["tokens"]
             for stg in ("PASS2", "AUDIT", "REPORT"):
                 if stg not in r["stages_completed"]:
@@ -2323,6 +2489,8 @@ def run_factory(
         tl_notes=getattr(args, "tl_notes", False),
         auto_cover=getattr(args, "auto_cover", False),
         source_lang=getattr(args, "source_lang", "auto"),
+        target_lang=getattr(args, "target_lang", "en"),
+        style_guidance=getattr(args, "style_guidance", ""),
         lookahead_pct=getattr(args, "lookahead_pct", 10.0),
         max_cost=getattr(args, "max_cost", None),
     )
@@ -2382,7 +2550,20 @@ def run_factory(
                         continue
 
                     if existing_status == "PASS1_QA_FAILED":
-                        continue
+                        recheck_bible = work_dir / slug / "story_bible.json"
+                        recheck_chapters = work_dir / slug / "chapters.json"
+                        recheck_passed = False
+                        if recheck_bible.is_file() and recheck_chapters.is_file():
+                            try:
+                                recheck_passed = bool(
+                                    evaluate_pass1_qa(
+                                        recheck_bible, recheck_chapters
+                                    ).get("passed")
+                                )
+                            except Exception:
+                                recheck_passed = False
+                        if not recheck_passed:
+                            continue
 
                     exceeded, spend = coordinator.is_budget_exceeded()
                     if exceeded:

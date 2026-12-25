@@ -356,6 +356,22 @@ class LoreLockServer(
         if str(src_dir) not in sys.path:
             sys.path.insert(0, str(src_dir))
 
+        # Load workspace .env and encrypted secret vault when started directly (e.g. `python -m src.server.app`)
+        try:
+            from dotenv import load_dotenv
+
+            env_path = self.root_dir / ".env"
+            if env_path.is_file():
+                load_dotenv(dotenv_path=env_path, override=False)
+        except Exception:
+            pass
+        try:
+            import secret_store
+
+            secret_store.load_secrets_into_env(self.root_dir, override=False)
+        except Exception:
+            pass
+
         self.auth = AuthStore(self.root_dir, require_auth=self.require_auth)
         bind_clean = (self.host or "").strip().lower().strip("[]")
         self._setup_requires_token = bool(

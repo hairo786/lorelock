@@ -116,6 +116,7 @@ def _compute_provider_tokens_cost(
     provider: str,
     model: str | None = None,
     *,
+    cache_ttl: str = "5m",
     _facade: Any = None,
 ) -> float:
     """Compute USD cost for a single non-batch token dict on a given provider."""
@@ -130,19 +131,40 @@ def _compute_provider_tokens_cost(
     if provider == "deepseek":
         t_cached = min(t_in, int(toks.get("cached_input", 0)))
         t_uncached = max(0, t_in - t_cached)
+        # DeepSeek completion_tokens (output) already includes reasoning_tokens (thought).
         return (
             (t_uncached / 1_000_000) * _llm.DEEPSEEK_INPUT_COST_PER_M
             + (t_cached / 1_000_000) * _llm.DEEPSEEK_CACHED_INPUT_COST_PER_M
-            + ((t_out + t_thought) / 1_000_000) * _llm.DEEPSEEK_OUTPUT_COST_PER_M
+            + (t_out / 1_000_000) * _llm.DEEPSEEK_OUTPUT_COST_PER_M
         )
     if provider == "anthropic":
+        ant_est = getattr(_llm, "estimate_anthropic_cost", None)
+        if callable(ant_est):
+            return float(
+                ant_est(
+                    model,
+                    {
+                        "input": t_in,
+                        "output": t_out,
+                        "cached_input": int(toks.get("cached_input", 0)),
+                        "cache_write_input": int(toks.get("cache_write_input", 0)),
+                    },
+                    batch=False,
+                    cache_ttl=cache_ttl,
+                )
+            )
         ant_rates = _llm.get_anthropic_pricing(model)
         t_cached = min(t_in, int(toks.get("cached_input", 0)))
         t_write = min(max(0, t_in - t_cached), int(toks.get("cache_write_input", 0)))
         t_uncached = max(0, t_in - t_cached - t_write)
+        write_rate = (
+            ant_rates.get("cache_write_1h", ant_rates["input"] * 2.0)
+            if str(cache_ttl or "5m").strip().lower() == "1h"
+            else ant_rates["cache_write"]
+        )
         return (
             (t_uncached / 1_000_000) * ant_rates["input"]
-            + (t_write / 1_000_000) * ant_rates["cache_write"]
+            + (t_write / 1_000_000) * write_rate
             + (t_cached / 1_000_000) * ant_rates["cache_read"]
             + (t_out / 1_000_000) * ant_rates["output"]
         )
@@ -157,6 +179,7 @@ def _compute_provider_tokens_cost(
                         "output": t_out,
                         "thought": t_thought,
                         "cached_input": int(toks.get("cached_input", 0)),
+                        "cache_write_input": int(toks.get("cache_write_input", 0)),
                     },
                 )
             )
@@ -189,6 +212,54 @@ def _compute_provider_tokens_cost(
         + (t_cached / 1_000_000) * (g_in * cached_mult)
         + ((t_out + t_thought) / 1_000_000) * g_out
     )
+
+
+def _split_heal_tokens_from_sync(
+    sync_toks: dict[str, int],
+    heal_toks: dict[str, Any],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Split clamped heal_tokens out of non-batch sync_toks -> (remaining_sync, clamped_heal)."""
+    s_in = max(0, int(sync_toks.get("input", 0)))
+    s_cached = min(s_in, max(0, int(sync_toks.get("cached_input", 0))))
+    s_write = min(
+        max(0, s_in - s_cached), max(0, int(sync_toks.get("cache_write_input", 0)))
+    )
+    s_out = max(0, int(sync_toks.get("output", 0)))
+    s_thought = max(0, int(sync_toks.get("thought", 0)))
+
+    h_in = min(s_in, max(0, int(heal_toks.get("input", 0))))
+    h_cached = min(h_in, s_cached, max(0, int(heal_toks.get("cached_input", 0))))
+    h_write = min(
+        max(0, h_in - h_cached),
+        s_write,
+        max(0, int(heal_toks.get("cache_write_input", 0))),
+    )
+    h_out = min(s_out, max(0, int(heal_toks.get("output", 0))))
+    h_thought = min(s_thought, max(0, int(heal_toks.get("thought", 0))))
+
+    rem_in = max(0, s_in - h_in)
+    rem_cached = min(rem_in, max(0, s_cached - h_cached))
+    rem_write = min(max(0, rem_in - rem_cached), max(0, s_write - h_write))
+    rem_out = max(0, s_out - h_out)
+    rem_thought = max(0, s_thought - h_thought)
+
+    return (
+        {
+            "input": rem_in,
+            "output": rem_out,
+            "thought": rem_thought,
+            "cached_input": rem_cached,
+            "cache_write_input": rem_write,
+        },
+        {
+            "input": h_in,
+            "output": h_out,
+            "thought": h_thought,
+            "cached_input": h_cached,
+            "cache_write_input": h_write,
+        },
+    )
+
 
 def _compute_cost_usd(
     results: list[dict[str, Any]],
@@ -244,25 +315,25 @@ def _compute_cost_usd(
             continue
 
         toks = r.get("tokens", {})
-        if provider == "deepseek":
-            t_in = int(toks.get("input", 0))
-            t_cached = min(t_in, int(toks.get("cached_input", 0)))
-            t_uncached = max(0, t_in - t_cached)
-            t_out = int(toks.get("output", 0))
-            t_thought = int(toks.get("thought", 0))
-            total_cost += (
-                (t_uncached / 1_000_000) * _llm.DEEPSEEK_INPUT_COST_PER_M
-                + (t_cached / 1_000_000) * _llm.DEEPSEEK_CACHED_INPUT_COST_PER_M
-                + ((t_out + t_thought) / 1_000_000) * _llm.DEEPSEEK_OUTPUT_COST_PER_M
-            )
-            continue
+        rec_heal_model = str(r.get("heal_model") or "").strip()
+        rec_heal_toks = r.get("heal_tokens") if isinstance(r.get("heal_tokens"), dict) else None
+        has_distinct_heal = bool(
+            rec_heal_model and rec_heal_toks and rec_heal_model != (model or "")
+        )
 
-        if provider == "openrouter":
-            total_cost += _compute_provider_tokens_cost(toks, "openrouter", model, _facade=_facade)
-            continue
-
-        if provider == "openai":
-            total_cost += _compute_provider_tokens_cost(toks, "openai", model, _facade=_facade)
+        if provider in ("deepseek", "openrouter", "openai"):
+            if has_distinct_heal and rec_heal_toks is not None:
+                rem_toks, clamped_heal = _split_heal_tokens_from_sync(toks, rec_heal_toks)
+                total_cost += _compute_provider_tokens_cost(
+                    rem_toks, provider, model, _facade=_facade
+                )
+                total_cost += _compute_provider_tokens_cost(
+                    clamped_heal, provider, rec_heal_model, _facade=_facade
+                )
+            else:
+                total_cost += _compute_provider_tokens_cost(
+                    toks, provider, model, _facade=_facade
+                )
             continue
 
         if provider == "anthropic":
@@ -282,21 +353,63 @@ def _compute_cost_usd(
             s_in = max(0, t_in - b_in)
             s_cached = min(s_in, max(0, t_cached - b_cached))
             s_write = min(max(0, s_in - s_cached), max(0, t_write - b_write))
-            s_uncached = max(0, s_in - s_cached - s_write)
             s_out = max(0, t_out - b_out)
 
-            sync_cost = (
-                (s_uncached / 1_000_000) * ant_rates["input"]
-                + (s_write / 1_000_000) * ant_rates["cache_write"]
-                + (s_cached / 1_000_000) * ant_rates["cache_read"]
-                + (s_out / 1_000_000) * ant_rates["output"]
-            )
-            batch_cost = (
-                (b_uncached / 1_000_000) * ant_rates["batch_input"]
-                + (b_write / 1_000_000) * ant_rates["batch_cache_write"]
-                + (b_cached / 1_000_000) * ant_rates["batch_cache_read"]
-                + (b_out / 1_000_000) * ant_rates["batch_output"]
-            )
+            sync_dict = {
+                "input": s_in,
+                "cached_input": s_cached,
+                "cache_write_input": s_write,
+                "output": s_out,
+                "thought": 0,
+            }
+            sync_ttl = str(r.get("cache_ttl") or "5m")
+            batch_ttl = str(r.get("batch_cache_ttl") or "5m")
+
+            if has_distinct_heal and rec_heal_toks is not None:
+                rem_sync, clamped_heal = _split_heal_tokens_from_sync(
+                    sync_dict, rec_heal_toks
+                )
+                sync_cost = _compute_provider_tokens_cost(
+                    rem_sync, "anthropic", model, cache_ttl=sync_ttl, _facade=_facade
+                ) + _compute_provider_tokens_cost(
+                    clamped_heal,
+                    "anthropic",
+                    rec_heal_model,
+                    cache_ttl=sync_ttl,
+                    _facade=_facade,
+                )
+            else:
+                sync_cost = _compute_provider_tokens_cost(
+                    sync_dict, "anthropic", model, cache_ttl=sync_ttl, _facade=_facade
+                )
+
+            ant_est = getattr(_llm, "estimate_anthropic_cost", None)
+            if callable(ant_est):
+                batch_cost = float(
+                    ant_est(
+                        model,
+                        {
+                            "input": b_in,
+                            "cached_input": b_cached,
+                            "cache_write_input": b_write,
+                            "output": b_out,
+                        },
+                        batch=True,
+                        cache_ttl=batch_ttl,
+                    )
+                )
+            else:
+                b_write_rate = (
+                    ant_rates.get("batch_cache_write_1h", ant_rates["input"])
+                    if batch_ttl.strip().lower() == "1h"
+                    else ant_rates["batch_cache_write"]
+                )
+                batch_cost = (
+                    (b_uncached / 1_000_000) * ant_rates["batch_input"]
+                    + (b_write / 1_000_000) * b_write_rate
+                    + (b_cached / 1_000_000) * ant_rates["batch_cache_read"]
+                    + (b_out / 1_000_000) * ant_rates["batch_output"]
+                )
             total_cost += sync_cost + batch_cost
             continue
 
@@ -311,7 +424,6 @@ def _compute_cost_usd(
         t_cached = max(0, int(toks.get("cached_input", 0)))
         s_in = max(0, t_in - b_in)
         s_cached = min(s_in, max(0, t_cached - b_cached))
-        s_uncached = max(0, s_in - s_cached)
         s_out = max(0, int(toks.get("output", 0)) - b_out)
         s_thought = max(0, int(toks.get("thought", 0)) - b_thought)
 
@@ -323,11 +435,30 @@ def _compute_cost_usd(
 
         cached_mult = float(getattr(_llm, "GEMINI_CACHED_INPUT_MULTIPLIER", 0.25))
         sync_multiplier = _flex_disc if service_tier == "flex" else 1.0
-        sync_cost = sync_multiplier * (
-            (s_uncached / 1_000_000) * g_in
-            + (s_cached / 1_000_000) * (g_in * cached_mult)
-            + ((s_out + s_thought) / 1_000_000) * g_out
-        )
+        sync_dict = {
+            "input": s_in,
+            "cached_input": s_cached,
+            "cache_write_input": 0,
+            "output": s_out,
+            "thought": s_thought,
+        }
+        if has_distinct_heal and rec_heal_toks is not None:
+            rem_sync, clamped_heal = _split_heal_tokens_from_sync(
+                sync_dict, rec_heal_toks
+            )
+            sync_cost = sync_multiplier * (
+                _compute_provider_tokens_cost(rem_sync, "gemini", model, _facade=_facade)
+                + _compute_provider_tokens_cost(
+                    clamped_heal, "gemini", rec_heal_model, _facade=_facade
+                )
+            )
+        else:
+            s_uncached = max(0, s_in - s_cached)
+            sync_cost = sync_multiplier * (
+                (s_uncached / 1_000_000) * g_in
+                + (s_cached / 1_000_000) * (g_in * cached_mult)
+                + ((s_out + s_thought) / 1_000_000) * g_out
+            )
         batch_cost = _batch_disc * (
             (b_uncached / 1_000_000) * g_in
             + (b_cached / 1_000_000) * (g_in * cached_mult)
@@ -336,22 +467,53 @@ def _compute_cost_usd(
         total_cost += sync_cost + batch_cost
     return round(total_cost, 6)
 
-def _load_prior_estimated_cost(out_json: Path) -> float | None:
-    """Return prior metadata estimated_cost_usd from out_json if present and valid."""
-    if not out_json.is_file():
+def _load_prior_estimated_cost(
+    out_json: Path,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    service_tier: str | None = None,
+    _facade: Any = None,
+) -> float | None:
+    """Return prior estimated_cost_usd from out_json plus any uncheckpointed journal entries."""
+    base_cost: float | None = None
+    meta: dict[str, Any] = {}
+    if out_json.is_file():
+        try:
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("metadata"), dict):
+            meta = data["metadata"]
+            if meta.get("estimated_cost_usd") is not None:
+                try:
+                    val = float(meta["estimated_cost_usd"])
+                    if val >= 0.0:
+                        base_cost = val
+                except (TypeError, ValueError):
+                    pass
+
+    journal_entries = _iter_checkpoint_journal(out_json)
+    journal_by_idx: dict[int, dict[str, Any]] = {}
+    for entry in journal_entries:
+        journal_by_idx[int(entry["index"])] = entry
+
+    if base_cost is None and not journal_by_idx:
         return None
-    try:
-        data = json.loads(out_json.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    meta = data.get("metadata") if isinstance(data, dict) else None
-    if not isinstance(meta, dict) or meta.get("estimated_cost_usd") is None:
-        return None
-    try:
-        val = float(meta["estimated_cost_usd"])
-    except (TypeError, ValueError):
-        return None
-    return val if val >= 0.0 else None
+
+    journal_cost = 0.0
+    if journal_by_idx:
+        eff_provider = str(meta.get("provider") or provider or "gemini")
+        eff_model = meta.get("model") or model
+        eff_tier = str(meta.get("service_tier") or service_tier or "standard")
+        journal_cost = _compute_cost_usd(
+            list(journal_by_idx.values()),
+            provider=eff_provider,
+            model=eff_model,
+            service_tier=eff_tier,
+            _facade=_facade,
+        )
+    return round((base_cost or 0.0) + journal_cost, 6)
 
 def _compute_partial_run_summary(
     processed_indices: Iterable[int],
@@ -379,16 +541,34 @@ def _compute_partial_run_summary(
                 k: max(0, int(p_toks.get(k, 0)) - int(prev_toks.get(k, 0)))
                 for k in ("input", "output", "thought", "cached_input", "cache_write_input")
             }
-        else:
-            delta_toks = dict(p_toks)
-        run_delta_records.append(
-            {
+            delta_rec: dict[str, Any] = {
                 "tokens": delta_toks,
                 "fallback": p_rec.get("fallback"),
                 "escalation": p_rec.get("escalation"),
                 "scout": p_rec.get("scout"),
             }
-        )
+            if p_rec.get("heal_model"):
+                delta_rec["heal_model"] = p_rec.get("heal_model")
+                delta_rec["heal_tokens"] = dict(delta_toks)
+        else:
+            delta_toks = dict(p_toks)
+            delta_rec = {
+                "tokens": delta_toks,
+                "batch_tokens": p_rec.get("batch_tokens"),
+                "fallback": p_rec.get("fallback"),
+                "escalation": p_rec.get("escalation"),
+                "scout": p_rec.get("scout"),
+            }
+            if not isinstance(delta_rec["batch_tokens"], dict):
+                delta_rec.pop("batch_tokens", None)
+            elif p_rec.get("batch_cache_ttl"):
+                delta_rec["batch_cache_ttl"] = p_rec.get("batch_cache_ttl")
+            if p_rec.get("cache_ttl"):
+                delta_rec["cache_ttl"] = p_rec.get("cache_ttl")
+            if p_rec.get("heal_model") and isinstance(p_rec.get("heal_tokens"), dict):
+                delta_rec["heal_model"] = p_rec.get("heal_model")
+                delta_rec["heal_tokens"] = dict(p_rec["heal_tokens"])
+        run_delta_records.append(delta_rec)
 
     base_cost = _compute_cost_usd(
         run_delta_records,

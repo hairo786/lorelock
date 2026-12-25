@@ -170,7 +170,9 @@ CHECKPOINT_FLUSH_SECONDS = _checkpoints.CHECKPOINT_FLUSH_SECONDS
 checkpoint_journal_path = _checkpoints.checkpoint_journal_path
 append_checkpoint_journal_entry = _checkpoints.append_checkpoint_journal_entry
 clear_checkpoint_journal = _checkpoints.clear_checkpoint_journal
-_load_prior_estimated_cost = _checkpoints._load_prior_estimated_cost
+def _load_prior_estimated_cost(*args: Any, **kwargs: Any) -> Any:
+    kwargs.setdefault("_facade", _self_facade())
+    return _checkpoints._load_prior_estimated_cost(*args, **kwargs)
 _atomic_write_json = _checkpoints._atomic_write_json
 save_markdown_output = _checkpoints.save_markdown_output
 chunk_chapters = _checkpoints.chunk_chapters
@@ -360,8 +362,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fallback-model",
         type=str,
-        default=MODEL,
-        help=f'Model name for fallback provider rescue (default: "{MODEL}").',
+        default=None,
+        help="Optional model name for fallback provider rescue (defaults via llm_client.resolve_model for --fallback-provider).",
     )
     parser.add_argument(
         "--resume",
@@ -392,6 +394,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=400,
         help="Max chapters per Batch API job chunk (default: 400).",
+    )
+    parser.add_argument(
+        "--batch-cache-ttl",
+        type=str,
+        choices=["5m", "1h"],
+        default="1h",
+        help='Anthropic Batch API prompt-cache TTL: "1h" (default) or "5m".',
     )
     parser.add_argument(
         "--out-epub",
@@ -477,8 +486,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--escalation-model",
         type=str,
-        default="claude-sonnet-5-5",
-        help='Model name for --literary-escalation (default: "claude-sonnet-5-5").',
+        default=None,
+        help="Optional model name for --literary-escalation (defaults via llm_client.resolve_model for --escalation-provider).",
     )
     parser.add_argument(
         "--tl-notes",
@@ -505,6 +514,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional custom calques JSON file path (defaults to language profile's calques file).",
+    )
+    parser.add_argument(
+        "--style-guidance",
+        type=str,
+        default="",
+        help="Optional custom prose style or tone instructions injected into translation prompts.",
     )
     parser.add_argument(
         "--prompt-cache",
@@ -1072,6 +1087,7 @@ def translate_chapter_chunked(
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
     chunk_workers: int = 1,
+    style_guidance: str = "",
 ) -> tuple[str, tuple[int, int, int, int, int], dict[str, Any]]:
     """Translate a chapter in paragraph-aligned chunks (optionally parallel) and stitch seamlessly."""
     index = int(chapter["index"])
@@ -1085,6 +1101,8 @@ def translate_chapter_chunked(
     sys_primary = build_system_instruction(resolved_lang, resolved_target)
     sys_cont = build_continuation_system_instruction(resolved_lang, resolved_target)
     effective_pct = _normalize_lookahead_pct(lookahead_pct)
+    eff_style = str(style_guidance or context.get("style_guidance") or "").strip()
+    style_kw = {"style_guidance": eff_style} if eff_style else {}
     final_next_preview = (
         extract_lookahead_preview(
             next_chapter_by_index.get(index), lookahead_pct=effective_pct
@@ -1111,7 +1129,7 @@ def translate_chapter_chunked(
             else context
         )
         prompt = build_translation_prompt(
-            chapter, single_context, qa_feedback=None, target_lang=resolved_target
+            chapter, single_context, qa_feedback=None, target_lang=resolved_target, **style_kw
         )
         raw, toks = _invoke_translation_model(
             prompt,
@@ -1154,6 +1172,11 @@ def translate_chapter_chunked(
         )
 
     can_fallback = bool(fallback_provider and fallback_provider != provider)
+    resolved_fallback_model = (
+        llm_client.resolve_model(fallback_provider, fallback_model)
+        if can_fallback
+        else (fallback_model or MODEL)
+    )
 
     def _translate_one_chunk(
         chunk_num: int, chunk_text: str
@@ -1188,6 +1211,7 @@ def translate_chapter_chunked(
                 source_lang=resolved_lang,
                 **({"target_lang": resolved_target} if resolved_target != "en" else {}),
                 next_chapter_preview=chunk_next_preview,
+                **style_kw,
             )
         else:
             chunk_context = (
@@ -1217,7 +1241,7 @@ def translate_chapter_chunked(
             ]
 
         prompt = build_translation_prompt(
-            chunk_chapter, chunk_context, qa_feedback=feedback, target_lang=resolved_target
+            chunk_chapter, chunk_context, qa_feedback=feedback, target_lang=resolved_target, **style_kw
         )
         raw_chunk = ""
         chunk_primary_toks = (0, 0, 0, 0, 0)
@@ -1249,7 +1273,7 @@ def translate_chapter_chunked(
                     print(
                         f"Chapter {index} chunk {chunk_num}/{total_chunks}: "
                         f"primary provider '{provider}' refused; falling back to "
-                        f"'{fallback_provider}' ({fallback_model})."
+                        f"'{fallback_provider}' ({resolved_fallback_model})."
                     )
                 fallback_prompt = (
                     prompt
@@ -1259,12 +1283,13 @@ def translate_chapter_chunked(
                         chunk_context,
                         qa_feedback=[feedback[0] + rescue_lyric_guidance],
                         target_lang=resolved_target,
+                        **style_kw,
                     )
                 )
                 raw_chunk, chunk_fb_toks = _invoke_translation_model(
                     fallback_prompt,
                     thinking_level,
-                    model=fallback_model,
+                    model=resolved_fallback_model,
                     provider=fallback_provider,
                     base_url=None,
                     system_instruction=sys_inst,
@@ -1360,7 +1385,7 @@ def translate_chapter_chunked(
     if fallback_chunks:
         fallback_meta = {
             "provider": fallback_provider,
-            "model": fallback_model,
+            "model": resolved_fallback_model,
             "chunks": fallback_chunks,
             "tokens": fallback_tokens,
         }
@@ -1440,6 +1465,8 @@ def heal_chapter_from_initial(
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
     chunk_workers: int = 1,
+    style_guidance: str = "",
+    base_model: str | None = None,
 ) -> dict[str, Any]:
     """Run synchronous self-healing retries (Split Rescue / Guarded Surgery / full retry)."""
     index = int(chapter["index"])
@@ -1449,6 +1476,12 @@ def heal_chapter_from_initial(
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
     effective_pct = _normalize_lookahead_pct(lookahead_pct)
+    style_kw = (
+        {"style_guidance": style_guidance.strip()}
+        if style_guidance and style_guidance.strip()
+        else {}
+    )
+    chunk_workers_kw = {"chunk_workers": chunk_workers} if chunk_workers > 1 else {}
     next_preview = extract_lookahead_preview(
         next_chapter_by_index.get(index) if next_chapter_by_index else None,
         lookahead_pct=effective_pct,
@@ -1462,6 +1495,7 @@ def heal_chapter_from_initial(
         source_lang=resolved_lang,
         **({"target_lang": resolved_target} if resolved_target != "en" else {}),
         next_chapter_preview=next_preview,
+        **style_kw,
     )
     sys_primary = build_system_instruction(resolved_lang, resolved_target)
     sys_surgery = build_paragraph_surgery_system_instruction(
@@ -1470,6 +1504,7 @@ def heal_chapter_from_initial(
 
     primary_tokens = _unpack_tokens(initial_tokens)
     batch_tokens = _unpack_tokens(initial_tokens) if from_batch else (0, 0, 0, 0, 0)
+    heal_tokens = (0, 0, 0, 0, 0)
     fallback_meta = _merge_fallback_meta({}, initial_fallback_meta)
 
     normalized_initial = (
@@ -1600,8 +1635,11 @@ def heal_chapter_from_initial(
                         next_chapter_by_index=next_chapter_by_index,
                         lookahead_pct=effective_pct,
                         **heal_cache_kw,
+                        **chunk_workers_kw,
+                        **style_kw,
                     )
                     primary_tokens = _add_tokens(primary_tokens, toks)
+                    heal_tokens = _add_tokens(heal_tokens, toks)
                     fallback_meta = _merge_fallback_meta(fallback_meta, fb_delta)
                 elif can_surgery_now:
                     blocks = _split_paragraphs(best_attempt["translation"])
@@ -1612,6 +1650,7 @@ def heal_chapter_from_initial(
                         chapter,
                         qa_feedback,
                         source_lang=resolved_lang,
+                        target_lang=resolved_target,
                     )
                     if target_indices and len(target_indices) <= max_surgery_blocks:
                         tried_surgery = True
@@ -1632,6 +1671,7 @@ def heal_chapter_from_initial(
                             target_lang=resolved_target,
                         )
                         primary_tokens = _add_tokens(primary_tokens, toks)
+                        heal_tokens = _add_tokens(heal_tokens, toks)
                         if patched and spliced is not None:
                             translation = spliced
                             did_special = True
@@ -1656,6 +1696,7 @@ def heal_chapter_from_initial(
                                 chapter,
                                 qa_feedback,
                                 source_lang=resolved_lang,
+                                target_lang=resolved_target,
                             )
                             if (
                                 target_indices
@@ -1679,6 +1720,7 @@ def heal_chapter_from_initial(
                                     target_lang=resolved_target,
                                 )
                                 primary_tokens = _add_tokens(primary_tokens, toks)
+                                heal_tokens = _add_tokens(heal_tokens, toks)
                                 if patched and spliced is not None:
                                     translation = spliced
                                     did_special = True
@@ -1716,9 +1758,13 @@ def heal_chapter_from_initial(
                             target_lang=resolved_target,
                             calques=calques,
                             next_chapter_by_index=next_chapter_by_index,
+                            lookahead_pct=effective_pct,
                             **heal_cache_kw,
+                            **chunk_workers_kw,
+                            **style_kw,
                         )
                         primary_tokens = _add_tokens(primary_tokens, toks)
+                        heal_tokens = _add_tokens(heal_tokens, toks)
                         fallback_meta = _merge_fallback_meta(fallback_meta, fb_delta)
                     else:
                         prompt = build_translation_prompt(
@@ -1726,6 +1772,7 @@ def heal_chapter_from_initial(
                             context,
                             qa_feedback,
                             target_lang=resolved_target,
+                            **style_kw,
                         )
                         translation, toks = _invoke_translation_model(
                             prompt,
@@ -1738,10 +1785,11 @@ def heal_chapter_from_initial(
                             **heal_cache_kw,
                         )
                         primary_tokens = _add_tokens(primary_tokens, toks)
+                        heal_tokens = _add_tokens(heal_tokens, toks)
             except llm_client.AnthropicRefusalError as exc:
-                primary_tokens = _add_tokens(
-                    primary_tokens, _usage_dict_to_tuple(exc.usage)
-                )
+                ref_toks = _usage_dict_to_tuple(exc.usage)
+                primary_tokens = _add_tokens(primary_tokens, ref_toks)
+                heal_tokens = _add_tokens(heal_tokens, ref_toks)
                 retries_used = attempt
                 reason = getattr(exc, "reason", None) or "stop_reason='refusal'"
                 qa_feedback = [f"Refusal/summary fallback detected ({reason})"]
@@ -1787,6 +1835,9 @@ def heal_chapter_from_initial(
                     break
                 qa_feedback = issues
 
+    distinct_heal = bool(
+        base_model and heal_model and heal_model != base_model and any(heal_tokens)
+    )
     return _format_chapter_result(
         chapter=chapter,
         context=context,
@@ -1799,6 +1850,11 @@ def heal_chapter_from_initial(
         fallback_meta=fallback_meta,
         source_lang=resolved_lang,
         target_lang=resolved_target,
+        **(
+            {"heal_tokens": heal_tokens, "heal_model": heal_model}
+            if distinct_heal
+            else {}
+        ),
     )
 
 def translate_chapter(
@@ -1823,6 +1879,7 @@ def translate_chapter(
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
     chunk_workers: int = 1,
+    style_guidance: str = "",
 ) -> dict[str, Any]:
     """Translate a single chapter with proactive mega-chapter chunking, QA checks, and healing."""
     index = int(chapter["index"])
@@ -1832,6 +1889,11 @@ def translate_chapter(
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
     effective_pct = _normalize_lookahead_pct(lookahead_pct)
+    style_kw = (
+        {"style_guidance": style_guidance.strip()}
+        if style_guidance and style_guidance.strip()
+        else {}
+    )
     next_preview = extract_lookahead_preview(
         next_chapter_by_index.get(index) if next_chapter_by_index else None,
         lookahead_pct=effective_pct,
@@ -1845,6 +1907,7 @@ def translate_chapter(
         source_lang=resolved_lang,
         **({"target_lang": resolved_target} if resolved_target != "en" else {}),
         next_chapter_preview=next_preview,
+        **style_kw,
     )
     sys_primary = build_system_instruction(resolved_lang, resolved_target)
     initial_fallback_meta: dict[str, Any] = {}
@@ -1886,10 +1949,11 @@ def translate_chapter(
                 lookahead_pct=effective_pct,
                 **ch_cache_kw,
                 **({"chunk_workers": chunk_workers} if chunk_workers > 1 else {}),
+                **style_kw,
             )
         else:
             prompt = build_translation_prompt(
-                chapter, context, qa_feedback=None, target_lang=resolved_target
+                chapter, context, qa_feedback=None, target_lang=resolved_target, **style_kw
             )
             translation, initial_tokens = _invoke_translation_model(
                 prompt,
@@ -1944,6 +2008,13 @@ def translate_chapter(
         heal_kwargs["next_chapter_by_index"] = next_chapter_by_index
     if effective_pct != DEFAULT_LOOKAHEAD_PCT:
         heal_kwargs["lookahead_pct"] = effective_pct
+    if chunk_workers > 1:
+        heal_kwargs["chunk_workers"] = chunk_workers
+    if style_kw:
+        heal_kwargs.update(style_kw)
+    effective_heal_model = heal_model or model
+    if effective_heal_model != model:
+        heal_kwargs["base_model"] = model
     return heal_chapter_from_initial(
         chapter=chapter,
         bible=bible,
@@ -1955,7 +2026,7 @@ def translate_chapter(
         initial_tokens=initial_tokens,
         max_retries=max_retries,
         from_batch=False,
-        heal_model=heal_model or model,
+        heal_model=effective_heal_model,
         paragraph_surgery=paragraph_surgery,
         provider=provider,
         base_url=base_url,
@@ -2052,6 +2123,7 @@ def main(argv: list[str] | None = None) -> int:
             source_lang=resolved_source_lang,
             target_lang=resolved_target_lang,
             lookahead_pct=effective_lookahead_pct,
+            style_guidance=str(getattr(args, "style_guidance", "") or ""),
         )
         print("=== SYSTEM INSTRUCTION ===")
         print(preview["system_instruction"])
@@ -2118,7 +2190,12 @@ def main(argv: list[str] | None = None) -> int:
     args.fallback_provider = resolve_fallback_provider(
         args.provider, args.fallback_provider
     )
-    args.fallback_model = (args.fallback_model or MODEL).strip()
+    if args.fallback_provider:
+        args.fallback_model = llm_client.resolve_model(
+            args.fallback_provider, args.fallback_model
+        )
+    else:
+        args.fallback_model = (args.fallback_model or "").strip() or MODEL
     if args.fallback_provider and args.fallback_provider != args.provider:
         fb_env_error = llm_client.validate_provider_env(args.fallback_provider)
         if fb_env_error:
@@ -2132,6 +2209,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     if getattr(args, "literary_escalation", False):
+        args.escalation_model = llm_client.resolve_model(
+            args.escalation_provider, args.escalation_model
+        )
         esc_env_err = llm_client.validate_provider_env(args.escalation_provider)
         if esc_env_err:
             print(f"FAIL: Literary escalation --escalation-provider {args.escalation_provider}: {esc_env_err}", file=sys.stderr)
@@ -2170,6 +2250,9 @@ def main(argv: list[str] | None = None) -> int:
         lang_call_kw["target_lang"] = resolved_target_lang
     if calques_override is not None or loaded_calques:
         lang_call_kw["calques"] = loaded_calques
+    resolved_style_guidance = str(getattr(args, "style_guidance", "") or "").strip()
+    if resolved_style_guidance:
+        lang_call_kw["style_guidance"] = resolved_style_guidance
 
     recap_by_index = {
         int(recap["index"]): str(recap["recap"])
@@ -2294,7 +2377,12 @@ def main(argv: list[str] | None = None) -> int:
         for idx, rec in results_by_index.items()
     }
     prior_estimated_cost_usd = (
-        _load_prior_estimated_cost(args.out_json)
+        _load_prior_estimated_cost(
+            args.out_json,
+            provider=args.provider,
+            model=args.model,
+            service_tier=effective_service_tier,
+        )
         if (args.repair_critical or args.resume) and pre_existing_count > 0
         else None
     )
@@ -2443,6 +2531,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.batch and not args.repair_critical:
             args._extra_run_cost_usd = scout_total_cost_usd
+            args._scout_summary_meta = scout_summary_meta
+            args._prior_estimated_cost_usd = prior_estimated_cost_usd
+            args._is_partial_run = is_partial_run
+            args._budget_paused = False
             if args.provider == "anthropic":
                 ant_client = llm_client.get_anthropic_client(base_url=args.base_url)
                 run_anthropic_batch_translation(
@@ -2515,6 +2607,7 @@ def main(argv: list[str] | None = None) -> int:
                                 calques=loaded_calques,
                                 accepted_hanzi=repair_accepted_hanzi,
                                 scout_notes=scout_notes_by_index.get(idx),
+                                **({"base_model": args.model} if heal_model != args.model else {}),
                             )
                         except Exception as exc:
                             with _print_lock:
@@ -2671,6 +2764,35 @@ def main(argv: list[str] | None = None) -> int:
             rec = results_by_index.get(idx)
             if rec and "escalation" not in rec:
                 escalation_candidates.append((idx, ch, rec))
+        escalated_this_run: set[int] = set()
+        esc_base_url = (
+            args.base_url if args.escalation_provider == args.provider else None
+        )
+
+        def _escalation_run_spend_usd() -> float:
+            proc_indices: set[int] = (
+                set(completed_this_run)
+                if completed_this_run
+                else {
+                    int(ch["index"])
+                    for ch in pending_chapters
+                    if int(ch["index"]) in results_by_index
+                    and results_by_index[int(ch["index"])]
+                    is not pre_existing_records.get(int(ch["index"]))
+                }
+            )
+            proc_indices.update(escalated_this_run)
+            summary = _compute_partial_run_summary(
+                proc_indices,
+                results_by_index,
+                surgery_indices,
+                pre_tokens_by_index,
+                provider=args.provider,
+                model=args.model,
+                service_tier=effective_service_tier,
+                extra_cost_usd=_unattached_scout_cost(proc_indices),
+            )
+            return float(summary["cost_usd"])
 
         def _run_escalation_item(
             item: tuple[int, dict[str, Any], dict[str, Any]],
@@ -2697,6 +2819,7 @@ def main(argv: list[str] | None = None) -> int:
                 float(rec.get("completeness_ratio") or 0.0),
                 escalation_provider=args.escalation_provider,
                 escalation_model=args.escalation_model,
+                base_url=esc_base_url,
                 scout_notes=ch_notes,
                 service_tier=effective_service_tier,
                 **(
@@ -2719,6 +2842,7 @@ def main(argv: list[str] | None = None) -> int:
             rec = results_by_index.get(idx)
             if rec is not None and esc_meta is not None:
                 rec["escalation"] = esc_meta
+                escalated_this_run.add(idx)
                 if esc_meta.get("accepted"):
                     rec["translation"] = esc_tr
                     rec["qa_issues"] = esc_issues
@@ -2727,19 +2851,69 @@ def main(argv: list[str] | None = None) -> int:
                     if not esc_issues and rec.get("qa_status") == "flagged":
                         rec["qa_status"] = "auto_healed"
 
-        if len(escalation_candidates) > 1 and args.workers > 1:
+        if max_cost is not None and _escalation_run_spend_usd() >= max_cost:
+            budget_paused = True
+            print(
+                f"[Budget Cap] Reached --max-cost before literary escalation "
+                f"(${_escalation_run_spend_usd():.4f} >= ${max_cost:.2f}); pausing cleanly.",
+                flush=True,
+            )
+        elif len(escalation_candidates) > 1 and args.workers > 1:
             with ThreadPoolExecutor(
                 max_workers=min(args.workers, len(escalation_candidates))
             ) as esc_pool:
-                esc_futures = [
-                    esc_pool.submit(_run_escalation_item, item)
-                    for item in escalation_candidates
-                ]
-                for fut in as_completed(esc_futures):
-                    _apply_escalation_result(fut.result())
+                esc_iter = iter(escalation_candidates)
+                esc_in_flight: set[Any] = set()
+                esc_max = min(args.workers, len(escalation_candidates))
+                for _ in range(esc_max):
+                    nxt_item = next(esc_iter, None)
+                    if nxt_item is None:
+                        break
+                    esc_in_flight.add(esc_pool.submit(_run_escalation_item, nxt_item))
+                while esc_in_flight:
+                    done_esc, esc_in_flight = wait(
+                        esc_in_flight, return_when=FIRST_COMPLETED
+                    )
+                    for fut in done_esc:
+                        _apply_escalation_result(fut.result())
+                        if max_cost is not None and not budget_paused:
+                            spent_now = _escalation_run_spend_usd()
+                            if spent_now >= max_cost:
+                                budget_paused = True
+                                print(
+                                    f"[Budget Cap] Reached --max-cost during literary escalation "
+                                    f"(${spent_now:.4f} >= ${max_cost:.2f}); pausing cleanly.",
+                                    flush=True,
+                                )
+                        if not budget_paused:
+                            nxt_item = next(esc_iter, None)
+                            if nxt_item is not None:
+                                esc_in_flight.add(
+                                    esc_pool.submit(_run_escalation_item, nxt_item)
+                                )
         else:
             for item in escalation_candidates:
+                if max_cost is not None:
+                    spent_now = _escalation_run_spend_usd()
+                    if spent_now >= max_cost:
+                        budget_paused = True
+                        print(
+                            f"[Budget Cap] Reached --max-cost during literary escalation "
+                            f"(${spent_now:.4f} >= ${max_cost:.2f}); pausing cleanly.",
+                            flush=True,
+                        )
+                        break
                 _apply_escalation_result(_run_escalation_item(item))
+                if max_cost is not None and not budget_paused:
+                    spent_now = _escalation_run_spend_usd()
+                    if spent_now >= max_cost:
+                        budget_paused = True
+                        print(
+                            f"[Budget Cap] Reached --max-cost during literary escalation "
+                            f"(${spent_now:.4f} >= ${max_cost:.2f}); pausing cleanly.",
+                            flush=True,
+                        )
+                        break
 
     enable_tl_notes = bool(getattr(args, "tl_notes", False))
     for idx, rec in results_by_index.items():
@@ -2855,17 +3029,23 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Saved JSON: {args.out_json}")
 
     if args.out_epub is not None:
-        epub_summary = _export_epub_from_json(
-            in_json=args.out_json,
-            out_epub=args.out_epub,
-            title=args.title,
-            author=args.author,
-            cover=getattr(args, "cover", None),
-            description=getattr(args, "description", None),
-            tags=getattr(args, "tags", None),
-            target_lang=resolved_target_lang if resolved_target_lang != "en" else None,
-        )
-        print(f"Saved EPUB: {epub_summary['out']}")
+        if budget_paused:
+            print(
+                f"Skipped EPUB export ({args.out_epub}) because run paused at --max-cost; "
+                "resume to finish remaining chapters and export the complete EPUB."
+            )
+        else:
+            epub_summary = _export_epub_from_json(
+                in_json=args.out_json,
+                out_epub=args.out_epub,
+                title=args.title,
+                author=args.author,
+                cover=getattr(args, "cover", None),
+                description=getattr(args, "description", None),
+                tags=getattr(args, "tags", None),
+                target_lang=resolved_target_lang if resolved_target_lang != "en" else None,
+            )
+            print(f"Saved EPUB: {epub_summary['out']}")
 
     return 0
 

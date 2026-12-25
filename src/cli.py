@@ -69,7 +69,17 @@ COVER_THEMES = (
     "obsidian",
 )
 
-EXPORT_FORMATS = ("epub", "html", "bilingual_html", "bilingual_md", "all")
+EXPORT_FORMATS = (
+    "epub",
+    "html",
+    "bilingual_html",
+    "bilingual_md",
+    "bilingual_epub",
+    "read_along_epub",
+    "anki",
+    "all",
+)
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 HANZI_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -99,10 +109,22 @@ def _load_catalog(catalog_path: Path) -> list[dict[str, str]]:
 def _save_catalog(catalog_path: Path, entries: list[dict[str, str]]) -> None:
     """Atomically save catalog.json with UTF-8 encoding."""
     catalog_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = catalog_path.with_suffix(".json.tmp")
+    tmp_path = catalog_path.with_name(
+        f"{catalog_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    )
     content = json.dumps(entries, ensure_ascii=False, indent=2) + "\n"
-    tmp_path.write_text(content, encoding="utf-8")
-    os.replace(tmp_path, catalog_path)
+    try:
+        with tmp_path.open("wb") as fh:
+            fh.write(content.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        app_paths.replace_file_with_retry(tmp_path, catalog_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _lookup_book_meta(slug: str, catalog_path: Path, state_file: Path) -> dict[str, str]:
@@ -472,6 +494,10 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         ("anthropic", "anthropic"),
         ("beautifulsoup4", "bs4"),
         ("requests", "requests"),
+        ("pypdf", "pypdf"),
+        ("defusedxml", "defusedxml"),
+        ("cryptography", "cryptography"),
+        ("edge-tts", "edge_tts"),
     ]
     missing_pkgs: list[str] = []
     print("\nPackages:")
@@ -488,9 +514,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
             print(f"  - {dist_name:<15}: OK ({ver})")
 
     pil_spec = importlib.util.find_spec("PIL")
-    print(f"  - {'Pillow (opt)':<15}: {'OK' if pil_spec is not None else 'not installed'}")
-    edge_spec = importlib.util.find_spec("edge_tts")
-    print(f"  - {'edge-tts (opt)':<15}: {'OK' if edge_spec is not None else 'not installed'}")
+    print(f"  - {'Pillow (rec)':<15}: {'OK' if pil_spec is not None else 'not installed'}")
     ffmpeg_path = shutil.which("ffmpeg")
     if not ffmpeg_path:
         try:
@@ -586,7 +610,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     except Exception:
         pass
 
-    web_dir = REPO_ROOT / "web"
+    web_dir = app_paths.get_web_dir(REPO_ROOT)
     web_index = web_dir / "index.html"
 
     print("\nWorkspace:")
@@ -695,8 +719,11 @@ def _cmd_catalog(args: argparse.Namespace) -> int:
 
     if args.catalog_action == "add":
         slug = args.slug.strip()
-        if not slug:
-            print("FAIL: --slug cannot be empty.", file=sys.stderr)
+        if not slug or not SLUG_RE.fullmatch(slug):
+            print(
+                f"FAIL: Invalid --slug {slug!r}; must match ^[a-z0-9][a-z0-9_-]*$.",
+                file=sys.stderr,
+            )
             return 1
         if any(e.get("slug") == slug for e in entries):
             print(f"FAIL: Slug '{slug}' already exists in {catalog_path}.", file=sys.stderr)
@@ -1038,14 +1065,14 @@ def _cmd_cover(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    """Export a translated book in epub, html, bilingual_html, bilingual_md, or all formats."""
+    """Export a translated book in epub, html, bilingual, read-along SMIL, anki, or all formats."""
     slug = args.slug.strip()
     work_book_dir = REPO_ROOT / "work" / slug
     translated_json = work_book_dir / "translated.json"
     chapters_json = work_book_dir / "chapters.json"
     bible_json = work_book_dir / "story_bible.json"
 
-    if not translated_json.is_file():
+    if args.format != "anki" and not translated_json.is_file():
         print(f"FAIL: Translated JSON not found: {translated_json}", file=sys.stderr)
         return 1
 
@@ -1060,6 +1087,71 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
     resolved_cover = cover_path if cover_path.is_file() else None
 
+    def _export_extended_format(fmt_name: str) -> bool:
+        if fmt_name == "bilingual_epub":
+            bi_mod = importlib.import_module("bilingual_epub")
+            out_bi_epub = work_book_dir / f"{slug}_bilingual.epub"
+            res = bi_mod.export_bilingual_epub(
+                work_book_dir,
+                out_bi_epub,
+                title=meta.get("en_title") or slug,
+                author=meta.get("author") or "Unknown",
+                target_lang=getattr(args, "target_lang", None),
+                cover_path=resolved_cover,
+            )
+            print(f"Exported bilingual_epub: {res.get('out') or out_bi_epub}")
+            return True
+        if fmt_name == "read_along_epub":
+            smil_mod = importlib.import_module("smil_epub")
+            out_smil = work_book_dir / f"{slug}_read_along.epub"
+            res = smil_mod.export_read_along_epub(
+                work_book_dir,
+                out_smil,
+                title=meta.get("en_title") or slug,
+                author=meta.get("author") or "Unknown",
+                target_lang=getattr(args, "target_lang", None) or "en",
+                cover_path=resolved_cover,
+            )
+            print(f"Exported read_along_epub: {res.get('out') or out_smil}")
+            return True
+        if fmt_name == "anki":
+            bi_mod = importlib.import_module("bilingual_epub")
+            lib_state: dict[str, Any] | None = None
+            lib_state_path = REPO_ROOT / "work" / "_library_state.json"
+            if lib_state_path.is_file():
+                try:
+                    loaded = json.loads(lib_state_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        lib_state = loaded
+                except (OSError, json.JSONDecodeError):
+                    lib_state = None
+            tsv_text = bi_mod.export_anki_tsv(
+                work_book_dir,
+                book_title=meta.get("en_title") or slug,
+                library_state=lib_state,
+            )
+            out_tsv = work_book_dir / f"{slug}_anki.tsv"
+            out_tsv.parent.mkdir(parents=True, exist_ok=True)
+            tmp_tsv = out_tsv.with_name(
+                f"{out_tsv.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            )
+            try:
+                tmp_tsv.write_text(tsv_text, encoding="utf-8")
+                app_paths.replace_file_with_retry(tmp_tsv, out_tsv)
+            finally:
+                if tmp_tsv.exists():
+                    try:
+                        tmp_tsv.unlink()
+                    except OSError:
+                        pass
+            print(f"Exported anki: {out_tsv}")
+            return True
+        return False
+
+    if args.format in ("bilingual_epub", "read_along_epub", "anki"):
+        _export_extended_format(args.format)
+        return 0
+
     exporters_mod: Any = None
     try:
         exporters_mod = importlib.import_module("exporters")
@@ -1073,7 +1165,15 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
     if exporters_mod is not None:
         formats_to_run = (
-            ["epub", "html", "bilingual_html", "bilingual_md"]
+            [
+                "epub",
+                "html",
+                "bilingual_html",
+                "bilingual_md",
+                "bilingual_epub",
+                "read_along_epub",
+                "anki",
+            ]
             if args.format == "all"
             else [args.format]
         )
@@ -1145,6 +1245,10 @@ def _cmd_export(args: argparse.Namespace) -> int:
         }
         any_ran = False
         for fmt in formats_to_run:
+            if fmt in ("bilingual_epub", "read_along_epub", "anki"):
+                if _export_extended_format(fmt):
+                    any_ran = True
+                continue
             fn_names, default_out, primary_out_key = fn_map[fmt]
             fn = None
             for candidate_name in fn_names:
@@ -1349,6 +1453,8 @@ def _cmd_audiobook(args: argparse.Namespace) -> int:
         ambient_audio=getattr(args, "ambient_audio", None),
         ambient_volume=float(getattr(args, "ambient_volume", 0.12)),
         intro_chime=bool(getattr(args, "intro_chime", False)),
+        loudnorm=not bool(getattr(args, "no_loudnorm", False)),
+        instructions=getattr(args, "instructions", None),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
@@ -1963,7 +2069,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--slug", default="", help="Book slug in work/<slug>/.")
     p_ab.add_argument(
         "--backend",
-        choices=["edge", "openai", "gemini", "sapi", "silent", "piper", "kokoro", "elevenlabs", "openai_compat"],
+        choices=["edge", "openai", "gemini", "sapi", "silent", "piper", "kokoro", "elevenlabs", "openai_compat", "qwen3_tts"],
         default="edge",
         help="TTS backend (default: edge).",
     )
@@ -1976,11 +2082,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--force", action="store_true", default=False, help="Re-synthesize cached chapter MP3s.")
     p_ab.add_argument("--multi-voice", action="store_true", default=False, help="Enable multi-voice character casting.")
     p_ab.add_argument("--llm-dialogue-tagger", action="store_true", default=False, help="Refine multi-voice dialogue attribution with a fast LLM pass.")
-    p_ab.add_argument("--tagger-provider", default="anthropic", help="LLM provider for dialogue tagging (anthropic, gemini, deepseek, local).")
+    p_ab.add_argument("--tagger-provider", default="anthropic", help="LLM provider for dialogue tagging (anthropic, gemini, deepseek, local, openai).")
     p_ab.add_argument("--tagger-model", default=None, help="Optional LLM model override for dialogue tagging.")
     p_ab.add_argument("--ambient-audio", type=Path, default=None, help="Optional ambient background audio track.")
     p_ab.add_argument("--ambient-volume", type=float, default=0.12, help="Ambient mix volume (default: 0.12).")
     p_ab.add_argument("--intro-chime", action="store_true", default=False, help="Prepend subtle chapter intro chime.")
+    p_ab.add_argument("--no-loudnorm", action="store_true", default=False, help="Disable FFmpeg EBU R128 loudness normalization during mastering.")
+    p_ab.add_argument("--instructions", default=None, help="Optional voice design / style instructions (e.g. for Qwen3-TTS).")
     p_ab.add_argument("--list-backends", action="store_true", default=False, help="Print available TTS backends and voices.")
 
     # analytics
@@ -2075,7 +2183,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ocr.add_argument("path", help="Image file, folder of images, or .cbz/.zip archive.")
     p_ocr.add_argument("--slug", default=None, help="Target book slug.")
     p_ocr.add_argument("--source-lang", choices=["auto", *lang_profiles.SUPPORTED_SOURCE_LANGS], default="auto")
-    p_ocr.add_argument("--provider", choices=["gemini", "anthropic", "openai", "local", "tesseract"], default="gemini")
+    p_ocr.add_argument("--provider", choices=["gemini", "anthropic", "openai", "deepseek", "local", "tesseract"], default="gemini")
     p_ocr.add_argument("--model", default=None, help="Optional Vision model override.")
     p_ocr.add_argument("--mode", choices=["novel_page", "manga_panel"], default="novel_page")
 
@@ -2154,10 +2262,6 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_db(args)
     if cmd == "ocr":
         return _cmd_ocr(args)
-    if cmd == "repair":
-        return _cmd_repair(args.rest)
-    if cmd in SCRIPT_MAP:
-        return _cmd_forward_script(SCRIPT_MAP[cmd], args.rest)
 
     parser.print_help()
     return 1

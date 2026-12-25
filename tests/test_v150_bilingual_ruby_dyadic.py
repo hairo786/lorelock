@@ -844,8 +844,9 @@ class TestBilingualEpub3AndAnkiExport(unittest.TestCase):
             self.assertEqual(lines[0], "#separator:tab")
             self.assertEqual(lines[1], "#html:false")
             self.assertEqual(lines[2], "#columns:Front\tBack\tReading\tContext\tTags")
+            self.assertEqual(lines[3], "#tags column:5")
 
-            data_rows = lines[3:]
+            data_rows = lines[4:]
             # 3 characters + 2 lore + 3 hierarchy tiers + 1 highlight + 1 bookmark = 10 rows
             self.assertEqual(len(data_rows), 10)
             for row in data_rows:

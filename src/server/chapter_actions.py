@@ -204,6 +204,12 @@ def retranslate_chapter_preview(
         )
 
     load_dotenv(work_root.parent / ".env", override=False)
+    try:
+        import secret_store
+
+        secret_store.load_secrets_into_env(work_root.parent, override=False)
+    except Exception:
+        pass
 
     effective_provider = (provider or "anthropic").strip().lower()
     explicit_model = model.strip() if isinstance(model, str) and model.strip() else None
@@ -245,7 +251,6 @@ def retranslate_chapter_preview(
     bible_path = resolve_contained_path(book_dir, "story_bible.json")
     translated_path = resolve_contained_path(book_dir, "translated.json")
     subtext_path = resolve_contained_path(book_dir, "subtext_notes.json")
-    calques_path = work_root.parent / "calques.json"
 
     chapters = _load_chapters_list(chapters_path)
     idx_int = int(index)
@@ -265,7 +270,17 @@ def retranslate_chapter_preview(
     before_text = _load_before_translation(translated_path, idx_int)
 
     t_mod = importlib.import_module("03_translate")
-    calques = t_mod.load_calques(calques_path) if calques_path.is_file() else {}
+    resolved_lang = t_mod._resolve_chapter_source_lang(chapter, "auto")
+    resolved_target = t_mod.lang_profiles.normalize_target_lang(
+        str(bible.get("target_lang") or "en")
+    )
+    calques_fname = {"ja": "calques_ja.json", "ko": "calques_ko.json"}.get(
+        resolved_lang, "calques.json"
+    )
+    calques_path = work_root.parent / calques_fname
+    if not calques_path.is_file() and calques_fname != "calques.json":
+        calques_path = work_root.parent / "calques.json"
+    calques = _resolve_book_calques(work_root, t_mod, resolved_lang)
     ch_scout_notes = (
         t_mod.load_subtext_notes_checkpoint(subtext_path).get(idx_int)
         if subtext_path.is_file()
@@ -274,7 +289,7 @@ def retranslate_chapter_preview(
 
     raw_title = str(chapter.get("title", ""))
     raw_text = str(chapter.get("text", ""))
-    hanzi_count = t_mod._chapter_hanzi_count(chapter)
+    hanzi_count = t_mod._chapter_hanzi_count(chapter, source_lang=resolved_lang)
 
     base_context = t_mod.build_chapter_context(
         chapter,
@@ -282,6 +297,8 @@ def retranslate_chapter_preview(
         recap_by_index,
         calques=calques,
         scout_notes=ch_scout_notes,
+        source_lang=resolved_lang,
+        target_lang=resolved_target,
     )
     required_glossary = base_context["required_glossary"]
 
@@ -292,6 +309,8 @@ def retranslate_chapter_preview(
             required_glossary,
             raw_text=raw_text,
             raw_title=raw_title,
+            source_lang=resolved_lang,
+            target_lang=resolved_target,
         )
     else:
         qa_before, word_count_before, ratio_before = [], 0, 0.0
@@ -451,6 +470,8 @@ def retranslate_chapter_preview(
         required_glossary,
         raw_text=raw_text,
         raw_title=raw_title,
+        source_lang=resolved_lang,
+        target_lang=resolved_target,
     )
 
     diff_lines = list(
@@ -761,6 +782,12 @@ def retranslate_paragraph_preview(
 
     work_root = Path(work_dir)
     load_dotenv(work_root.parent / ".env", override=False)
+    try:
+        import secret_store
+
+        secret_store.load_secrets_into_env(work_root.parent, override=False)
+    except Exception:
+        pass
 
     effective_provider = (provider or "anthropic").strip().lower()
     if effective_provider not in llm_client.PROVIDERS:

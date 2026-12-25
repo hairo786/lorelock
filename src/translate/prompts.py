@@ -622,6 +622,7 @@ def build_chapter_context(
     source_lang: str = "auto",
     target_lang: str = "en",
     next_chapter_preview: str | None = None,
+    style_guidance: str = "",
 ) -> dict[str, Any]:
     """Pre-filter Story Bible context, calques, lookahead preview, and subtext scout notes."""
     source_blob = f"{chapter['title']}\n{chapter['text']}"
@@ -650,6 +651,11 @@ def build_chapter_context(
             ak = _term_match_key(str(alias))
             if ak:
                 locked_source_keys.add(ak)
+    for ladder in matched["hierarchies"]:
+        for tier in ladder.get("tiers", []):
+            tk = _term_match_key(str(tier.get("zh", "")))
+            if tk:
+                locked_source_keys.add(tk)
     for entry in matched["lore_entries"]:
         lk = _term_match_key(str(entry.get("zh", "")))
         if lk:
@@ -696,6 +702,9 @@ def build_chapter_context(
     }
     if bible_target_lang is not None:
         ctx["bible_target_lang"] = bible_target_lang
+    cleaned_style = str(style_guidance or "").strip()
+    if cleaned_style:
+        ctx["style_guidance"] = cleaned_style
     return ctx
 
 def build_book_cache_prefix(
@@ -843,6 +852,7 @@ def build_translation_prompt(
     qa_feedback: list[str] | None = None,
     *,
     target_lang: str = "en",
+    style_guidance: str = "",
 ) -> str:
     """Format chapter source text and filtered Story Bible context into a prompt."""
     wp = context["world_profile"]
@@ -859,6 +869,16 @@ def build_translation_prompt(
             f"Target Language: {t_profile.name} ({t_profile.native_name})"
         )
     sections.append("")
+
+    eff_style = str(style_guidance or context.get("style_guidance") or "").strip()
+    if eff_style:
+        sections.extend(
+            [
+                "=== CUSTOM STYLE GUIDANCE ===",
+                eff_style,
+                "",
+            ]
+        )
 
     if context["prev_recap"]:
         sections.extend(
@@ -1015,6 +1035,7 @@ def build_chapter_prompt_preview(
     source_lang: str = "auto",
     target_lang: str = "en",
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
+    style_guidance: str = "",
 ) -> dict[str, Any]:
     """Build a zero-cost preview of system_instruction, user_prompt, context, and prompt stats."""
     resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
@@ -1032,6 +1053,7 @@ def build_chapter_prompt_preview(
         source_lang=resolved_lang,
         target_lang=resolved_target,
         next_chapter_preview=next_preview,
+        style_guidance=style_guidance,
     )
     system_instruction = build_system_instruction(resolved_lang, resolved_target)
     user_prompt = build_translation_prompt(
@@ -1039,6 +1061,7 @@ def build_chapter_prompt_preview(
         context,
         qa_feedback=None,
         target_lang=resolved_target,
+        style_guidance=style_guidance,
     )
     total_chars = len(system_instruction) + len(user_prompt)
     stats = {

@@ -1,10 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for building the standalone Windows LoreLock Studio bundle."""
 
+import importlib.util
+import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve()
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
 SRC_MODULES = [
     "00_smoke_test",
@@ -46,6 +50,8 @@ SRC_MODULES = [
 hidden_imports = list(SRC_MODULES)
 for pkg in ("server", "translate", "google.genai", "anthropic", "openai", "pydantic", "defusedxml", "cryptography", "edge_tts", "aiohttp"):
     hidden_imports.extend(collect_submodules(pkg))
+if importlib.util.find_spec("PIL") is not None:
+    hidden_imports.extend(collect_submodules("PIL"))
 hidden_imports.extend(["dotenv", "bs4", "pypdf", "requests", "sqlite3", "ssl"])
 # Deduplicate while preserving order
 hidden_imports = list(dict.fromkeys(hidden_imports))

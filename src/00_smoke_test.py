@@ -114,7 +114,7 @@ def test_provider_connection(
         }
 
     resolved_dir = Path(data_dir).resolve() if data_dir is not None else app_paths.get_data_dir()
-    resolved_model = "tts-1" if prov == "openai" else llm_client.resolve_model(prov, model)
+    resolved_model = llm_client.resolve_model(prov, model)
     effective_key, known_secrets = _resolve_provider_key(
         prov,
         explicit_key=api_key,
@@ -133,20 +133,6 @@ def test_provider_connection(
 
     t0 = time.monotonic()
     try:
-        if prov == "openai":
-            from openai import OpenAI
-
-            client = OpenAI(api_key=effective_key)
-            client.models.retrieve("tts-1")
-            latency_ms = int(round((time.monotonic() - t0) * 1000))
-            return {
-                "ok": True,
-                "provider": prov,
-                "model": "tts-1",
-                "latency_ms": latency_ms,
-                "message": f"Connected (tts-1, {latency_ms}ms)",
-            }
-
         if prov == "gemini":
             from google import genai
             from google.genai import types
@@ -174,7 +160,7 @@ def test_provider_connection(
                 "message": f"Connected ({resolved_model}, {latency_ms}ms)",
             }
 
-        if prov in ("deepseek", "local", "openrouter"):
+        if prov in ("deepseek", "local", "openrouter", "openai"):
             client = llm_client.get_openai_client(
                 prov,
                 base_url=base_url,
@@ -238,6 +224,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional model override for the selected provider.",
     )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Optional base URL override for OpenAI-compatible providers.",
+    )
     return parser
 
 
@@ -254,19 +245,6 @@ def main(argv: list[str] | None = None) -> None:
     secret_store.load_secrets_into_env(data_dir, override=False)
     args = build_parser().parse_args(argv)
     provider = str(args.provider or "gemini").strip().lower()
-
-    if provider == "openai":
-        api_key = os.getenv("OPENAI_API_KEY", "").strip()
-        if not api_key:
-            raise RuntimeError("OPENAI_API_KEY is missing. Set it in .env or environment variables.")
-        from openai import OpenAI
-
-        client = OpenAI(api_key=api_key)
-        client.models.retrieve("tts-1")
-        print("Provider: openai")
-        print("Model: tts-1")
-        print("Status: OK (API key verified for TTS)")
-        return
 
     err = llm_client.validate_provider_env(provider)
     if err:
@@ -305,8 +283,11 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Thought tokens: {thought_tokens}")
         return
 
-    if provider in ("deepseek", "local", "openrouter"):
-        client = llm_client.get_openai_client(provider)
+    if provider in ("deepseek", "local", "openrouter", "openai"):
+        if args.base_url:
+            client = llm_client.get_openai_client(provider, base_url=args.base_url)
+        else:
+            client = llm_client.get_openai_client(provider)
         translation, usage = llm_client.call_openai_prose(
             client,
             provider=provider,

@@ -301,6 +301,7 @@ export function createSelectionController({
               <select id="rp-provider" class="reader-control" style="width:100%;">
                 <option value="anthropic">anthropic</option>
                 <option value="gemini">gemini</option>
+                <option value="openai">openai</option>
                 <option value="deepseek">deepseek</option>
                 <option value="openrouter">openrouter</option>
                 <option value="local">local</option>

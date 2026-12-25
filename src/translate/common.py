@@ -360,6 +360,9 @@ def _format_chapter_result(
     *,
     source_lang: str = "auto",
     target_lang: str = "en",
+    heal_tokens: tuple[int, ...] = (0, 0, 0, 0, 0),
+    heal_model: str | None = None,
+    batch_cache_ttl: str | None = None,
     _facade: Any = None,
 ) -> dict[str, Any]:
     """Build the standardized per-chapter JSON payload and log status."""
@@ -427,6 +430,21 @@ def _format_chapter_result(
         if b_cache_write:
             batch_payload["cache_write_input"] = b_cache_write
         result["batch_tokens"] = batch_payload
+        if batch_cache_ttl and str(batch_cache_ttl).strip().lower() == "1h":
+            result["batch_cache_ttl"] = "1h"
+    h_in, h_out, h_thought, h_cached, h_cache_write = _unpack_tokens(heal_tokens)
+    if heal_model and any((h_in, h_out, h_thought, h_cached, h_cache_write)):
+        heal_payload: dict[str, int] = {
+            "input": h_in,
+            "output": h_out,
+            "thought": h_thought,
+        }
+        if h_cached:
+            heal_payload["cached_input"] = h_cached
+        if h_cache_write:
+            heal_payload["cache_write_input"] = h_cache_write
+        result["heal_model"] = str(heal_model)
+        result["heal_tokens"] = heal_payload
     if fallback_meta and fallback_meta.get("chunks"):
         fb_in, fb_out, fb_thought, fb_cached, fb_write = _unpack_tokens(
             tuple(fallback_meta.get("tokens") or (0, 0, 0, 0, 0))

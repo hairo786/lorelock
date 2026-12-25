@@ -112,6 +112,7 @@ class OpsRoutesMixin:
                     {
                         "chapters_count": int(book_est["chapters_count"]),
                         "total_hanzi": int(book_est["total_hanzi"]),
+                        "source_lang": str(book_est.get("source_lang") or payload.get("source_lang") or "zh"),
                         "subtext_scout": est_opts["subtext_scout"],
                         "literary_escalation": est_opts["literary_escalation"],
                     },
@@ -142,6 +143,7 @@ class OpsRoutesMixin:
                 {
                     "chapters_count": chapters_count,
                     "total_hanzi": total_hanzi,
+                    "source_lang": str(payload.get("source_lang") or "zh"),
                     "subtext_scout": est_opts["subtext_scout"],
                     "literary_escalation": est_opts["literary_escalation"],
                 },
@@ -228,18 +230,7 @@ class OpsRoutesMixin:
                 self._assert_book_access(handler, item_slug)
         if target_slug:
             valid_slug = validate_slug(target_slug)
-            if clean_type == "fetch":
-                target_ws = self._resolve_write_workspace(
-                    handler, options.get("workspace_id") or options.get("workspace")
-                )
-                if any(e["slug"] == valid_slug for e in self.store.list_catalog()):
-                    self._assert_book_access(handler, valid_slug)
-                else:
-                    # Pre-register or tag fetched book workspace if requested
-                    if target_ws != DEFAULT_WORKSPACE_ID:
-                        options["workspace_id"] = target_ws
-            else:
-                self._assert_book_access(handler, valid_slug)
+            self._assert_book_access(handler, valid_slug)
         summary = self.jobs.start_job(str(job_type or ""), slug=slug, options=options)
         send_json(handler, 201, summary)
 

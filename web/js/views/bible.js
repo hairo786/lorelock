@@ -74,7 +74,7 @@ function ensureStyles() {
     .bb-select:focus,
     .bb-input:focus,
     .bb-textarea:focus {
-      border-color: var(--accent, #6366f1);
+      border-color: var(--accent-gold, #d4a853);
     }
     .bb-textarea {
       width: 100%;
@@ -112,12 +112,12 @@ function ensureStyles() {
       cursor: not-allowed;
     }
     .bb-btn-primary {
-      background: var(--accent, #6366f1);
-      border-color: var(--accent, #6366f1);
-      color: #ffffff;
+      background: var(--accent-gold, #d4a853);
+      border-color: var(--accent-gold, #d4a853);
+      color: var(--text-inverse, #0f1218);
     }
     .bb-btn-primary:hover:not(:disabled) {
-      background: var(--accent-hover, #5254e6);
+      background: var(--accent-gold-hover, #e0b868);
     }
     .bb-btn-danger {
       background: rgba(239, 68, 68, 0.12);
@@ -211,8 +211,8 @@ function ensureStyles() {
       background: var(--bg-elevated, #212632);
     }
     .bb-tab-btn.active {
-      background: var(--accent, #6366f1);
-      color: #ffffff;
+      background: var(--accent-gold, #d4a853);
+      color: var(--text-inverse, #0f1218);
     }
     .bb-tab-count {
       font-size: 0.72rem;
@@ -331,7 +331,7 @@ function ensureStyles() {
     .bb-en {
       font-size: 0.9rem;
       font-weight: 600;
-      color: var(--accent-light, #818cf8);
+      color: var(--accent-blue, #60a5fa);
     }
     .bb-meta-line {
       font-size: 0.8rem;
@@ -432,7 +432,7 @@ function ensureStyles() {
       border-radius: 8px;
     }
     .bb-recap-row.bb-dirty {
-      border-color: var(--accent, #6366f1);
+      border-color: var(--accent-gold, #d4a853);
     }
     .bb-recap-idx {
       font-weight: 700;
@@ -534,7 +534,7 @@ function ensureStyles() {
     .bb-prop-snippet {
       margin-top: 4px;
       padding: 4px 8px;
-      border-left: 2px solid var(--accent, #6366f1);
+      border-left: 2px solid var(--accent-gold, #d4a853);
       color: var(--text-muted, #9aa4b5);
       white-space: pre-wrap;
       overflow-wrap: anywhere;
@@ -600,7 +600,7 @@ function ensureStyles() {
       width: 10px;
       height: 10px;
       border-radius: 999px;
-      background: var(--accent, #6366f1);
+      background: var(--accent-gold, #d4a853);
       border: 2px solid var(--bg-surface, #171a21);
     }
     .bb-series-grid {
@@ -1963,13 +1963,13 @@ export async function render(container, params = {}) {
         if (!p1 || !p2) return '';
         const isHighlighted = !selectedNode || e.source === selectedNode.id || e.target === selectedNode.id;
         const opacity = selectedNode ? (isHighlighted ? 0.95 : 0.14) : 0.55;
-        const stroke = isHighlighted && selectedNode ? '#d4a853' : '#64748b';
+        const stroke = isHighlighted && selectedNode ? 'var(--accent-gold, #d4a853)' : 'var(--text-muted, #64748b)';
         const strokeWidth = isHighlighted && selectedNode ? 2.4 : 1.5;
         const mx = Math.round((p1.x + p2.x) / 2);
         const my = Math.round((p1.y + p2.y) / 2);
         const labelHtml =
           isHighlighted && (selectedNode || edges.length <= 14) && e.relation
-            ? `<text x="${mx}" y="${my - 5}" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="system-ui, sans-serif">${escapeHtml(
+            ? `<text x="${mx}" y="${my - 5}" text-anchor="middle" fill="var(--text-secondary, #cbd5e1)" font-size="10.5" font-family="system-ui, sans-serif">${escapeHtml(
                 e.relation.length > 22 ? `${e.relation.slice(0, 21)}…` : e.relation
               )}</text>`
             : '';
@@ -1999,9 +1999,9 @@ export async function render(container, params = {}) {
         const shortName = n.label.length > 18 ? `${n.label.slice(0, 17)}…` : n.label;
         return `
           <g class="bb-graph-node" data-bb-graph-node="${escapeHtml(n.id)}" opacity="${isDimmed ? '0.28' : '1'}" tabindex="0" role="button" aria-label="${escapeHtml(n.label)}">
-            <circle cx="${p.x}" cy="${p.y}" r="${r}" fill="#171c26" stroke="${isSelected ? '#f8fafc' : color}" stroke-width="${isSelected ? 3.5 : 2.2}" />
-            <text x="${p.x}" y="${p.y + 4}" text-anchor="middle" fill="#f1f5f9" font-size="11" font-weight="700" font-family="system-ui, sans-serif">${escapeHtml(initials)}</text>
-            <text x="${p.x}" y="${p.y + r + 14}" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="${isSelected ? '700' : '500'}" font-family="system-ui, sans-serif">${escapeHtml(shortName)}</text>
+            <circle cx="${p.x}" cy="${p.y}" r="${r}" fill="var(--bg-surface, #171c26)" stroke="${isSelected ? 'var(--text-primary, #f8fafc)' : color}" stroke-width="${isSelected ? 3.5 : 2.2}" />
+            <text x="${p.x}" y="${p.y + 4}" text-anchor="middle" fill="var(--text-primary, #f1f5f9)" font-size="11" font-weight="700" font-family="system-ui, sans-serif">${escapeHtml(initials)}</text>
+            <text x="${p.x}" y="${p.y + r + 14}" text-anchor="middle" fill="var(--text-primary, #e2e8f0)" font-size="11.5" font-weight="${isSelected ? '700' : '500'}" font-family="system-ui, sans-serif">${escapeHtml(shortName)}</text>
           </g>
         `;
       })
@@ -2099,7 +2099,7 @@ export async function render(container, params = {}) {
               <div class="bb-graph-layout">
                 <div class="bb-graph-svg-wrap">
                   <svg class="bb-graph-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Character Relationship Graph">
-                    <circle cx="${cx}" cy="${cy}" r="155" fill="none" stroke="rgba(148,163,184,0.10)" stroke-dasharray="4 6" />
+                    <circle cx="${cx}" cy="${cy}" r="155" fill="none" stroke="var(--border-subtle, rgba(148,163,184,0.16))" stroke-dasharray="4 6" />
                     ${svgEdgesHtml}
                     ${svgNodesHtml}
                   </svg>
@@ -2137,7 +2137,7 @@ export async function render(container, params = {}) {
                         <div class="bb-timeline-item">
                           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
                             <div>
-                              <strong style="color:var(--accent-light, #818cf8);">Chapter ${escapeHtml(String(item.chapter))}</strong>
+                              <strong style="color:var(--accent-blue, #60a5fa);">Chapter ${escapeHtml(String(item.chapter))}</strong>
                               ${item.title ? `<span style="margin-left:6px; font-weight:600;">${escapeHtml(item.title)}</span>` : ''}
                             </div>
                             <a href="#/reader/${encodeURIComponent(state.slug)}/${encodeURIComponent(String(item.chapter))}" class="bb-btn bb-btn-sm">Read Ch. ${escapeHtml(String(item.chapter))} &rarr;</a>
@@ -3918,7 +3918,8 @@ export async function render(container, params = {}) {
     }
   };
   const onBibleBeforeUnload = (e) => {
-    if (state.wpDirty) {
+    const hasRecapDrafts = state.recapDrafts instanceof Map && state.recapDrafts.size > 0;
+    if (state.wpDirty || state.pronDirty || hasRecapDrafts) {
       e.preventDefault();
       e.returnValue = '';
     }

@@ -39,6 +39,10 @@ import {
 const SUPPORTED_EXTENSIONS = ".txt,.epub,.md,.zip,.docx,.html,.htm,.mhtml,.pdf,.cbz";
 const FONT_SIZE_KEY = "lorelock.simple.readerFontSize";
 
+function isCbzFile(file) {
+  return Boolean(file?.name && String(file.name).toLowerCase().endsWith(".cbz"));
+}
+
 const SIMPLE_PROVIDERS = [
   {
     id: "gemini",
@@ -1191,7 +1195,7 @@ export async function render(container, params = {}) {
                 }
               </div>
               <div class="sm-dropzone-hint">
-                Supports .txt, .epub, .pdf, .docx, .md, .html, and .zip
+                Supports .txt, .epub, .pdf, .docx, .md, .html, .zip, and .cbz (Vision OCR)
               </div>
               <input type="file" id="sm-file-input" accept="${SUPPORTED_EXTENSIONS}" class="hidden" />
             </div>
@@ -1199,6 +1203,15 @@ export async function render(container, params = {}) {
             ${
               selectedFile
                 ? `
+                  ${
+                    isCbzFile(selectedFile)
+                      ? `
+                        <div class="text-secondary" style="font-size:12.5px; padding:8px 10px; border-radius:var(--radius-sm); background:var(--bg-elevated); border:1px solid var(--border-subtle);">
+                          <strong>Vision OCR Archive (.cbz):</strong> Pages will be extracted with Vision OCR via <code>/api/ocr/import</code>. This may take a moment depending on page count.
+                        </div>
+                      `
+                      : ""
+                  }
                   <div class="sm-file-row">
                     <div class="sm-field">
                       <label for="sm-file-title">Book Title</label>
@@ -1215,7 +1228,15 @@ export async function render(container, params = {}) {
                       </select>
                     </div>
                     <button type="button" class="btn btn-primary" id="sm-import-file-btn" ${importing ? "disabled" : ""}>
-                      ${importing ? "Adding…" : "Add Book →"}
+                      ${
+                        importing
+                          ? isCbzFile(selectedFile)
+                            ? "Running OCR…"
+                            : "Adding…"
+                          : isCbzFile(selectedFile)
+                          ? "OCR & Add Book →"
+                          : "Add Book →"
+                      }
                     </button>
                   </div>
                 `
@@ -1508,27 +1529,59 @@ export async function render(container, params = {}) {
 
       host.querySelector("#sm-import-file-btn")?.addEventListener("click", async () => {
         if (!selectedFile || importing) return;
+        const cbzUpload = isCbzFile(selectedFile);
         importing = true;
         paint();
         try {
           const cleanTitle = fileTitle.trim() || titleFromFilename(selectedFile.name) || "My Novel";
           const slug = deriveSlug(cleanTitle, selectedFile.name);
-          const qs = new URLSearchParams({
-            source_lang: fileLang || "auto",
-            register_catalog: "1",
-            slug,
-            en_title: cleanTitle,
-          });
-          const res = await apiUpload(`/api/acquire/import?${qs.toString()}`, selectedFile);
+          let res;
+          if (cbzUpload) {
+            showToast("Running Vision OCR on CBZ pages… this may take a moment.", "info");
+            const ocrQs = new URLSearchParams({
+              slug,
+              source_lang: fileLang || "auto",
+              mode: "novel_page",
+            });
+            const defaultProv = String(provData?.defaultProvider || "").trim().toLowerCase();
+            if (
+              defaultProv &&
+              ["gemini", "anthropic", "openai", "deepseek"].includes(defaultProv) &&
+              provData?.providers?.[defaultProv]?.configured
+            ) {
+              ocrQs.set("provider", defaultProv);
+            }
+            res = await apiUpload(`/api/ocr/import?${ocrQs.toString()}`, selectedFile);
+          } else {
+            const qs = new URLSearchParams({
+              source_lang: fileLang || "auto",
+              register_catalog: "1",
+              slug,
+              en_title: cleanTitle,
+            });
+            res = await apiUpload(`/api/acquire/import?${qs.toString()}`, selectedFile);
+          }
           const finalSlug = String(res?.slug || slug);
           store.setSelectedSlug(finalSlug);
           await store.refreshDashboard().catch(() => {});
-          showToast(`Added "${cleanTitle}".`, "success");
+          if (cbzUpload) {
+            const pageCount = Number(res?.page_count || 0);
+            const charCount = Number(res?.total_chars || 0);
+            showToast(
+              `OCR imported "${cleanTitle}" (${formatNumber(pageCount)} page${pageCount === 1 ? "" : "s"}, ${formatNumber(charCount)} chars).`,
+              "success"
+            );
+          } else {
+            showToast(`Added "${cleanTitle}".`, "success");
+          }
           if (!disposed) {
             window.location.hash = `#/simple/book/${encodeURIComponent(finalSlug)}/translate`;
           }
         } catch (err) {
-          showToast(err?.message || "Could not add book.", "error");
+          showToast(
+            err?.message || (cbzUpload ? "Vision OCR import failed." : "Could not add book."),
+            "error"
+          );
           importing = false;
           if (!disposed) paint();
         }
@@ -1659,8 +1712,20 @@ export async function render(container, params = {}) {
                   if (store.getSelectedSlug() === slug) {
                     store.setSelectedSlug("");
                   }
+                  await removeOfflineBook(slug).catch(() => {});
                   try {
                     window.localStorage.removeItem(`lorelock.simple.ch.${slug}`);
+                    const scrollPrefix = `lorelock.reader.scroll.${slug}.`;
+                    const keysToRemove = [];
+                    for (let i = 0; i < window.localStorage.length; i += 1) {
+                      const key = window.localStorage.key(i);
+                      if (key && key.startsWith(scrollPrefix)) {
+                        keysToRemove.push(key);
+                      }
+                    }
+                    for (const key of keysToRemove) {
+                      window.localStorage.removeItem(key);
+                    }
                   } catch {
                     // ignore
                   }
@@ -1914,10 +1979,37 @@ export async function render(container, params = {}) {
       if (currentStep < 1) currentStep = 1;
       paint();
 
+      let sseErrorCount = 0;
+      let checkingStatus = false;
+
+      const handleTerminalSuccess = async () => {
+        currentStep = 5;
+        jobStatus = "COMPLETED";
+        bookHasTranslated = true;
+        closeStream();
+        await store.refreshDashboard().catch(() => {});
+        await store.refreshJobs().catch(() => {});
+        showToast("Translation complete! Ready to read and download.", "success");
+        if (!disposed) paint();
+      };
+
+      const handleTerminalFailure = async (msg) => {
+        currentStep = -1;
+        jobStatus = "FAILED";
+        closeStream();
+        await store.refreshJobs().catch(() => {});
+        showToast(
+          msg || "Translation stopped with an error. Check the technical log below.",
+          "error"
+        );
+        if (!disposed) paint();
+      };
+
       activeStream = streamJob(
         jobId,
         (logPayload) => {
           if (disposed) return;
+          sseErrorCount = 0;
           const line =
             typeof logPayload === "string"
               ? logPayload
@@ -1931,24 +2023,69 @@ export async function render(container, params = {}) {
         },
         async (statusPayload) => {
           if (disposed) return;
+          sseErrorCount = 0;
           const nextStatus = String(statusPayload?.status || statusPayload || "").toUpperCase();
           jobStatus = nextStatus;
           if (isJobTerminalSuccess(nextStatus)) {
-            currentStep = 5;
-            bookHasTranslated = true;
-            closeStream();
-            await store.refreshDashboard().catch(() => {});
-            await store.refreshJobs().catch(() => {});
-            showToast("Translation complete! Ready to read and download.", "success");
-            if (!disposed) paint();
+            await handleTerminalSuccess();
           } else if (isJobTerminalFailure(nextStatus)) {
-            currentStep = -1;
-            closeStream();
-            await store.refreshJobs().catch(() => {});
-            showToast("Translation stopped with an error. Check the technical log below.", "error");
-            if (!disposed) paint();
+            await handleTerminalFailure();
           } else {
             updateProgressUi();
+          }
+        },
+        async (_errEvent, source) => {
+          if (disposed || activeJobId !== jobId || checkingStatus) return;
+          checkingStatus = true;
+          sseErrorCount += 1;
+          try {
+            const jobInfo = await apiGet(`/api/jobs/${encodeURIComponent(jobId)}`);
+            if (disposed || activeJobId !== jobId) return;
+            const latestStatus = String(
+              jobInfo?.status || jobInfo?.job?.status || ""
+            ).toUpperCase();
+            if (latestStatus) {
+              jobStatus = latestStatus;
+              if (isJobTerminalSuccess(latestStatus)) {
+                await handleTerminalSuccess();
+                return;
+              }
+              if (isJobTerminalFailure(latestStatus)) {
+                await handleTerminalFailure();
+                return;
+              }
+            }
+            const isClosed =
+              typeof EventSource !== "undefined" && source?.readyState === EventSource.CLOSED;
+            if (isClosed || sseErrorCount >= 3) {
+              closeStream();
+              activeJobId = "";
+              jobStatus = "";
+              currentStep = 0;
+              await store.refreshJobs().catch(() => {});
+              showToast(
+                "Lost live progress stream. The job may still be running in the background — refresh or check Jobs.",
+                "warning"
+              );
+              if (!disposed) paint();
+            }
+          } catch {
+            if (disposed || activeJobId !== jobId) return;
+            const isClosed =
+              typeof EventSource !== "undefined" && source?.readyState === EventSource.CLOSED;
+            if (isClosed || sseErrorCount >= 2) {
+              closeStream();
+              activeJobId = "";
+              jobStatus = "";
+              currentStep = -1;
+              showToast(
+                "Lost connection to the LoreLock server while streaming job progress.",
+                "error"
+              );
+              if (!disposed) paint();
+            }
+          } finally {
+            checkingStatus = false;
           }
         }
       );
@@ -2464,8 +2601,9 @@ export async function render(container, params = {}) {
     paint();
     runEstimate();
     loadBoilerplate();
-    if (existingJob?.id) {
-      attachToJob(existingJob.id);
+    const activeId = existingJob?.job_id || existingJob?.id;
+    if (activeId) {
+      attachToJob(activeId);
     } else if (opts?.autoRepair) {
       // Clear query param cleanly so reloads do not auto-retrigger
       const cleanHash = `#/simple/book/${encodeURIComponent(slug)}/translate`;
@@ -2911,6 +3049,7 @@ export async function render(container, params = {}) {
       const { prevIdx, nextIdx } = getChapterNavBounds();
       const trText = String(chapterData?.translation || "");
       const rawText = String(chapterData?.raw_text || "");
+      const chapterError = chapterData?.error ? String(chapterData.error) : "";
       const rtl = isRtlTarget();
       const rtlAttrs = rtl ? ' dir="rtl" style="direction:rtl; text-align:right;"' : "";
       const isBookmarked = bookmarks.some((b) => Number(b.chapter_index) === Number(currentIndex));
@@ -2974,7 +3113,9 @@ export async function render(container, params = {}) {
               <button type="button" class="btn btn-sm ${sideBySide ? "btn-primary" : "btn-secondary"}" id="sm-split-toggle">
                 Side-by-Side
               </button>
-              <button type="button" class="btn btn-sm ${editMode ? "btn-primary" : "btn-secondary"}" id="sm-edit-toggle">
+              <button type="button" class="btn btn-sm ${editMode ? "btn-primary" : "btn-secondary"}" id="sm-edit-toggle" ${
+                chapterError ? "disabled" : ""
+              }>
                 ${editMode ? "Editing" : "Edit"}
               </button>
             </div>
@@ -2982,7 +3123,15 @@ export async function render(container, params = {}) {
 
           <div class="sm-reader-surface" id="sm-reader-surface" style="font-size:${fontSize}px;">
             ${
-              editMode
+              chapterError && !editMode
+                ? `
+                  <div class="empty-state" style="padding:32px 20px; text-align:center;">
+                    <h3 style="margin:0 0 8px;">Could not load Chapter ${escapeHtml(String(currentIndex))}</h3>
+                    <p class="text-secondary" style="margin:0 0 16px;">${escapeHtml(chapterError)}</p>
+                    <button type="button" class="btn btn-primary btn-sm" id="sm-ch-retry">Retry</button>
+                  </div>
+                `
+                : editMode
                 ? `
                   <div class="sm-reader-edit">
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
@@ -3064,7 +3213,12 @@ export async function render(container, params = {}) {
         paint();
       });
 
+      bodyEl.querySelector("#sm-ch-retry")?.addEventListener("click", () => {
+        loadChapter(currentIndex, { forceReload: true });
+      });
+
       bodyEl.querySelector("#sm-edit-toggle")?.addEventListener("click", () => {
+        if (chapterError) return;
         stopSimpleTts();
         editMode = !editMode;
         if (editMode) draftText = trText;
@@ -3085,16 +3239,66 @@ export async function render(container, params = {}) {
         saving = true;
         paint();
         try {
-          await apiPut(
+          const payload = { translation: draftText };
+          const expectedVer = Number(chapterData?.version);
+          if (Number.isFinite(expectedVer) && expectedVer > 0) {
+            payload.expected_version = expectedVer;
+          }
+          const saved = await apiPut(
             `/api/books/${encodeURIComponent(slug)}/chapters/${encodeURIComponent(currentIndex)}`,
-            { translation: draftText }
+            payload
           );
-          if (chapterData) chapterData.translation = draftText;
+          if (chapterData) {
+            chapterData.translation = draftText;
+            const nextVer = Number(saved?.version ?? saved?.chapter?.version);
+            if (Number.isFinite(nextVer) && nextVer > 0) {
+              chapterData.version = nextVer;
+            }
+          }
           chapterCache.delete(currentIndex);
           editMode = false;
           showToast("Saved chapter changes.", "success");
         } catch (err) {
-          showToast(err?.message || "Failed to save chapter.", "error");
+          if (err?.status === 409) {
+            const conflictPayload = err?.payload || {};
+            const currentVer = conflictPayload.current_version;
+            const updatedBy = conflictPayload.updated_by || "another editor";
+            showToast(
+              `Save conflict: Chapter ${currentIndex} was updated${
+                currentVer ? ` to v${currentVer}` : ""
+              } by ${updatedBy}.`,
+              "warning"
+            );
+            showModal({
+              title: "Chapter Changed by Another Editor",
+              bodyHtml: `
+                <div style="display:flex; flex-direction:column; gap:12px;">
+                  <p style="margin:0; font-size:0.9rem;">
+                    Chapter <strong>${escapeHtml(String(currentIndex))}</strong> was modified${
+                      currentVer ? ` (now v${escapeHtml(String(currentVer))})` : ""
+                    } by <strong>${escapeHtml(String(updatedBy))}</strong> since you opened it.
+                  </p>
+                  <p class="text-muted" style="margin:0; font-size:0.84rem;">
+                    Reload the latest chapter to avoid overwriting those changes, or choose Keep Editing to copy your text first.
+                  </p>
+                  <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+                    <button type="button" class="btn btn-secondary btn-sm" data-modal-close="1">Keep Editing</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="sm-conflict-reload-btn">Reload Latest Chapter</button>
+                  </div>
+                </div>
+              `,
+              onMount: (modalEl) => {
+                modalEl.querySelector("#sm-conflict-reload-btn")?.addEventListener("click", () => {
+                  closeModal();
+                  chapterCache.delete(currentIndex);
+                  editMode = false;
+                  loadChapter(currentIndex, { forceReload: true });
+                });
+              },
+            });
+          } else {
+            showToast(err?.message || "Failed to save chapter.", "error");
+          }
         } finally {
           saving = false;
           if (!disposed) paint();
@@ -3152,30 +3356,84 @@ export async function render(container, params = {}) {
 
     const runOneJobAndWait = (payload) =>
       new Promise(async (resolve, reject) => {
+        let settled = false;
+        let sseErrorCount = 0;
+        let checkingStatus = false;
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          closeStream();
+          resolve();
+        };
+        const finishReject = (err) => {
+          if (settled) return;
+          settled = true;
+          closeStream();
+          reject(err instanceof Error ? err : new Error(String(err || "Job failed.")));
+        };
         try {
           const res = await apiPost("/api/jobs", payload);
           const jobId = res?.id || res?.job_id || res?.job?.id;
           if (!jobId) {
-            resolve();
+            finishResolve();
             return;
           }
           closeStream();
           activeStream = streamJob(
             jobId,
-            () => {},
+            () => {
+              sseErrorCount = 0;
+            },
             (statusPayload) => {
+              sseErrorCount = 0;
               const s = String(statusPayload?.status || statusPayload || "").toUpperCase();
               if (isJobTerminalSuccess(s)) {
-                closeStream();
-                resolve();
+                finishResolve();
               } else if (isJobTerminalFailure(s)) {
-                closeStream();
-                reject(new Error("Job failed. Check your API key in API Keys."));
+                finishReject(new Error("Job failed. Check your API key in API Keys."));
+              }
+            },
+            async (_errEvent, source) => {
+              if (settled || checkingStatus) return;
+              if (disposed) {
+                finishReject(new Error("View closed while waiting for job."));
+                return;
+              }
+              checkingStatus = true;
+              sseErrorCount += 1;
+              try {
+                const jobInfo = await apiGet(`/api/jobs/${encodeURIComponent(jobId)}`);
+                if (settled) return;
+                const s = String(jobInfo?.status || jobInfo?.job?.status || "").toUpperCase();
+                if (isJobTerminalSuccess(s)) {
+                  finishResolve();
+                  return;
+                }
+                if (isJobTerminalFailure(s)) {
+                  finishReject(new Error("Job failed. Check your API key in API Keys."));
+                  return;
+                }
+                const isClosed =
+                  typeof EventSource !== "undefined" && source?.readyState === EventSource.CLOSED;
+                if (isClosed || sseErrorCount >= 3) {
+                  finishReject(new Error("Lost live connection to job stream. Please retry."));
+                }
+              } catch (err) {
+                if (settled) return;
+                const isClosed =
+                  typeof EventSource !== "undefined" && source?.readyState === EventSource.CLOSED;
+                if (isClosed || sseErrorCount >= 2) {
+                  finishReject(
+                    new Error(err?.message || "Lost connection to server while running job.")
+                  );
+                }
+              } finally {
+                checkingStatus = false;
               }
             }
           );
         } catch (err) {
-          reject(err);
+          finishReject(err);
         }
       });
 

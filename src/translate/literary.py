@@ -117,6 +117,7 @@ def scout_chapter_subtext(
             config_kwargs["service_tier"] = "flex"
         response = None
         for attempt in range(MAX_API_BACKOFF_ATTEMPTS + 1):
+            _llm.wait_for_provider_cooldown("gemini")
             try:
                 response = client.models.generate_content(
                     model=resolved_model,
@@ -128,6 +129,11 @@ def scout_chapter_subtext(
                 if attempt >= MAX_API_BACKOFF_ATTEMPTS or not _retryable_fn(exc):
                     raise
                 delay = min(30.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+                retry_after = _llm._extract_retry_after_seconds(exc)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
+                if _llm._is_rate_limit_exception(exc) or getattr(exc, "code", None) == 429:
+                    _llm.note_provider_rate_limit("gemini", delay)
                 _time.sleep(delay)
         if response is None:
             raise RuntimeError("Subtext scout failed to receive Gemini response.")
@@ -424,7 +430,7 @@ def escalate_literary_paragraphs(
     base_ratio: float,
     *,
     escalation_provider: str = "anthropic",
-    escalation_model: str = "claude-sonnet-5-5",
+    escalation_model: str | None = None,
     base_url: str | None = None,
     scout_notes: list[dict[str, Any]] | None = None,
     service_tier: str = "standard",
@@ -437,6 +443,7 @@ def escalate_literary_paragraphs(
     _invoke_fn = resolve_facade_attr(_facade, "_invoke_translation_model", _facade_required_invoke)
     _run_qa = resolve_facade_attr(_facade, "run_qa_checks", _facade_required_run_qa)
     _splice_fn = resolve_facade_attr(_facade, "splice_repaired_paragraphs", splice_repaired_paragraphs)
+    resolved_esc_model = llm_client.resolve_model(escalation_provider, escalation_model)
     raw_text = str(chapter.get("text", ""))
     raw_title = str(chapter.get("title", ""))
     index = int(chapter["index"])
@@ -499,7 +506,7 @@ def escalate_literary_paragraphs(
         raw_esc, esc_tokens = _invoke_fn(
             prompt,
             types.ThinkingLevel.MEDIUM,
-            model=escalation_model,
+            model=resolved_esc_model,
             provider=escalation_provider,
             base_url=base_url,
             system_instruction=esc_sys_inst,
@@ -521,7 +528,7 @@ def escalate_literary_paragraphs(
 
     meta: dict[str, Any] = {
         "provider": escalation_provider,
-        "model": escalation_model,
+        "model": resolved_esc_model,
         "paragraphs": target_indices,
         "accepted": False,
         "tokens": tok_dict,

@@ -32,6 +32,10 @@ const APP_SHELL_URLS = [
   "/js/views/simple.js",
   "/js/views/reader.js",
   "/js/views/reader/format.js",
+  "/js/views/reader/tts_player.js",
+  "/js/views/reader/collab_panel.js",
+  "/js/views/reader/selection_actions.js",
+  "/js/crdt.js",
   "/js/views/bible.js",
 ];
 
@@ -102,7 +106,6 @@ async function handleApiNetworkFirst(request) {
       const url = new URL(request.url);
       // Cache safe read-only metadata endpoints for offline fallback
       if (
-        url.pathname === "/api/health" ||
         url.pathname === "/api/dashboard" ||
         url.pathname === "/api/books" ||
         url.pathname.includes("/chapters") ||
@@ -117,9 +120,17 @@ async function handleApiNetworkFirst(request) {
     }
     return networkResponse;
   } catch {
-    const cached = await caches.match(request);
-    if (cached) {
-      return cached;
+    let url = null;
+    try {
+      url = new URL(request.url);
+    } catch {
+      url = null;
+    }
+    if (!url || url.pathname !== "/api/health") {
+      const cached = await caches.match(request);
+      if (cached) {
+        return cached;
+      }
     }
     return new Response(
       JSON.stringify({
@@ -134,18 +145,25 @@ async function handleApiNetworkFirst(request) {
   }
 }
 
-async function handleStaticStaleWhileRevalidate(request) {
+async function handleStaticStaleWhileRevalidate(event, request) {
   const cache = await caches.open(CACHE_VERSION);
   const cached = await cache.match(request);
 
   const networkPromise = fetch(request)
     .then((response) => {
       if (response && response.ok) {
-        cache.put(request, response.clone()).catch(() => {});
+        return cache
+          .put(request, response.clone())
+          .then(() => response)
+          .catch(() => response);
       }
       return response;
     })
     .catch(() => null);
+
+  if (event && typeof event.waitUntil === "function") {
+    event.waitUntil(networkPromise);
+  }
 
   if (cached) {
     return cached;
@@ -184,6 +202,6 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (isStaticAssetPath(url.pathname) || request.mode === "navigate") {
-    event.respondWith(handleStaticStaleWhileRevalidate(request));
+    event.respondWith(handleStaticStaleWhileRevalidate(event, request));
   }
 });

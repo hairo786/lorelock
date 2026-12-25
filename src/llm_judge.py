@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import json
+import random
+import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +15,11 @@ _SRC_DIR = str(Path(__file__).resolve().parent)
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
+import lang_profiles  # noqa: E402
 import llm_client  # noqa: E402
 import qa_utils  # noqa: E402
+
+MAX_GEMINI_BACKOFF_ATTEMPTS = llm_client.MAX_API_BACKOFF_ATTEMPTS
 
 
 class JudgeSuggestion(BaseModel):
@@ -46,6 +51,126 @@ _JUDGE_SYSTEM_PROMPT = (
 )
 
 
+def _is_retryable_gemini_error(exc: Exception, api_error_cls: type[Exception] | None = None) -> bool:
+    """Return True for transient 429/5xx or network/timeout Gemini errors."""
+    retry_codes = (429, 500, 502, 503, 504)
+    if api_error_cls is not None and isinstance(exc, api_error_cls):
+        code = getattr(exc, "code", None)
+        status = str(getattr(exc, "status", "") or "").upper()
+        msg = str(exc).upper()
+        if code in retry_codes:
+            return True
+        if (
+            any(str(c) in msg for c in retry_codes)
+            or "RESOURCE_EXHAUSTED" in status
+            or "UNAVAILABLE" in status
+            or "INTERNAL" in status
+            or "DEADLINE_EXCEEDED" in status
+        ):
+            return True
+        return False
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if status_code in retry_codes:
+        return True
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError))
+
+
+def _term_in_text(term: str, text: str) -> bool:
+    """Match term in text using word boundaries for ASCII strings and substring otherwise."""
+    if not term or not text:
+        return False
+    if term.isascii():
+        return bool(
+            re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", text, re.IGNORECASE)
+        )
+    return term in text
+
+
+def _select_chapter_characters(
+    bible: dict[str, Any] | None,
+    source_text: str,
+    translation: str,
+    *,
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    """Select chapter-matched characters (by en/zh/aliases) first, then top up to `limit`."""
+    if not isinstance(bible, dict):
+        return []
+    src = source_text or ""
+    trans = translation or ""
+    matched: list[dict[str, Any]] = []
+    unmatched: list[dict[str, Any]] = []
+    for c in bible.get("characters") or []:
+        if not isinstance(c, dict):
+            continue
+        en = str(c.get("en") or "").strip()
+        if not en:
+            continue
+        zh = str(c.get("zh") or "").strip()
+        aliases = [str(a).strip() for a in (c.get("aliases") or []) if str(a).strip()]
+        is_hit = (
+            _term_in_text(en, trans)
+            or _term_in_text(en, src)
+            or (bool(zh) and (_term_in_text(zh, src) or _term_in_text(zh, trans)))
+            or any(_term_in_text(a, src) or _term_in_text(a, trans) for a in aliases)
+        )
+        if is_hit:
+            matched.append(c)
+        else:
+            unmatched.append(c)
+    return (matched + unmatched)[:limit]
+
+
+def _estimate_judge_cost_usd(
+    provider: str,
+    model: str,
+    usage: dict[str, int] | None,
+) -> float:
+    """Estimate USD cost for an LLM judge call from provider, model, and normalized usage."""
+    if not usage or provider in ("local", "heuristic", "offline", "none"):
+        return 0.0
+    t_in = max(0, int(usage.get("input", 0) or 0))
+    t_out = max(0, int(usage.get("output", 0) or 0))
+    t_thought = max(0, int(usage.get("thought", 0) or 0))
+    t_cached = min(t_in, max(0, int(usage.get("cached_input", 0) or 0)))
+    t_uncached = max(0, t_in - t_cached)
+    if provider == "deepseek":
+        return round(
+            (t_uncached / 1_000_000.0) * llm_client.DEEPSEEK_INPUT_COST_PER_M
+            + (t_cached / 1_000_000.0) * llm_client.DEEPSEEK_CACHED_INPUT_COST_PER_M
+            + (t_out / 1_000_000.0) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M,
+            6,
+        )
+    if provider == "anthropic":
+        rates = llm_client.get_anthropic_pricing(model)
+        t_write = min(
+            max(0, t_in - t_cached),
+            max(0, int(usage.get("cache_write_input", 0) or 0)),
+        )
+        a_uncached = max(0, t_in - t_cached - t_write)
+        return round(
+            (a_uncached / 1_000_000.0) * rates["input"]
+            + (t_write / 1_000_000.0) * rates["cache_write"]
+            + (t_cached / 1_000_000.0) * rates["cache_read"]
+            + (t_out / 1_000_000.0) * rates["output"],
+            6,
+        )
+    if provider == "openai":
+        return round(float(llm_client.estimate_openai_cost(model, usage)), 6)
+    if provider == "openrouter":
+        return round(float(llm_client.estimate_openrouter_cost(model, usage)), 6)
+    if provider == "gemini":
+        g_in, g_out = llm_client.get_gemini_pricing(model)
+        cached_mult = float(getattr(llm_client, "GEMINI_CACHED_INPUT_MULTIPLIER", 0.25))
+        return round(
+            (t_uncached / 1_000_000.0) * g_in
+            + (t_cached / 1_000_000.0) * (g_in * cached_mult)
+            + ((t_out + t_thought) / 1_000_000.0) * g_out,
+            6,
+        )
+    return 0.0
+
+
 def _heuristic_fallback_judge(
     source_text: str,
     translation: str,
@@ -54,10 +179,21 @@ def _heuristic_fallback_judge(
     target_lang: str = "en",
 ) -> dict[str, Any]:
     """Deterministic zero-cost literary rubric check when offline or no LLM provider is configured."""
-    leaked = qa_utils.find_untranslated_source_chars(translation, source_lang=source_lang)
-    filler_hits = qa_utils.count_filler_hits(translation) if hasattr(qa_utils, "count_filler_hits") else {}
+    src_norm = lang_profiles.normalize_source_lang(source_lang)
+    tgt_norm = lang_profiles.normalize_target_lang(target_lang)
+    if src_norm == tgt_norm:
+        leaked: list[str] = []
+    else:
+        leaked = qa_utils.find_untranslated_source_chars(
+            translation, source_lang=src_norm
+        )
+    filler_hits = (
+        qa_utils.count_translationese_fillers(translation)
+        if tgt_norm == "en"
+        else {}
+    )
     filler_total = sum(filler_hits.values()) if isinstance(filler_hits, dict) else 0
-    dup_paras = qa_utils.find_duplicate_paragraphs(translation)
+    dup_paras = qa_utils.find_duplicate_paragraphs(translation, target_lang=tgt_norm)
 
     flow_score = 5
     if filler_total >= 8:
@@ -83,11 +219,15 @@ def _heuristic_fallback_judge(
             }
         )
     if filler_total >= 4:
+        nonzero_fillers = sorted(
+            ((k, v) for k, v in filler_hits.items() if v > 0),
+            key=lambda kv: (-kv[1], kv[0]),
+        )
         suggestions.append(
             {
                 "paragraph_index": 1,
                 "category": "natural_flow",
-                "excerpt": ", ".join(f"{k} (x{v})" for k, v in list(filler_hits.items())[:4]),
+                "excerpt": ", ".join(f"{k} (x{v})" for k, v in nonzero_fillers[:4]),
                 "issue": "Elevated translationese filler density detected.",
                 "suggested_rewrite": "Trim repetitive hedges ('after all', 'couldn't help', 'it seemed') where context already carries the beat.",
             }
@@ -133,15 +273,12 @@ def judge_chapter_translation(
         )
 
     char_lines: list[str] = []
-    if isinstance(bible, dict):
-        for c in (bible.get("characters") or [])[:25]:
-            if not isinstance(c, dict):
-                continue
-            en = str(c.get("en") or "").strip()
-            gender = str(c.get("gender") or "unknown").strip()
-            style = str(c.get("speech_style") or "").strip()
-            if en:
-                char_lines.append(f"- {en} ({gender}): {style or 'standard'}")
+    for c in _select_chapter_characters(bible, source_text, translation, limit=25):
+        en = str(c.get("en") or "").strip()
+        gender = str(c.get("gender") or "unknown").strip()
+        style = str(c.get("speech_style") or "").strip()
+        if en:
+            char_lines.append(f"- {en} ({gender}): {style or 'standard'}")
 
     bible_block = "\n".join(char_lines) if char_lines else "(No Story Bible character profiles provided.)"
     user_prompt = (
@@ -179,22 +316,50 @@ def judge_chapter_translation(
         )
     elif prov == "gemini":
         from google import genai
+        from google.genai import errors as genai_errors
         from google.genai import types
 
         gclient = genai.Client()
-        resp = gclient.models.generate_content(
-            model=resolved_model,
-            contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=_JUDGE_SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=LiteraryJudgeReport,
-                temperature=0.1,
-            ),
-        )
+        resp = None
+        for attempt in range(MAX_GEMINI_BACKOFF_ATTEMPTS + 1):
+            llm_client.wait_for_provider_cooldown("gemini")
+            try:
+                resp = gclient.models.generate_content(
+                    model=resolved_model,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=_JUDGE_SYSTEM_PROMPT,
+                        response_mime_type="application/json",
+                        response_schema=LiteraryJudgeReport,
+                        temperature=0.1,
+                    ),
+                )
+                break
+            except Exception as exc:
+                if attempt >= MAX_GEMINI_BACKOFF_ATTEMPTS or not _is_retryable_gemini_error(
+                    exc, genai_errors.APIError
+                ):
+                    raise
+                delay = min(30.0, (2 ** attempt) + random.uniform(0.0, 1.0))
+                retry_after = llm_client._extract_retry_after_seconds(exc)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
+                if (
+                    llm_client._is_rate_limit_exception(exc)
+                    or getattr(exc, "code", None) == 429
+                    or "RESOURCE_EXHAUSTED" in str(getattr(exc, "status", "") or "").upper()
+                ):
+                    llm_client.note_provider_rate_limit("gemini", delay)
+                time.sleep(delay)
+        if resp is None:
+            raise RuntimeError("Exhausted Gemini API backoff attempts.")
         usage = llm_client.extract_gemini_usage(resp)
-        raw_text = llm_client.strip_thinking_and_fences(getattr(resp, "text", "") or "")
-        report = LiteraryJudgeReport.model_validate_json(raw_text)
+        parsed = getattr(resp, "parsed", None)
+        if isinstance(parsed, LiteraryJudgeReport):
+            report = parsed
+        else:
+            raw_text = llm_client.strip_thinking_and_fences(getattr(resp, "text", "") or "")
+            report = LiteraryJudgeReport.model_validate_json(raw_text)
     else:
         return _heuristic_fallback_judge(
             source_text,
@@ -217,4 +382,5 @@ def judge_chapter_translation(
         "summary": report.summary,
         "suggestions": [s.model_dump() for s in report.suggestions],
         "usage": usage,
+        "estimated_cost_usd": _estimate_judge_cost_usd(prov, resolved_model, usage),
     }

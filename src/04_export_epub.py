@@ -5,6 +5,7 @@ import html
 import json
 import os
 import re
+import struct
 import sys
 import threading
 import urllib.parse
@@ -803,17 +804,74 @@ def _build_container_xml() -> str:
 """
 
 
+def _parse_image_dimensions(
+    image_bytes: bytes | None,
+    default: tuple[int, int] = (1200, 1800),
+) -> tuple[int, int]:
+    """Parse `(width, height)` from PNG or JPEG header bytes using stdlib `struct`."""
+    if not image_bytes:
+        return default
+    # PNG signature + IHDR chunk (width, height at bytes 16..24)
+    if (
+        len(image_bytes) >= 24
+        and image_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+        and image_bytes[12:16] == b"IHDR"
+    ):
+        w, h = struct.unpack(">II", image_bytes[16:24])
+        if w > 0 and h > 0:
+            return int(w), int(h)
+        return default
+    # JPEG SOI marker followed by SOF0..SOF15 segments
+    if len(image_bytes) >= 4 and image_bytes[:2] == b"\xff\xd8":
+        pos = 2
+        n = len(image_bytes)
+        sof_markers = {
+            0xC0, 0xC1, 0xC2, 0xC3,
+            0xC5, 0xC6, 0xC7,
+            0xC9, 0xCA, 0xCB,
+            0xCD, 0xCE, 0xCF,
+        }
+        while pos < n:
+            if image_bytes[pos] != 0xFF:
+                pos += 1
+                continue
+            while pos < n and image_bytes[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = image_bytes[pos]
+            pos += 1
+            if marker in (0xD9, 0xDA):  # EOI or SOS
+                break
+            if marker == 0x01 or (0xD0 <= marker <= 0xD8):
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", image_bytes[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > n:
+                break
+            if marker in sof_markers and seg_len >= 7:
+                h, w = struct.unpack(">HH", image_bytes[pos + 3 : pos + 7])
+                if w > 0 and h > 0:
+                    return int(w), int(h)
+                break
+            pos += seg_len
+    return default
+
+
 def _build_cover_xhtml(
     title: str,
     cover_href: str,
     *,
     target_lang: str = "en",
+    cover_bytes: bytes | None = None,
 ) -> str:
     """Build OEBPS/cover.xhtml using Kindle/Kobo/Apple Books full-bleed SVG cover wrapper."""
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     esc_lang = html.escape(resolved_target, quote=True)
     escaped_title = html.escape(strip_xml_control_chars(title), quote=False)
     escaped_href = html.escape(cover_href, quote=True)
+    w, h = _parse_image_dimensions(cover_bytes)
     return f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{esc_lang}" lang="{esc_lang}">
@@ -827,8 +885,8 @@ def _build_cover_xhtml(
     </style>
   </head>
   <body epub:type="cover">
-    <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="100%" height="100%" viewBox="0 0 1200 1800" preserveAspectRatio="xMidYMid meet">
-      <image width="1200" height="1800" href="{escaped_href}" />
+    <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="100%" height="100%" viewBox="0 0 {w} {h}" preserveAspectRatio="xMidYMid meet">
+      <image width="{w}" height="{h}" preserveAspectRatio="xMidYMid meet" href="{escaped_href}" />
     </svg>
   </body>
 </html>
@@ -1140,7 +1198,10 @@ def export_epub(
                 zf.writestr(
                     "OEBPS/cover.xhtml",
                     _build_cover_xhtml(
-                        resolved_title, cover_href, target_lang=resolved_target
+                        resolved_title,
+                        cover_href,
+                        target_lang=resolved_target,
+                        cover_bytes=cover_bytes,
                     ).encode("utf-8"),
                 )
 

@@ -20,6 +20,10 @@ const TABS = [
 
 const SUPPORTED_EXTENSIONS = ".txt,.epub,.md,.zip,.docx,.html,.htm,.mhtml,.pdf,.cbz";
 
+function isCbzFile(file) {
+  return Boolean(file?.name && String(file.name).toLowerCase().endsWith(".cbz"));
+}
+
 function normalizeTab(rawTab) {
   const t = String(rawTab || "").trim().toLowerCase();
   if (t === "import" || t === "acquire") return "import";
@@ -118,6 +122,7 @@ export async function render(container, params = {}) {
   }
 
   function renderImportTab(host) {
+    const cbzSelected = isCbzFile(selectedFile);
     const previewHtml = previewData
       ? `
         <div class="card" style="margin-top:0.85rem; background:var(--bg-input, #0f1117);">
@@ -139,9 +144,17 @@ export async function render(container, params = {}) {
         <div class="card" style="border-color:rgba(16,185,129,0.45); background:rgba(16,185,129,0.08);">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;">
             <div>
-              <strong style="color:var(--accent-ok, var(--status-pass));">Imported "${escapeHtml(lastImported.slug)}"</strong>
+              <strong style="color:var(--accent-ok, var(--status-pass));">${
+                lastImported.is_ocr
+                  ? `OCR Imported "${escapeHtml(lastImported.slug)}"`
+                  : `Imported "${escapeHtml(lastImported.slug)}"`
+              }</strong>
               <div class="text-muted" style="font-size:0.82rem; margin-top:0.2rem;">
-                Staged in your private library and ready for Story Bible extraction &amp; translation.
+                ${
+                  lastImported.is_ocr
+                    ? `Vision OCR extracted ${escapeHtml(formatNumber(lastImported.page_count || 0))} page(s) (${escapeHtml(formatNumber(lastImported.total_chars || 0))} chars) — ready for Story Bible extraction &amp; translation.`
+                    : "Staged in your private library and ready for Story Bible extraction &amp; translation."
+                }
               </div>
             </div>
             <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
@@ -158,7 +171,7 @@ export async function render(container, params = {}) {
         <div class="view-header">
           <div>
             <h1 class="view-title">Import Raw Novel (BYO)</h1>
-            <p class="view-subtitle">Upload your own .txt, .epub, .pdf, .docx, .md, .html, or .zip files, or paste chapters directly.</p>
+            <p class="view-subtitle">Upload your own .txt, .epub, .pdf, .docx, .md, .html, .zip, or .cbz (Vision OCR) files, or paste chapters directly.</p>
           </div>
         </div>
 
@@ -168,7 +181,7 @@ export async function render(container, params = {}) {
           <section class="card">
             <h2 class="card-title" style="margin-top:0;">1. Upload File</h2>
             <p class="text-muted" style="font-size:0.84rem; margin-top:0.25rem;">
-              Supports UTF-8, GB18030, Shift-JIS, EUC-KR, EPUB, DOCX, PDF, and ZIP archives.
+              Supports UTF-8, GB18030, Shift-JIS, EUC-KR, EPUB, DOCX, PDF, ZIP, and CBZ (Vision OCR) archives.
             </p>
             <div class="dropzone" id="byo-dropzone" tabindex="0" role="button" aria-label="Drop raw novel file">
               <div class="dropzone-icon" aria-hidden="true">&#8682;</div>
@@ -181,12 +194,29 @@ export async function render(container, params = {}) {
               </div>
               <input type="file" id="byo-file-input" accept="${SUPPORTED_EXTENSIONS}" class="hidden" />
             </div>
+            ${
+              cbzSelected
+                ? `
+                  <div class="text-secondary" style="margin-top:0.65rem; font-size:0.82rem; padding:0.55rem 0.7rem; border-radius:var(--radius-sm); background:var(--bg-input, #0f1117); border:1px solid var(--border-subtle);">
+                    <strong>Vision OCR Archive (.cbz):</strong> Pages will be extracted via <code>/api/ocr/import</code> with Vision OCR. Chapter preview is skipped for image archives.
+                  </div>
+                `
+                : ""
+            }
             <div style="display:flex; gap:0.5rem; margin-top:0.75rem; flex-wrap:wrap;">
-              <button type="button" class="btn btn-secondary btn-sm" id="byo-preview-btn" ${!selectedFile || previewing ? "disabled" : ""}>
+              <button type="button" class="btn btn-secondary btn-sm" id="byo-preview-btn" ${!selectedFile || previewing || cbzSelected ? "disabled" : ""}>
                 ${previewing ? "Previewing..." : "Preview Chapters"}
               </button>
               <button type="button" class="btn btn-primary btn-sm" id="byo-import-file-btn" ${!selectedFile || importing ? "disabled" : ""}>
-                ${importing ? "Importing..." : "Import File"}
+                ${
+                  importing
+                    ? cbzSelected
+                      ? "Running Vision OCR..."
+                      : "Importing..."
+                    : cbzSelected
+                    ? "OCR & Import CBZ"
+                    : "Import File"
+                }
               </button>
             </div>
             ${previewHtml}
@@ -295,6 +325,10 @@ export async function render(container, params = {}) {
 
     host.querySelector("#byo-preview-btn")?.addEventListener("click", async () => {
       if (!selectedFile || previewing) return;
+      if (isCbzFile(selectedFile)) {
+        showToast("Chapter preview is unavailable for .cbz image archives — use OCR & Import CBZ directly.", "info");
+        return;
+      }
       previewing = true;
       renderImportTab(host);
       try {
@@ -311,27 +345,48 @@ export async function render(container, params = {}) {
 
     host.querySelector("#byo-import-file-btn")?.addEventListener("click", async () => {
       if (!selectedFile || importing) return;
+      const cbzUpload = isCbzFile(selectedFile);
       importing = true;
       renderImportTab(host);
       try {
-        const qs = new URLSearchParams({
-          source_lang: formState.source_lang || "auto",
-          register_catalog: "1",
-        });
-        if (formState.slug.trim()) qs.set("slug", formState.slug.trim());
-        if (formState.en_title.trim()) qs.set("en_title", formState.en_title.trim());
-        if (formState.zh_title.trim()) qs.set("zh_title", formState.zh_title.trim());
-        if (formState.author.trim()) qs.set("author", formState.author.trim());
-        if (formState.genre.trim()) qs.set("genre", formState.genre.trim());
+        let res;
+        if (cbzUpload) {
+          showToast("Running Vision OCR on CBZ pages… this may take a moment.", "info");
+          const ocrQs = new URLSearchParams({
+            source_lang: formState.source_lang || "auto",
+            mode: "novel_page",
+          });
+          if (formState.slug.trim()) ocrQs.set("slug", formState.slug.trim());
+          res = await apiUpload(`/api/ocr/import?${ocrQs.toString()}`, selectedFile);
+        } else {
+          const qs = new URLSearchParams({
+            source_lang: formState.source_lang || "auto",
+            register_catalog: "1",
+          });
+          if (formState.slug.trim()) qs.set("slug", formState.slug.trim());
+          if (formState.en_title.trim()) qs.set("en_title", formState.en_title.trim());
+          if (formState.zh_title.trim()) qs.set("zh_title", formState.zh_title.trim());
+          if (formState.author.trim()) qs.set("author", formState.author.trim());
+          if (formState.genre.trim()) qs.set("genre", formState.genre.trim());
 
-        const res = await apiUpload(`/api/acquire/import?${qs.toString()}`, selectedFile);
+          res = await apiUpload(`/api/acquire/import?${qs.toString()}`, selectedFile);
+        }
         const slug = String(res?.slug || formState.slug || deriveSlug(formState.en_title, selectedFile.name));
-        lastImported = { slug, ...res };
+        lastImported = { slug, is_ocr: cbzUpload, ...res };
         store.setSelectedSlug?.(slug);
         await store.refreshDashboard?.().catch(() => {});
-        showToast(`Imported "${slug}" into your private library.`, "success");
+        if (cbzUpload) {
+          const pageCount = Number(res?.page_count || 0);
+          const charCount = Number(res?.total_chars || 0);
+          showToast(
+            `OCR imported "${slug}" (${formatNumber(pageCount)} page${pageCount === 1 ? "" : "s"}, ${formatNumber(charCount)} chars).`,
+            "success"
+          );
+        } else {
+          showToast(`Imported "${slug}" into your private library.`, "success");
+        }
       } catch (err) {
-        showToast(err?.message || "Import failed.", "error");
+        showToast(err?.message || (cbzUpload ? "Vision OCR import failed." : "Import failed."), "error");
       } finally {
         importing = false;
         if (!disposed && activeTab === "import" && host.isConnected) renderImportTab(host);

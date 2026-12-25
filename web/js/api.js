@@ -76,9 +76,15 @@ export function apiUpload(path, file, extraHeaders = {}) {
   });
 }
 
-export function streamJob(jobId, onLog, onStatus) {
+export function streamJob(jobId, onLog, onStatus, onErrorOrOptions) {
   const url = `/api/jobs/${encodeURIComponent(jobId)}/stream`;
   const source = new EventSource(url);
+  const onError =
+    typeof onErrorOrOptions === "function"
+      ? onErrorOrOptions
+      : typeof onErrorOrOptions?.onError === "function"
+      ? onErrorOrOptions.onError
+      : null;
 
   const safeParse = (raw) => {
     if (typeof raw !== "string" || !raw) return {};
@@ -100,6 +106,12 @@ export function streamJob(jobId, onLog, onStatus) {
       onStatus(safeParse(event.data));
     }
   });
+
+  if (onError) {
+    source.addEventListener("error", (event) => {
+      onError(event, source);
+    });
+  }
 
   return source;
 }

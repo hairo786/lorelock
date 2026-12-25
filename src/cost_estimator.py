@@ -30,6 +30,8 @@ get_gemini_pricing = llm_client.get_gemini_pricing
 
 PASS1_ANCHOR_CHAPTER_CAP = 50
 DEFAULT_HANZI_PER_CHAPTER = 2000
+ANTHROPIC_EST_CACHE_READ_SHARE = 0.30
+ANTHROPIC_EST_CACHE_WRITE_SHARE = 0.05
 
 _HANZI_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 
@@ -57,6 +59,19 @@ def _token_rates_for_source_lang(
     norm = lang_profiles.normalize_source_lang(source_lang)
     effective = "zh" if norm == "auto" else norm
     return effective, _SOURCE_LANG_TOKEN_RATES.get(effective, _LATIN_TOKEN_RATES)
+
+
+def _default_chars_per_chapter(source_lang: str = "zh") -> int:
+    """Return typical source-character count per chapter scaled by language char density."""
+    effective, rates = _token_rates_for_source_lang(source_lang)
+    if effective == "zh":
+        return DEFAULT_HANZI_PER_CHAPTER
+    zh_rate = _SOURCE_LANG_TOKEN_RATES["zh"][1]
+    lang_rate = max(0.05, rates[1])
+    return max(
+        DEFAULT_HANZI_PER_CHAPTER,
+        int(round(DEFAULT_HANZI_PER_CHAPTER * (zh_rate / lang_rate))),
+    )
 
 
 def _validate_slug_dir(base_dir: Path, slug: str) -> Path:
@@ -108,6 +123,8 @@ def _price_tokens(
     *,
     batch: bool = False,
     service_tier: str = "standard",
+    prompt_cache: bool = True,
+    cache_ttl: str | None = None,
 ) -> float:
     """Compute USD cost for (in_tokens, out_tokens) on the given provider/model/tier."""
     if in_tokens <= 0 and out_tokens <= 0:
@@ -125,12 +142,28 @@ def _price_tokens(
             + (out_tokens / 1_000_000.0) * llm_client.DEEPSEEK_OUTPUT_COST_PER_M
         )
     if prov == "anthropic":
-        rates = llm_client.get_anthropic_pricing(model)
-        in_key = "batch_input" if batch else "input"
-        out_key = "batch_output" if batch else "output"
-        return (
-            (in_tokens / 1_000_000.0) * rates[in_key]
-            + (out_tokens / 1_000_000.0) * rates[out_key]
+        if prompt_cache and in_tokens > 0:
+            cached = int(round(in_tokens * ANTHROPIC_EST_CACHE_READ_SHARE))
+            cache_write = int(round(in_tokens * ANTHROPIC_EST_CACHE_WRITE_SHARE))
+            if cached + cache_write > in_tokens:
+                cache_write = max(0, in_tokens - cached)
+            eff_ttl = cache_ttl if cache_ttl is not None else ("1h" if batch else "5m")
+            return llm_client.estimate_anthropic_cost(
+                model,
+                {
+                    "input": in_tokens,
+                    "cached_input": cached,
+                    "cache_write_input": cache_write,
+                    "output": out_tokens,
+                },
+                batch=batch,
+                cache_ttl=eff_ttl,
+            )
+        return llm_client.estimate_anthropic_cost(
+            model,
+            {"input": in_tokens, "output": out_tokens},
+            batch=batch,
+            cache_ttl=cache_ttl or "5m",
         )
     if prov == "openrouter":
         return llm_client.estimate_openrouter_cost(
@@ -168,6 +201,9 @@ def estimate_cost(
     service_tier: str = "standard",
     subtext_scout: bool = False,
     literary_escalation: bool = False,
+    escalation_provider: str | None = None,
+    escalation_model: str | None = None,
+    prompt_cache: bool = True,
     source_lang: str = "zh",
 ) -> dict[str, Any]:
     """Estimate Pass 1, Pass 2, and optional extra token usage and USD cost."""
@@ -232,9 +268,21 @@ def estimate_cost(
 
     # Pass 1 runs synchronously in 02_story_bible.py (batch discount applies to Pass 2)
     pass1_cost = _price_tokens(
-        prov, anchor_model, anchor_in, anchor_out, batch=False, service_tier=tier
+        prov,
+        anchor_model,
+        anchor_in,
+        anchor_out,
+        batch=False,
+        service_tier=tier,
+        prompt_cache=prompt_cache,
     ) + _price_tokens(
-        prov, worker_model, worker_in, worker_out, batch=False, service_tier=tier
+        prov,
+        worker_model,
+        worker_in,
+        worker_out,
+        batch=False,
+        service_tier=tier,
+        prompt_cache=prompt_cache,
     )
 
     # Pass 2 token estimation (prompt + matched bible + ~10% QA auto-heal retry factor)
@@ -249,13 +297,31 @@ def estimate_cost(
         live_in = max(0, pass2_input - batch_in)
         live_out = max(0, pass2_output - batch_out)
         pass2_cost = _price_tokens(
-            prov, p2_model, batch_in, batch_out, batch=True, service_tier=tier
+            prov,
+            p2_model,
+            batch_in,
+            batch_out,
+            batch=True,
+            service_tier=tier,
+            prompt_cache=prompt_cache,
         ) + _price_tokens(
-            prov, p2_model, live_in, live_out, batch=False, service_tier=tier
+            prov,
+            p2_model,
+            live_in,
+            live_out,
+            batch=False,
+            service_tier=tier,
+            prompt_cache=prompt_cache,
         )
     else:
         pass2_cost = _price_tokens(
-            prov, p2_model, pass2_input, pass2_output, batch=False, service_tier=tier
+            prov,
+            p2_model,
+            pass2_input,
+            pass2_output,
+            batch=False,
+            service_tier=tier,
+            prompt_cache=prompt_cache,
         )
 
     # Optional extras
@@ -270,21 +336,46 @@ def estimate_cost(
         extras_input += s_in
         extras_output += s_out
         scout_cost = _price_tokens(
-            prov, worker_model, s_in, s_out, batch=False, service_tier=tier
+            prov,
+            worker_model,
+            s_in,
+            s_out,
+            batch=False,
+            service_tier=tier,
+            prompt_cache=prompt_cache,
         )
 
     if literary_escalation:
-        # Surgical escalation touches ~12% of total source chars on Sonnet 5.5 (or local if local)
+        # Surgical escalation touches ~12% of total source chars
         esc_hanzi = max(200, int(round(hanzi * 0.12)))
         esc_calls = max(1, round(chapters * 0.20))
         e_in = int(round(esc_hanzi * p2_in_rate + esc_calls * 650))
         e_out = int(round(esc_hanzi * esc_out_rate))
         extras_input += e_in
         extras_output += e_out
-        esc_provider = "local" if prov == "local" else "anthropic"
-        esc_model = worker_model if prov == "local" else "claude-sonnet-5-5"
+        if escalation_provider is not None and str(escalation_provider).strip():
+            esc_provider = str(escalation_provider).strip().lower()
+            if esc_provider not in llm_client.PROVIDERS:
+                raise ValueError(
+                    f"Unsupported escalation_provider: {escalation_provider!r}"
+                )
+        else:
+            esc_provider = "local" if prov == "local" else "anthropic"
+        if escalation_model is not None and str(escalation_model).strip():
+            esc_model = str(escalation_model).strip()
+        elif esc_provider == "local" and prov == "local":
+            esc_model = worker_model
+        else:
+            esc_model = llm_client.resolve_model(esc_provider, None)
+        esc_tier = tier if esc_provider == "gemini" else "standard"
         escalation_cost = _price_tokens(
-            esc_provider, esc_model, e_in, e_out, batch=False, service_tier="standard"
+            esc_provider,
+            esc_model,
+            e_in,
+            e_out,
+            batch=False,
+            service_tier=esc_tier,
+            prompt_cache=prompt_cache,
         )
 
     pass1_usd = round(pass1_cost, 4)
@@ -402,7 +493,9 @@ def estimate_book_cost(
         if header_hits > 0:
             chapters_count = header_hits
         elif total_hanzi > 0:
-            chapters_count = max(1, round(total_hanzi / DEFAULT_HANZI_PER_CHAPTER))
+            chapters_count = max(
+                1, round(total_hanzi / _default_chars_per_chapter(eff_lang))
+            )
         else:
             chapters_count = 0
         source = raw_txt.name
@@ -427,6 +520,9 @@ def estimate_all_profiles(
     *,
     subtext_scout: bool = False,
     literary_escalation: bool = False,
+    escalation_provider: str | None = None,
+    escalation_model: str | None = None,
+    prompt_cache: bool = True,
     source_lang: str = "zh",
 ) -> list[dict[str, Any]]:
     """Compare estimated cost across all supported LoreLock execution profiles."""
@@ -512,6 +608,9 @@ def estimate_all_profiles(
             total_hanzi=total_hanzi,
             subtext_scout=subtext_scout,
             literary_escalation=literary_escalation,
+            escalation_provider=escalation_provider,
+            escalation_model=escalation_model,
+            prompt_cache=prompt_cache,
             source_lang=source_lang,
             **opts,
         )

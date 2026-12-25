@@ -29,6 +29,7 @@ from .common import (
     _usage_dict_to_tuple,
     detect_meta_chatter,
     detect_refusal,
+    get_single_shot_char_limit,
     resolve_facade_attr,
     sanitize_chapter_markdown,
 )
@@ -98,7 +99,9 @@ def _can_attempt_mega_post_rescue_surgery(
                 "Meta-chatter",
                 "Paragraph deficit",
                 "Low completeness",
+                "Missing opening",
                 "Missing chapter header",
+                "Truncated ending",
             )
         )
         for issue in issues
@@ -125,6 +128,23 @@ def _parse_missing_glossary_pairs(issues: list[str]) -> list[tuple[str, str]]:
                     pairs.append((zh.strip(), en))
     return pairs
 
+def _find_leftover_chars_for_pair(
+    text: str, source_lang: str, target_lang: str
+) -> list[str]:
+    """Return untranslated source characters in `text`, respecting shared-script target languages."""
+    profile = lang_profiles.get_language_profile(source_lang)
+    target_norm = lang_profiles.normalize_target_lang(target_lang)
+    if target_norm == profile.code or (
+        profile.code == "zh" and target_norm in ("zh", "ja")
+    ):
+        return []
+    if profile.code == "ja" and target_norm == "zh":
+        return lang_profiles._KANA_RE.findall(text)
+    if profile.code == "ko" and target_norm in ("zh", "ja"):
+        return lang_profiles._HANGUL_RE.findall(text)
+    return qa_utils.find_untranslated_source_chars(text, source_lang=profile.code)
+
+
 def _select_surgery_targets(
     translation_blocks: list[str],
     has_heading: bool,
@@ -132,12 +152,14 @@ def _select_surgery_targets(
     issues: list[str],
     *,
     source_lang: str = "auto",
+    target_lang: str = "en",
 ) -> tuple[list[int], list[str]]:
     """Locate translated block indices and matching source snippets for surgery."""
     if not translation_blocks:
         return [], []
 
     resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
+    resolved_target = lang_profiles.normalize_target_lang(target_lang)
     body_start = 1 if has_heading else 0
     body_len = len(translation_blocks) - body_start
     src_paragraphs = _split_paragraphs(str(chapter.get("text", "")))
@@ -154,7 +176,7 @@ def _select_surgery_targets(
 
     # 1. Exact translated block(s) containing genuine leftover source characters
     for idx, block in enumerate(translation_blocks):
-        if qa_utils.find_untranslated_source_chars(block, source_lang=resolved_lang):
+        if _find_leftover_chars_for_pair(block, resolved_lang, resolved_target):
             target_indices.add(idx)
             if idx == 0 and has_heading:
                 _add_snippet(f"[Source Title] {src_title}")
@@ -384,7 +406,7 @@ def _run_batched_paragraph_surgery(
     service_tier: str,
     source_lang: str,
     target_lang: str,
-    batch_size: int = SURGERY_BATCH_SIZE,
+    batch_size: int | None = None,
     _facade: Any = None,
 ) -> tuple[str | None, tuple[int, ...], bool]:
     """Repair targeted paragraphs in compact batches of `batch_size` blocks per model call."""
@@ -399,7 +421,7 @@ def _run_batched_paragraph_surgery(
     total_tokens: tuple[int, ...] = (0, 0, 0, 0, 0)
     patched_any = False
     full_chapter_override: str | None = None
-    step = max(1, int(batch_size))
+    step = max(1, int(_default_batch_size if batch_size is None else batch_size))
 
     for offset in range(0, len(target_indices), step):
         batch_indices = [
@@ -481,6 +503,7 @@ def attempt_repair_critical_hanzi_surgery(
     calques: dict[str, str] | None = None,
     accepted_hanzi: set[int] | None = None,
     scout_notes: list[dict[str, Any]] | None = None,
+    base_model: str | None = None,
     _facade: Any = None,
 ) -> dict[str, Any] | None:
     """Fix isolated leftover-source-character defects in-place via batched multi-pass Paragraph Surgery."""
@@ -506,9 +529,10 @@ def attempt_repair_critical_hanzi_surgery(
     raw_title = str(chapter.get("title", ""))
     raw_text = str(chapter.get("text", ""))
     hanzi_count = _chapter_hanzi_count(chapter, source_lang=resolved_lang)
+    single_shot_limit = get_single_shot_char_limit(resolved_lang)
     max_blocks = (
         _max_blocks_mega
-        if hanzi_count > MAX_SINGLE_SHOT_HANZI
+        if hanzi_count > single_shot_limit
         else _max_blocks_normal
     )
     context = _build_ctx(
@@ -540,6 +564,7 @@ def attempt_repair_critical_hanzi_surgery(
             chapter,
             current_defects,
             source_lang=resolved_lang,
+            target_lang=resolved_target,
         )
         if not target_indices or len(target_indices) > max_blocks:
             return None
@@ -559,6 +584,7 @@ def attempt_repair_critical_hanzi_surgery(
             service_tier=service_tier,
             source_lang=resolved_lang,
             target_lang=resolved_target,
+            batch_size=_batch_size_default,
             _facade=_facade,
         )
         total_toks = _add_tokens(total_toks, pass_toks)
@@ -603,6 +629,11 @@ def attempt_repair_critical_hanzi_surgery(
     if remaining_defects:
         return None
 
+    bible_target_kw = (
+        {"bible_target_lang": context["bible_target_lang"]}
+        if resolved_target != "en" and context.get("bible_target_lang")
+        else {}
+    )
     qa_issues, word_count, ratio = _run_qa(
         clean_spliced,
         hanzi_count,
@@ -611,6 +642,7 @@ def attempt_repair_critical_hanzi_surgery(
         raw_title=raw_title,
         source_lang=resolved_lang,
         target_lang=resolved_target,
+        **bible_target_kw,
     )
     prev_tokens = _usage_dict_to_tuple(existing_record.get("tokens") or {})
     merged_tokens = _add_tokens(prev_tokens, total_toks)
@@ -643,4 +675,19 @@ def attempt_repair_critical_hanzi_surgery(
             "translation": clean_spliced,
         }
     )
+    if base_model and heal_model and heal_model != base_model and any(total_toks):
+        prev_heal = _usage_dict_to_tuple(existing_record.get("heal_tokens") or {})
+        merged_heal = _add_tokens(prev_heal, total_toks)
+        h_in, h_out, h_thought, h_cached, h_write = _unpack_tokens(merged_heal)
+        heal_payload: dict[str, int] = {
+            "input": h_in,
+            "output": h_out,
+            "thought": h_thought,
+        }
+        if h_cached:
+            heal_payload["cached_input"] = h_cached
+        if h_write:
+            heal_payload["cache_write_input"] = h_write
+        updated["heal_model"] = str(heal_model)
+        updated["heal_tokens"] = heal_payload
     return updated

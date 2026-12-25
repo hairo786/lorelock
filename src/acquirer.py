@@ -973,7 +973,12 @@ def append_chapters_to_book(
             f"{ch['title']}\n\n{ch['text']}" for ch in new_chapters
         )
         if raw_path.is_file():
-            prev_raw = raw_path.read_text(encoding="utf-8", errors="replace").rstrip()
+            prev_decoded, _prev_enc = _decode_bytes_with_ingest(
+                raw_path.read_bytes(),
+                ingest_mod,
+                source_lang=detected_lang,
+            )
+            prev_raw = _normalize_newlines(prev_decoded).rstrip()
             updated_raw = f"{prev_raw}\n\n{appended_raw_blocks}\n" if prev_raw else f"{appended_raw_blocks}\n"
         else:
             existing_raw_blocks = "\n\n".join(

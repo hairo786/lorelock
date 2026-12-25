@@ -144,6 +144,24 @@ def _seed_browser_workspace(root: Path) -> None:
                 "en": "Demon-Suppressing Pass",
                 "usage_note": "Northern frontier fortress.",
                 "strict": True,
+            },
+            {
+                "topic": "cultivation",
+                "zh": "天道",
+                "en": "Heaven's Dao",
+                "usage_note": "Supreme natural law governing mortal and immortal realms.",
+                "first_appearance_chapter": 1,
+                "strict": True,
+            },
+        ],
+        "relationships": [
+            {
+                "source": "Master Xuanji",
+                "target": "Lin Mo",
+                "relation": "mentor",
+                "address_form": "Junior Disciple",
+                "register": "authoritative",
+                "chapter": 1,
             }
         ],
         "chapter_recaps": [
@@ -182,7 +200,7 @@ def _seed_browser_workspace(root: Path) -> None:
                 "translation": (
                     "## Chapter 1: Stepping Through the Mountain Gate\n\n"
                     "Lin Mo stood before the mossy bluestone steps and gazed up at the mist-wreathed gate.\n\n"
-                    "He tightened his grip on the Qi Condensation jade pendant inside his sleeve."
+                    "He tightened his grip on the Qi Condensation jade pendant inside his sleeve, pondering Heaven's Dao."
                 ),
             },
             {
@@ -200,13 +218,61 @@ def _seed_browser_workspace(root: Path) -> None:
                 "translation": (
                     "## Chapter 2: Decree of Demon-Suppressing Pass\n\n"
                     "Candlelight flickered inside the great hall while Lin Mo stood quietly before the elder.\n\n"
-                    "Master Xuanji unrolled the spirit scroll and warned of danger at Demon-Suppressing Pass."
+                    "Master Xuanji unrolled the spirit scroll and spoke of Heaven's Dao and danger at Demon-Suppressing Pass."
                 ),
             },
         ],
     }
     (book_dir / "translated.json").write_text(
         json.dumps(translated_payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    # Seed chapter 1 read-along audio, manifest & timing data (backend returns `sentences` + `segments` alias)
+    audio_dir = book_dir / "audio"
+    timings_dir = audio_dir / "timings"
+    timings_dir.mkdir(parents=True, exist_ok=True)
+    # Minimal valid MPEG-1 Layer III silent frame bytes
+    (audio_dir / "ch_0001.mp3").write_bytes(b"\xff\xfb\x90\x00" + b"\x00" * 413)
+    (audio_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "backend": "silent",
+                "voice": "silent",
+                "rate": "+0%",
+                "chapters": {
+                    "1": {
+                        "file": "ch_0001.mp3",
+                        "title": "Chapter 1: Stepping Through the Mountain Gate",
+                        "duration_ms": 6000,
+                    }
+                },
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ch1_timings = {
+        "chapter_index": 1,
+        "duration_sec": 6.0,
+        "sentences": [
+            {
+                "id": "s1",
+                "text": "Lin Mo stood before the mossy bluestone steps and gazed up at the mist-wreathed gate.",
+                "start_sec": 0.35,
+                "end_sec": 3.1,
+            },
+            {
+                "id": "s2",
+                "text": "He tightened his grip on the Qi Condensation jade pendant inside his sleeve, pondering Heaven's Dao.",
+                "start_sec": 3.1,
+                "end_sec": 6.0,
+            },
+        ],
+    }
+    (timings_dir / "ch_0001.json").write_text(
+        json.dumps(ch1_timings, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
@@ -465,6 +531,53 @@ class BrowserSmokeTests(unittest.TestCase):
         self.page.locator("#simple-quit-btn").click()
         self.page.get_by_role("heading", name="Quit LoreLock Studio?").wait_for()
         self.page.locator("#ll-quit-cancel").click()
+
+    def test_10_v151_typography_readalong_tooltips_and_graph_light_mode(self) -> None:
+        # 1. Advanced Reader renders Live Read-Along bar & preserves Aa Typography across reload
+        self.page.goto(f"{self._base_url}/#/reader/demo_book/1", wait_until="networkidle")
+        self.page.locator("#reader-readalong-bar").wait_for(timeout=10000)
+        self.assertIn("2 synced lines", self.page.locator("#reader-readalong-status").inner_text())
+
+        self.page.locator("#reader-typo-btn").click()
+        self.page.locator("#reader-typo-family").select_option("dyslexic")
+        self.page.locator("#reader-typo-lh").fill("1.95")
+        self.page.locator("#reader-typo-lh").dispatch_event("input")
+        self.page.locator("#reader-typo-width").fill("820")
+        self.page.locator("#reader-typo-width").dispatch_event("input")
+        self.page.get_by_role("button", name="Done").click()
+
+        self.page.reload(wait_until="networkidle")
+        self.page.locator(".reader-stage").wait_for(timeout=10000)
+        stage_style = self.page.locator(".reader-stage").get_attribute("style") or ""
+        self.assertIn("--reader-line-height: 1.95", stage_style)
+        self.assertIn("--reader-max-width: 820px", stage_style)
+        self.assertIn("OpenDyslexic", stage_style)
+
+        # 2. Spoiler-Safe Lore Tooltips match apostrophe terms & show incoming relationship source (on Ch 2)
+        self.page.goto(f"{self._base_url}/#/reader/demo_book/2", wait_until="networkidle")
+        heaven_chip = self.page.locator(".lore-term-chip", has_text="Heaven's Dao").first
+        heaven_chip.wait_for(timeout=10000)
+        heaven_chip.click()
+        self.page.get_by_text("Supreme natural law").wait_for(timeout=5000)
+        self.page.keyboard.press("Escape")
+
+        lin_chip = self.page.locator(".lore-term-chip", has_text="Lin Mo").first
+        lin_chip.wait_for(timeout=10000)
+        lin_chip.click()
+        self.page.get_by_text("Known Relationships").wait_for(timeout=5000)
+        modal_text = self.page.locator("#modal-root").inner_text()
+        self.assertIn("Master Xuanji", modal_text)
+        self.page.keyboard.press("Escape")
+
+        # 3. Story Bible Relationship Graph uses theme-aware text fills in Light Mode
+        self.page.goto(f"{self._base_url}/#/bible/demo_book", wait_until="networkidle")
+        self.page.locator('[data-bb-tab="graph"]').click()
+        svg = self.page.locator(".bb-graph-svg")
+        svg.wait_for(timeout=10000)
+        svg_html = svg.inner_html()
+        self.assertNotIn('fill="#cbd5e1"', svg_html)
+        self.assertNotIn('fill="#e2e8f0"', svg_html)
+        self.assertIn("var(--text-", svg_html)
 
 
 if __name__ == "__main__":

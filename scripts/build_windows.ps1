@@ -5,49 +5,60 @@ Builds LoreLockStudio.exe via PyInstaller and packages a clean portable Windows 
 
 param(
     [string]$Version = "1.5.0",
-    [string]$PythonExe = ""
+    [string]$PythonExe = "",
+    [switch]$SkipZip,
+    [switch]$ZipOnly
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($SkipZip -and $ZipOnly) {
+    throw "Cannot specify both -SkipZip and -ZipOnly."
+}
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
 Set-Location $RepoRoot
 
-if ($PythonExe -and (Test-Path $PythonExe)) {
-    $ResolvedPython = $PythonExe
-} elseif (Test-Path (Join-Path $RepoRoot ".venv\Scripts\python.exe")) {
-    $ResolvedPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-} else {
-    $SysPy = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $SysPy) {
-        throw "Python executable not found (checked -PythonExe, .venv\Scripts\python.exe, and PATH)."
-    }
-    $ResolvedPython = $SysPy.Source
-}
-
-Write-Host "Building LoreLockStudio.exe with PyInstaller ($ResolvedPython)..." -ForegroundColor Cyan
-& $ResolvedPython -m PyInstaller --noconfirm --clean (Join-Path $RepoRoot "lorelock.spec")
-if ($LASTEXITCODE -ne 0) {
-    throw "PyInstaller build failed with exit code $LASTEXITCODE"
-}
-
 $DistBundle = Join-Path $RepoRoot "dist\LoreLockStudio"
-if (-not (Test-Path (Join-Path $DistBundle "LoreLockStudio.exe"))) {
-    throw "Expected output missing: $DistBundle\LoreLockStudio.exe"
-}
 
-# Copy 1-click installer helpers, license, & third-party notices into the distributable folder
-Copy-Item (Join-Path $RepoRoot "scripts\Install-LoreLock.ps1") (Join-Path $DistBundle "Install-LoreLock.ps1") -Force
-Copy-Item (Join-Path $RepoRoot "scripts\Install-LoreLock.bat") (Join-Path $DistBundle "Install-LoreLock.bat") -Force
-if (Test-Path (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.txt")) {
-    Copy-Item (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.txt") (Join-Path $DistBundle "THIRD_PARTY_NOTICES.txt") -Force
-}
-if (Test-Path (Join-Path $RepoRoot "LICENSE")) {
-    Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $DistBundle "LICENSE") -Force
-}
-if (Test-Path (Join-Path $RepoRoot "COMMERCIAL_LICENSE.md")) {
-    Copy-Item (Join-Path $RepoRoot "COMMERCIAL_LICENSE.md") (Join-Path $DistBundle "COMMERCIAL_LICENSE.md") -Force
+if (-not $ZipOnly) {
+    if ($PythonExe -and (Test-Path $PythonExe)) {
+        $ResolvedPython = $PythonExe
+    } elseif (Test-Path (Join-Path $RepoRoot ".venv\Scripts\python.exe")) {
+        $ResolvedPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+    } else {
+        $SysPy = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $SysPy) {
+            throw "Python executable not found (checked -PythonExe, .venv\Scripts\python.exe, and PATH)."
+        }
+        $ResolvedPython = $SysPy.Source
+    }
+
+    Write-Host "Building LoreLockStudio.exe with PyInstaller ($ResolvedPython)..." -ForegroundColor Cyan
+    & $ResolvedPython -m PyInstaller --noconfirm --clean (Join-Path $RepoRoot "lorelock.spec")
+    if ($LASTEXITCODE -ne 0) {
+        throw "PyInstaller build failed with exit code $LASTEXITCODE"
+    }
+
+    if (-not (Test-Path (Join-Path $DistBundle "LoreLockStudio.exe"))) {
+        throw "Expected output missing: $DistBundle\LoreLockStudio.exe"
+    }
+
+    # Copy 1-click installer helpers, license, & third-party notices into the distributable folder
+    Copy-Item (Join-Path $RepoRoot "scripts\Install-LoreLock.ps1") (Join-Path $DistBundle "Install-LoreLock.ps1") -Force
+    Copy-Item (Join-Path $RepoRoot "scripts\Install-LoreLock.bat") (Join-Path $DistBundle "Install-LoreLock.bat") -Force
+    if (Test-Path (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.txt")) {
+        Copy-Item (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.txt") (Join-Path $DistBundle "THIRD_PARTY_NOTICES.txt") -Force
+    }
+    if (Test-Path (Join-Path $RepoRoot "LICENSE")) {
+        Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $DistBundle "LICENSE") -Force
+    }
+    if (Test-Path (Join-Path $RepoRoot "COMMERCIAL_LICENSE.md")) {
+        Copy-Item (Join-Path $RepoRoot "COMMERCIAL_LICENSE.md") (Join-Path $DistBundle "COMMERCIAL_LICENSE.md") -Force
+    }
+} elseif (-not (Test-Path (Join-Path $DistBundle "LoreLockStudio.exe"))) {
+    throw "Cannot run -ZipOnly: expected bundle missing at $DistBundle\LoreLockStudio.exe"
 }
 
 # Guard: verify NO private workspace files or secrets leaked into dist\LoreLockStudio
@@ -82,6 +93,13 @@ if (Test-Path $InternalSrcDir) {
     if ($StaleBytecode) {
         throw "Clean build check failed! Bytecode cache found in bundled source tree: $($StaleBytecode[0].FullName)"
     }
+}
+
+if ($SkipZip) {
+    Write-Host ""
+    Write-Host "Build complete (ZIP skipped via -SkipZip)!" -ForegroundColor Green
+    Write-Host "  Bundle folder : $DistBundle"
+    exit 0
 }
 
 $ZipName = "LoreLockStudio-v$Version-Windows.zip"

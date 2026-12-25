@@ -229,12 +229,15 @@ class TestEpub3ComplianceAndDarkMode(unittest.TestCase):
                 self.assertIn("color: inherit;", css)
                 self.assertIn("@media (prefers-color-scheme: dark)", css)
 
-                # Full-bleed SVG cover wrapper
+                # Full-bleed SVG cover wrapper (uses actual PNG dimensions: TINY_PNG_BYTES is 1x1)
                 cover_xhtml = zf.read("OEBPS/cover.xhtml").decode("utf-8")
                 self.assertIn('<svg xmlns="http://www.w3.org/2000/svg" version="1.1"', cover_xhtml)
-                self.assertIn('viewBox="0 0 1200 1800"', cover_xhtml)
+                self.assertIn('viewBox="0 0 1 1"', cover_xhtml)
                 self.assertIn('preserveAspectRatio="xMidYMid meet"', cover_xhtml)
-                self.assertIn('<image width="1200" height="1800" href="images/cover.png" />', cover_xhtml)
+                self.assertIn(
+                    '<image width="1" height="1" preserveAspectRatio="xMidYMid meet" href="images/cover.png" />',
+                    cover_xhtml,
+                )
 
                 # Landmarks nav in nav.xhtml
                 nav_xhtml = zf.read("OEBPS/nav.xhtml").decode("utf-8")

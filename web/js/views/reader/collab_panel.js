@@ -75,8 +75,50 @@ export function createCollabController({
   let crdtWsTarget = "";
   let crdtCursorTimer = null;
   let crdtPingTimer = null;
+  let crdtReconnectTimer = null;
+  let crdtReconnectAttempts = 0;
+  const CRDT_MAX_RECONNECT_ATTEMPTS = 5;
   let pendingWsSaveResolve = null;
   let pendingWsSaveReject = null;
+  let pendingWsSaveTimer = null;
+
+  function clearPendingWsSaveTimer() {
+    if (pendingWsSaveTimer) {
+      clearTimeout(pendingWsSaveTimer);
+      pendingWsSaveTimer = null;
+    }
+  }
+
+  function resolvePendingWsSave(value) {
+    clearPendingWsSaveTimer();
+    if (pendingWsSaveResolve) {
+      const resolveFn = pendingWsSaveResolve;
+      pendingWsSaveResolve = null;
+      pendingWsSaveReject = null;
+      resolveFn(value);
+      return true;
+    }
+    return false;
+  }
+
+  function rejectPendingWsSave(reason) {
+    clearPendingWsSaveTimer();
+    if (pendingWsSaveReject) {
+      const rejectFn = pendingWsSaveReject;
+      pendingWsSaveResolve = null;
+      pendingWsSaveReject = null;
+      rejectFn(reason instanceof Error ? reason : new Error(String(reason || "WebSocket save failed")));
+      return true;
+    }
+    return false;
+  }
+
+  function clearCrdtReconnectTimer() {
+    if (crdtReconnectTimer) {
+      clearTimeout(crdtReconnectTimer);
+      crdtReconnectTimer = null;
+    }
+  }
 
   function renderCollabPillHtml() {
     const active = (state.presence || []).filter((p) => {
@@ -183,7 +225,11 @@ export function createCollabController({
     if (nextEl) existing.replaceWith(nextEl);
   }
 
-  function disconnectCrdtWs() {
+  function disconnectCrdtWs(opts = {}) {
+    clearCrdtReconnectTimer();
+    if (!opts?.keepReconnectCount) {
+      crdtReconnectAttempts = 0;
+    }
     if (crdtCursorTimer) {
       clearTimeout(crdtCursorTimer);
       crdtCursorTimer = null;
@@ -192,18 +238,15 @@ export function createCollabController({
       clearInterval(crdtPingTimer);
       crdtPingTimer = null;
     }
-    if (pendingWsSaveReject) {
-      pendingWsSaveReject(new Error("WebSocket disconnected"));
-      pendingWsSaveResolve = null;
-      pendingWsSaveReject = null;
-    }
+    rejectPendingWsSave(new Error("WebSocket disconnected"));
     if (crdtWs) {
+      const prevWs = crdtWs;
+      crdtWs = null;
       try {
-        crdtWs.close(1000, "Leaving editor");
+        prevWs.close(1000, "Leaving editor");
       } catch {
         // Ignore close error
       }
-      crdtWs = null;
     }
     crdtDoc = null;
     crdtWsTarget = "";
@@ -258,28 +301,23 @@ export function createCollabController({
 
   function saveViaCrdtWs() {
     return new Promise((resolve, reject) => {
+      clearPendingWsSaveTimer();
       pendingWsSaveResolve = resolve;
       pendingWsSaveReject = reject;
       try {
         crdtWs.send(JSON.stringify({ type: "save", comment: "Reader live edit" }));
       } catch (sendErr) {
-        pendingWsSaveResolve = null;
-        pendingWsSaveReject = null;
-        reject(sendErr);
+        rejectPendingWsSave(sendErr);
         return;
       }
-      setTimeout(() => {
-        if (pendingWsSaveReject) {
-          const rej = pendingWsSaveReject;
-          pendingWsSaveResolve = null;
-          pendingWsSaveReject = null;
-          rej(new Error("WebSocket save timed out"));
-        }
+      pendingWsSaveTimer = setTimeout(() => {
+        pendingWsSaveTimer = null;
+        rejectPendingWsSave(new Error("WebSocket save timed out"));
       }, 6000);
     });
   }
 
-  function connectCrdtWs() {
+  function connectCrdtWs(opts = {}) {
     if (state.disposed || state.viewMode !== "edit" || !state.slug || state.currentIndex == null) {
       disconnectCrdtWs();
       return;
@@ -289,7 +327,7 @@ export function createCollabController({
     if (crdtWs && crdtWsTarget === target && (crdtWs.readyState === WebSocket.OPEN || crdtWs.readyState === WebSocket.CONNECTING)) {
       return;
     }
-    disconnectCrdtWs();
+    disconnectCrdtWs({ keepReconnectCount: Boolean(opts?.isReconnect) });
     crdtWsTarget = target;
     state.crdtStatus = "connecting";
     updateCrdtBarDom();
@@ -330,6 +368,8 @@ export function createCollabController({
       if (!msg || typeof msg !== "object") return;
 
       if (msg.type === "init") {
+        crdtReconnectAttempts = 0;
+        clearCrdtReconnectTimer();
         state.crdtSiteId = String(msg.site_id || "");
         state.crdtEpoch = Number(msg.epoch || 1);
         state.crdtReadonly = Boolean(msg.readonly);
@@ -404,12 +444,7 @@ export function createCollabController({
         state.dirty = false;
         refreshEditMetaDom();
         updateRemoteBannerDom();
-        if (pendingWsSaveResolve) {
-          const resolveFn = pendingWsSaveResolve;
-          pendingWsSaveResolve = null;
-          pendingWsSaveReject = null;
-          resolveFn(msg);
-        } else {
+        if (!resolvePendingWsSave(msg)) {
           notify?.(`Saved Chapter ${state.currentIndex} v${newVer} by ${msg.editor || "collaborator"}.`, "info");
         }
       } else if (msg.type === "doc_reset") {
@@ -433,12 +468,7 @@ export function createCollabController({
         notify?.(`Chapter ${state.currentIndex} reloaded to v${state.chapterVersion} by ${msg.editor || "collaborator"}.`, "info");
       } else if (msg.type === "error") {
         const errMsg = String(msg.error || "CRDT room error");
-        if (pendingWsSaveReject) {
-          const rejectFn = pendingWsSaveReject;
-          pendingWsSaveResolve = null;
-          pendingWsSaveReject = null;
-          rejectFn(new Error(errMsg));
-        } else {
+        if (!rejectPendingWsSave(new Error(errMsg))) {
           notify?.(errMsg, "warning");
         }
       }
@@ -450,12 +480,40 @@ export function createCollabController({
         clearInterval(crdtPingTimer);
         crdtPingTimer = null;
       }
+      if (crdtCursorTimer) {
+        clearTimeout(crdtCursorTimer);
+        crdtCursorTimer = null;
+      }
+      rejectPendingWsSave(new Error("WebSocket connection closed"));
       crdtWs = null;
       crdtDoc = null;
       crdtWsTarget = "";
       state.crdtStatus = "disconnected";
       state.crdtPeers = [];
       updateCrdtBarDom();
+
+      const stillEditing =
+        !state.disposed &&
+        state.viewMode === "edit" &&
+        Boolean(state.slug) &&
+        state.currentIndex != null &&
+        `${state.slug}::${state.currentIndex}` === target;
+      if (stillEditing && crdtReconnectAttempts < CRDT_MAX_RECONNECT_ATTEMPTS) {
+        const delayMs = Math.min(16000, 1000 * Math.pow(2, crdtReconnectAttempts));
+        crdtReconnectAttempts += 1;
+        clearCrdtReconnectTimer();
+        crdtReconnectTimer = setTimeout(() => {
+          crdtReconnectTimer = null;
+          if (
+            state.disposed ||
+            state.viewMode !== "edit" ||
+            `${state.slug}::${state.currentIndex}` !== target
+          ) {
+            return;
+          }
+          connectCrdtWs({ isReconnect: true });
+        }, delayMs);
+      }
     };
   }
 
@@ -567,7 +625,7 @@ export function createCollabController({
       onMount: (modalEl) => {
         modalEl.querySelector("#reader-conflict-reload-btn")?.addEventListener("click", async () => {
           closeModal();
-          await loadChapterDetail(state.currentIndex, false, { forceReload: true });
+          await loadChapterDetail(state.currentIndex, false, { forceReload: true, skipDirtyCheck: true });
           notify?.(`Reloaded latest Chapter ${state.currentIndex}.`, "info");
         });
         modalEl.querySelector("#reader-conflict-rebase-btn")?.addEventListener("click", () => {

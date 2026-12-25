@@ -51,13 +51,13 @@ jobs:
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Build Windows portable ZIP and SHA-256
+      - name: Build Windows app bundle (unsigned)
         shell: powershell
         run: |
           $py = (Get-Command python).Source
-          powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "${{ steps.meta.outputs.version }}" -PythonExe "$py"
+          powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "${{ steps.meta.outputs.version }}" -PythonExe "$py" -SkipZip
 
-      - name: Sign binaries with Azure Trusted Signing (when configured)
+      - name: Sign bundle binaries with Azure Trusted Signing (when configured)
         if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
         uses: azure/trusted-signing-action@v0.5.1
         with:
@@ -73,24 +73,65 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
+      - name: Package portable ZIP and SHA-256
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "${{ steps.meta.outputs.version }}" -ZipOnly
+
       - name: Build Inno Setup Windows Installer (when ISCC available)
+        id: inno
         shell: pwsh
         run: |
           $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
           $isccExe = if ($isccCmd) { $isccCmd.Source } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" } else { "" }
           if ($isccExe) {
             & $isccExe "/DMyAppVersion=${{ steps.meta.outputs.version }}" scripts/LoreLockStudio.iss
+            if ($LASTEXITCODE -ne 0) {
+              throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+            }
             $setupExe = "dist/LoreLockStudio-v${{ steps.meta.outputs.version }}-Setup.exe"
             if (Test-Path $setupExe) {
-              $hash = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
-              "$hash  LoreLockStudio-v${{ steps.meta.outputs.version }}-Setup.exe" | Set-Content -Path "$setupExe.sha256" -Encoding ascii
+              "built=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            } else {
+              throw "Expected Inno Setup output missing: $setupExe"
             }
           } else {
             Write-Host "Inno Setup (iscc) not present on runner; skipping optional Setup.exe."
+            "built=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
+
+      - name: Sign Windows Setup installer with Azure Trusted Signing (when configured)
+        if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' && steps.inno.outputs.built == 'true' }}
+        uses: azure/trusted-signing-action@v0.5.1
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+          files: dist/LoreLockStudio-v${{ steps.meta.outputs.version }}-Setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Compute Setup installer SHA-256
+        if: ${{ steps.inno.outputs.built == 'true' }}
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $setupName = "LoreLockStudio-v$ver-Setup.exe"
+          $setupExe = "dist/$setupName"
+          if (-not (Test-Path $setupExe)) {
+            throw "Missing installer: $setupExe"
+          }
+          $hash = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $setupName" | Set-Content -Path "$setupExe.sha256" -Encoding ascii
 
       - name: Verify release artifacts
         shell: pwsh
+        env:
+          SIGNING_ENABLED: ${{ vars.AZURE_SIGNING_ENDPOINT != '' && 'true' || 'false' }}
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
           $zip = "dist/LoreLockStudio-v$ver-Windows.zip"
@@ -99,6 +140,27 @@ jobs:
             throw "Missing release artifact: $zip or $sha"
           }
           Get-Content $sha
+          $setupExe = "dist/LoreLockStudio-v$ver-Setup.exe"
+          $setupSha = "$setupExe.sha256"
+          if (Test-Path $setupExe) {
+            if (-not (Test-Path $setupSha)) {
+              throw "Missing installer checksum: $setupSha"
+            }
+            Get-Content $setupSha
+          }
+          if ($env:SIGNING_ENABLED -eq "true") {
+            $toCheck = @("dist/LoreLockStudio/LoreLockStudio.exe")
+            if (Test-Path $setupExe) {
+              $toCheck += $setupExe
+            }
+            foreach ($bin in $toCheck) {
+              $sig = Get-AuthenticodeSignature -FilePath $bin
+              Write-Host "Authenticode [$bin]: $($sig.Status)"
+              if ($sig.Status -ne "Valid") {
+                throw "Authenticode signature verification failed for ${bin}: $($sig.Status) ($($sig.StatusMessage))"
+              }
+            }
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

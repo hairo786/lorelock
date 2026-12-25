@@ -97,6 +97,12 @@ if (Test-Path $DestInternal) {
 }
 Copy-Item -Path $SourceExe -Destination $InstalledExe -Force
 Copy-Item -Path $SourceInternal -Destination $DestInternal -Recurse -Force
+foreach ($noticeFile in @("LICENSE", "COMMERCIAL_LICENSE.md", "THIRD_PARTY_NOTICES.txt")) {
+    $SrcNotice = Join-Path $SourceDir $noticeFile
+    if (Test-Path $SrcNotice) {
+        Copy-Item -Path $SrcNotice -Destination (Join-Path $AppDir $noticeFile) -Force
+    }
+}
 
 # Create Desktop and Start Menu shortcuts
 $DesktopDir = [Environment]::GetFolderPath("Desktop")
