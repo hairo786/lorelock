@@ -153,11 +153,16 @@ def upsert_series(
                 if not src or not tgt or src in seen_src:
                     continue
                 seen_src.add(src)
+                note_val = str(
+                    item.get("note")
+                    if item.get("note") is not None
+                    else (item.get("notes") or "")
+                ).strip()
                 cleaned_tm.append(
                     {
                         "source": src,
                         "target": tgt,
-                        "notes": str(item.get("notes") or "").strip(),
+                        "note": note_val,
                     }
                 )
             doc["translation_memory"] = cleaned_tm
@@ -301,6 +306,43 @@ def _merge_relationships(
     return list(rel_by_key.values())
 
 
+def _merge_translation_memory(
+    existing_tm: list[Any],
+    incoming_tm: list[Any],
+    *,
+    overwrite: bool = False,
+) -> tuple[list[dict[str, str]], int]:
+    """Merge Translation Memory phrase entries deduplicating by exact stripped `source`."""
+    tm_by_source: dict[str, dict[str, str]] = {}
+    for raw in existing_tm or []:
+        if not isinstance(raw, dict):
+            continue
+        src = str(raw.get("source") or "").strip()
+        tgt = str(raw.get("target") or "").strip()
+        if not src or not tgt or src in tm_by_source:
+            continue
+        note_val = str(
+            raw.get("note") if raw.get("note") is not None else (raw.get("notes") or "")
+        ).strip()
+        tm_by_source[src] = {"source": src, "target": tgt, "note": note_val}
+
+    applied = 0
+    for raw in incoming_tm or []:
+        if not isinstance(raw, dict):
+            continue
+        src = str(raw.get("source") or "").strip()
+        tgt = str(raw.get("target") or "").strip()
+        if not src or not tgt:
+            continue
+        note_val = str(
+            raw.get("note") if raw.get("note") is not None else (raw.get("notes") or "")
+        ).strip()
+        if src not in tm_by_source or overwrite:
+            tm_by_source[src] = {"source": src, "target": tgt, "note": note_val}
+            applied += 1
+    return list(tm_by_source.values()), applied
+
+
 def sync_book_to_series(
     work_dir: Path | str,
     series_id: str,
@@ -384,6 +426,15 @@ def sync_book_to_series(
             bible.get("relationships") or [],
             overwrite=False,
         )
+
+        # Merge any book-level translation_memory phrase entries into the series TM
+        if isinstance(bible.get("translation_memory"), list) and bible["translation_memory"]:
+            merged_tm, _ = _merge_translation_memory(
+                doc.get("translation_memory") or [],
+                bible.get("translation_memory") or [],
+                overwrite=False,
+            )
+            doc["translation_memory"] = merged_tm
 
         doc["updated_at"] = _utc_now_iso()
         atomic_write_json(_series_path(wd, valid_series), doc, backup=False)
@@ -476,6 +527,14 @@ def apply_series_to_book(
         overwrite=overwrite,
     )
 
+    merged_tm, tm_applied = _merge_translation_memory(
+        bible.get("translation_memory") or [],
+        doc.get("translation_memory") or [],
+        overwrite=overwrite,
+    )
+    if merged_tm or "translation_memory" in bible:
+        bible["translation_memory"] = merged_tm
+
     atomic_write_json(bible_path, bible, backup=bible_path.is_file())
     return {
         "ok": True,
@@ -483,4 +542,5 @@ def apply_series_to_book(
         "slug": valid_slug,
         "characters_applied": chars_applied,
         "lore_applied": lore_applied,
+        "tm_applied": tm_applied,
     }

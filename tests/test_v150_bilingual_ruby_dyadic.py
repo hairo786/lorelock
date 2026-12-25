@@ -392,14 +392,14 @@ class TestStoryBibleSchemaAndDeltaMerge(unittest.TestCase):
         self.assertEqual(merged.lore_entries[0].first_appearance_chapter, 50)
         self.assertEqual(merged.lore_entries[0].pronunciation, "Tiānmó Gōng")
 
-        # Relationships deduped by (source, target) and enriched when richer; reverse kept separate
-        self.assertEqual(len(merged.relationships), 2)
-        rel_map = {(r.source, r.target): r for r in merged.relationships}
-        fwd = rel_map[("林凡", "神秘人")]
-        self.assertEqual(fwd.address_form, "Your Highness, Envoy of Shadows")
-        self.assertEqual(fwd.register, "respectful yet wary")
-        self.assertEqual(fwd.chapter, 1)  # earliest chapter retained
-        rev = rel_map[("神秘人", "林凡")]
+        # Chapter-versioned relationships preserve Ch 1 state alongside Ch 50 evolution & reverse edge
+        self.assertEqual(len(merged.relationships), 3)
+        by_key = {(r.source, r.target, r.chapter): r for r in merged.relationships}
+        self.assertIn(("林凡", "神秘人", 1), by_key)
+        fwd50 = by_key[("林凡", "神秘人", 50)]
+        self.assertEqual(fwd50.address_form, "Your Highness, Envoy of Shadows")
+        self.assertEqual(fwd50.register, "respectful yet wary")
+        rev = by_key[("神秘人", "林凡", 50)]
         self.assertEqual(rev.address_form, "Young Hero Lin")
         self.assertEqual(rev.chapter, 50)
 
@@ -442,14 +442,17 @@ class TestSpoilerSafeTooltipsAndGraph(unittest.TestCase):
         self.assertFalse(any("魔尊" in (r["source"], r["target"]) for r in lin5["relationships"]))
         self.assertFalse(any(r["relation"] == "estranged_rivals" for r in lin5["relationships"]))
 
-        # Chapter 50: everything up to Ch 50 now visible!
+        # Chapter 50: everything up to Ch 50 now visible, with Ch 50 relationship superseding Ch 1 on same pair!
         tt_ch50 = sb.build_spoiler_safe_tooltips(bible, 50)
         terms_ch50 = {item["term"]: item for item in tt_ch50["terms"]}
         self.assertIn("Demon Sovereign", terms_ch50)
         self.assertIn("Worldbreaker Cauldron", terms_ch50)
         self.assertIn("Soul Transformation", terms_ch50)
         self.assertEqual(len(terms_ch50["Lin Fan"]["evolution"]), 2)
-        self.assertEqual(len(terms_ch50["Lin Fan"]["relationships"]), 4)
+        self.assertEqual(len(terms_ch50["Lin Fan"]["relationships"]), 3)
+        self.assertTrue(
+            any(r["relation"] == "estranged_rivals" for r in terms_ch50["Lin Fan"]["relationships"])
+        )
 
     def test_spoiler_safe_tooltips_infers_first_appearance_from_chapters_for_legacy_bible(self) -> None:
         legacy_bible = {

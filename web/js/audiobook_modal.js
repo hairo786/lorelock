@@ -22,6 +22,7 @@ const FALLBACK_BACKENDS = [
   "piper",
   "kokoro",
   "qwen3_tts",
+  "chatterbox",
   "elevenlabs",
   "openai_compat",
 ];
@@ -42,6 +43,23 @@ const QWEN3_TTS_DEFAULT_SPEC = {
     "youth_spirited",
   ],
   note: "Local Qwen3-TTS Voice Design server (set QWEN3_TTS_BASE_URL or install qwen-tts for custom voice cloning/design).",
+};
+
+const CHATTERBOX_DEFAULT_SPEC = {
+  id: "chatterbox",
+  label: "Chatterbox Local Zero-Shot Voice Cloning",
+  offline: true,
+  free: true,
+  available: true,
+  default_voice: "narrator_default",
+  voices: [
+    "narrator_default",
+    "warm_storyteller",
+    "deep_male",
+    "clear_female",
+    "elder_calm",
+  ],
+  note: "Local zero-shot voice cloning via Chatterbox (install chatterbox-tts or set CHATTERBOX_BASE_URL; supports expressive narration & reference-clip cloning).",
 };
 
 function formatBytes(bytes) {
@@ -79,9 +97,14 @@ export async function openAudiobookModal(slug, title = "") {
   const backendsMap = {
     ...rawBackendsMap,
     ...(rawBackendsMap.qwen3_tts ? {} : { qwen3_tts: QWEN3_TTS_DEFAULT_SPEC }),
+    ...(rawBackendsMap.chatterbox ? {} : { chatterbox: CHATTERBOX_DEFAULT_SPEC }),
   };
   const backendKeys = Object.keys(rawBackendsMap).length
-    ? [...Object.keys(rawBackendsMap), ...(rawBackendsMap.qwen3_tts ? [] : ["qwen3_tts"])]
+    ? [
+        ...Object.keys(rawBackendsMap),
+        ...(rawBackendsMap.qwen3_tts ? [] : ["qwen3_tts"]),
+        ...(rawBackendsMap.chatterbox ? [] : ["chatterbox"]),
+      ]
     : FALLBACK_BACKENDS;
 
   let selectedBackend = backendKeys.find((k) => backendsMap[k]?.available && k !== "silent") || backendKeys[0] || "edge";
@@ -224,8 +247,19 @@ export async function openAudiobookModal(slug, title = "") {
             </select>
           </div>
 
-          <div class="form-group" style="justify-content:flex-end;">
-            <label class="checkbox-row" style="padding:8px 0;">
+          <div class="form-group">
+            <label class="form-label" for="ll-ab-workers">Parallel Chapters</label>
+            <select id="ll-ab-workers" class="select">
+              <option value="1" selected>1 (Sequential / Lowest RAM)</option>
+              <option value="2">2 (Balanced)</option>
+              <option value="3">3 (Fast)</option>
+              <option value="4">4 (Max Parallel)</option>
+            </select>
+            <span class="form-hint">Concurrent chapter synthesis workers (1–4).</span>
+          </div>
+
+          <div class="form-group full" style="justify-content:flex-end;">
+            <label class="checkbox-row" style="padding:4px 0;">
               <input type="checkbox" id="ll-ab-force" />
               <span>Force re-synthesize cached chapters</span>
             </label>
@@ -313,6 +347,7 @@ export async function openAudiobookModal(slug, title = "") {
       const fmtSel = modalEl.querySelector("#ll-ab-format");
       const chEl = modalEl.querySelector("#ll-ab-chapters");
       const rateSel = modalEl.querySelector("#ll-ab-rate");
+      const workersSel = modalEl.querySelector("#ll-ab-workers");
       const forceEl = modalEl.querySelector("#ll-ab-force");
       const multiVoiceEl = modalEl.querySelector("#ll-ab-multivoice");
       const castPanel = modalEl.querySelector("#ll-ab-cast-panel");
@@ -627,6 +662,8 @@ export async function openAudiobookModal(slug, title = "") {
           const ambientPath = String(ambientEl?.value || "").trim();
           const parsedVol = Number(ambientVolEl?.value);
           const ambientVolume = Number.isFinite(parsedVol) ? Math.max(0, Math.min(1, parsedVol)) : 0.12;
+          const parsedWorkers = Number(workersSel?.value);
+          const workers = Number.isFinite(parsedWorkers) ? Math.max(1, Math.min(4, Math.floor(parsedWorkers))) : 1;
 
           const res = await apiPost("/api/jobs", {
             job_type: "audiobook",
@@ -637,6 +674,7 @@ export async function openAudiobookModal(slug, title = "") {
               format: fmtSel?.value || "both",
               chapters: (chEl?.value || "all").trim() || "all",
               rate: rateSel?.value || "+0%",
+              workers,
               force: Boolean(forceEl?.checked),
               multi_voice: isMultiVoice,
               voice_cast: castPayload,

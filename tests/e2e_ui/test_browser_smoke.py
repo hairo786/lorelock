@@ -579,6 +579,33 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertNotIn('fill="#e2e8f0"', svg_html)
         self.assertIn("var(--text-", svg_html)
 
+    def test_11_v160_bilingual_modal_bible_rel_and_settings_lan_opds(self) -> None:
+        # 1. Bilingual EPUB Export Options Modal (Interleaved vs Tap-to-Reveal, Ruby, Tooltips)
+        self.page.goto(f"{self._base_url}/#/reader/demo_book/2", wait_until="networkidle")
+        self.page.locator("#reader-tools-menu-btn").wait_for(timeout=10000)
+        self.page.locator("#reader-tools-menu-btn").click()
+        self.page.locator("#reader-bilingual-epub-btn").click()
+        self.page.locator("#modal-root").get_by_text("Tap-to-Reveal").wait_for(timeout=5000)
+        self.page.keyboard.press("Escape")
+
+        # 2. Story Bible Graph tab exposes + Add Relationship button & modal
+        self.page.goto(f"{self._base_url}/#/bible/demo_book", wait_until="networkidle")
+        self.page.locator('[data-bb-tab="graph"]').click()
+        self.page.locator("#bb-add-rel-btn").wait_for(timeout=10000)
+        self.page.locator("#bb-add-rel-btn").click()
+        self.page.locator("#modal-root").get_by_text("Relationship", exact=False).first.wait_for(timeout=5000)
+        self.page.keyboard.press("Escape")
+
+        # 3. Settings exposes Local OpenAI-Compatible config, inline Test Key/Connection & LAN/OPDS panel
+        self.page.goto(f"{self._base_url}/#/settings", wait_until="networkidle")
+        self.page.get_by_text("Test Connection").wait_for(timeout=10000)
+        self.page.locator('[data-settings-tab="system"]').click()
+        self.page.get_by_text("LAN Share, Mobile QR & OPDS Catalog").wait_for(timeout=10000)
+
+        # 4. Pipeline exposes Translation Style Preset & local provider
+        self.page.goto(f"{self._base_url}/#/pipeline", wait_until="networkidle")
+        self.page.locator("#cfg-style-profile").wait_for(timeout=10000)
+
 
 if __name__ == "__main__":
     unittest.main()

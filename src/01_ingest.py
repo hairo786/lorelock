@@ -31,6 +31,28 @@ QUOTED_SEGMENT_RE = re.compile(r"[“「『\"][^”」』\"]+[”」』\"]")
 MD_HEADING_PREFIX_RE = re.compile(r"^#{1,6}[ \t]+")
 
 _COMMON_KO_SYLLABLES = frozenset("다이은는가을를의에고하서로지어한그있것수보")
+_COMMON_ZH_CHARS = frozenset(
+    "的一是不了我在人有他这中大为上个国以要她出时也得里后自之這為國裡後，。"
+)
+_RU_VOWELS = frozenset("аеиоуыэюяёАЕИОУЫЭЮЯЁ")
+_CP1251_ALLOWED_PUNCT = frozenset("«»—–…“”‘’№")
+_CP1256_ALLOWED_PUNCT = frozenset("«»—–…“”‘’،؛؟")
+_ALL_LATIN_STOPWORDS: frozenset[str] = frozenset().union(
+    *lang_profiles._LATIN_STOPWORDS.values()
+)
+_CYRILLIC_MIDWORD_UPPER_RE = re.compile(r"[\u0430-\u044f\u0451][\u0410-\u042f\u0401]")
+
+DEFAULT_MIN_CHAPTER_CHARS = 50
+NON_CJK_MIN_CHAPTER_CHARS = 200
+_CJK_LANG_CODES = frozenset({"zh", "ja", "ko"})
+
+
+def get_default_min_chapter_chars(source_lang: str = "zh") -> int:
+    """Return script-scaled default minimum source-char threshold to filter TOC stubs."""
+    normalized = lang_profiles.normalize_source_lang(source_lang)
+    if normalized in ("auto", *_CJK_LANG_CODES):
+        return DEFAULT_MIN_CHAPTER_CHARS
+    return NON_CJK_MIN_CHAPTER_CHARS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -65,24 +87,46 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _score_auto_decoded_text(encoding: str, text: str) -> float:
-    """Score non-UTF-8 candidate decodings to distinguish GB18030, CP932/EUC-JP, and CP949/EUC-KR."""
+    """Score non-UTF-8 candidate decodings across CJK, Cyrillic, Arabic, and European Latin."""
     sample = text[:8000]
     fw_kana = sum(1 for ch in sample if "\u3040" <= ch <= "\u30ff")
     hw_kana = sum(1 for ch in sample if "\uff66" <= ch <= "\uff9f")
     hangul = sum(1 for ch in sample if "\uac00" <= ch <= "\ud7af")
     han = sum(1 for ch in sample if "\u4e00" <= ch <= "\u9fff")
-    total = fw_kana + hw_kana + hangul + han
-    if total == 0:
-        return 0.0
+    cjk_total = fw_kana + hw_kana + hangul + han
+
+    cyrillic_upper = sum(
+        1 for ch in sample if ("\u0410" <= ch <= "\u042f") or ch == "\u0401"
+    )
+    cyrillic_lower = sum(
+        1 for ch in sample if ("\u0430" <= ch <= "\u044f") or ch == "\u0451"
+    )
+    cyrillic = sum(1 for ch in sample if "\u0400" <= ch <= "\u04ff")
+    arabic = sum(1 for ch in sample if "\u0600" <= ch <= "\u06ff")
+    ascii_alpha = sum(1 for ch in sample if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
+    latin_ext = sum(
+        1
+        for ch in sample
+        if ("\u00c0" <= ch <= "\u00d6")
+        or ("\u00d8" <= ch <= "\u00f6")
+        or ("\u00f8" <= ch <= "\u024f")
+    )
+    c1_ctrl = sum(1 for ch in sample if "\x80" <= ch <= "\x9f")
+    non_ws = sum(1 for ch in sample if not ch.isspace())
+    total_letters = cjk_total + cyrillic + arabic + ascii_alpha + latin_ext
 
     if encoding in ("cp932", "shift_jis", "euc_jp"):
-        if hw_kana > fw_kana or (fw_kana / total) < 0.12:
+        if cjk_total == 0 or (cjk_total / max(1, total_letters)) < 0.20:
             return -1.0
-        return 1.0 + (fw_kana / total)
+        if hw_kana > fw_kana or (fw_kana / cjk_total) < 0.12:
+            return -1.0
+        return 1.0 + (fw_kana / cjk_total)
 
     if encoding in ("cp949", "euc_kr"):
+        if cjk_total == 0 or (cjk_total / max(1, total_letters)) < 0.20:
+            return -1.0
         ko_common = sum(1 for ch in sample if ch in _COMMON_KO_SYLLABLES)
-        hangul_ratio = hangul / total
+        hangul_ratio = hangul / cjk_total
         if hangul_ratio < 0.15:
             return -1.0
         if hangul_ratio < 0.85 and (ko_common / max(1, hangul)) < 0.08:
@@ -90,13 +134,92 @@ def _score_auto_decoded_text(encoding: str, text: str) -> float:
         return 1.0 + hangul_ratio + (ko_common / max(1, hangul))
 
     if encoding in ("gb18030", "big5"):
-        return (han / total) - (hw_kana / total)
+        if cjk_total == 0:
+            return -1.0
+        han_share = han / max(1, total_letters)
+        if han_share < 0.25:
+            return -1.0
+        zh_common_ratio = sum(1 for ch in sample if ch in _COMMON_ZH_CHARS) / max(
+            1, han
+        )
+        return (
+            (han / cjk_total) * han_share
+            - (hw_kana / cjk_total)
+            + min(0.5, zh_common_ratio * 2.0)
+        )
+
+    if encoding == "cp1251":
+        if cyrillic < 4 or (cyrillic / max(1, total_letters)) < 0.50:
+            return -1.0
+        cyrillic_cased = cyrillic_lower + cyrillic_upper
+        if (cyrillic_cased / max(1, cyrillic)) < 0.80:
+            return -1.0
+        weird_symbols = sum(
+            1
+            for ch in sample
+            if ord(ch) >= 0x80
+            and not ("\u0400" <= ch <= "\u04ff")
+            and ch not in _CP1251_ALLOWED_PUNCT
+        )
+        if (weird_symbols / max(1, non_ws)) > 0.08:
+            return -1.0
+        lower_ratio = cyrillic_lower / max(1, cyrillic_cased)
+        midword_upper = len(_CYRILLIC_MIDWORD_UPPER_RE.findall(sample))
+        if cyrillic_cased >= 12 and (
+            lower_ratio < 0.55 or (midword_upper / max(1, cyrillic_cased)) > 0.05
+        ):
+            return -1.0
+        if cyrillic_cased >= 20:
+            ru_vowels = sum(1 for ch in sample if ch in _RU_VOWELS)
+            if (ru_vowels / cyrillic_cased) < 0.20:
+                return -1.0
+        return 1.0 + (cyrillic / max(1, non_ws)) + (0.3 * lower_ratio)
+
+    if encoding == "cp1256":
+        if arabic < 4 or (arabic / max(1, total_letters)) < 0.50:
+            return -1.0
+        if (latin_ext / max(1, arabic + latin_ext)) > 0.05:
+            return -1.0
+        weird_symbols = sum(
+            1
+            for ch in sample
+            if ord(ch) >= 0x80
+            and not ("\u0600" <= ch <= "\u06ff")
+            and ch not in _CP1256_ALLOWED_PUNCT
+        )
+        if (weird_symbols / max(1, non_ws)) > 0.06:
+            return -1.0
+        if non_ws >= 40 and (sample.count(" ") / max(1, len(sample))) < 0.05:
+            return -1.0
+        return 1.0 + (arabic / max(1, non_ws))
+
+    if encoding in ("cp1252", "latin-1"):
+        latin_total = ascii_alpha + latin_ext
+        if latin_total < 4:
+            return -1.0
+        ascii_share = ascii_alpha / max(1, latin_total)
+        if ascii_share < 0.50 or (latin_total / max(1, non_ws)) < 0.45:
+            return -1.0
+        words = [w.lower() for w in lang_profiles._LATIN_WORD_RE.findall(sample)]
+        stop_hits = sum(1 for w in words if w in _ALL_LATIN_STOPWORDS)
+        stop_ratio = stop_hits / max(1, len(words))
+        enc_bonus = 0.05 if encoding == "cp1252" else 0.0
+        if c1_ctrl > 0:
+            enc_bonus -= 0.5
+        return 1.0 + (0.5 * ascii_share) + min(0.5, stop_ratio * 2.0) + enc_bonus
+
     return 0.0
 
 
 def decode_raw_bytes(data: bytes, source_lang: str = "auto") -> tuple[str, str]:
-    """Decode raw bytes using UTF-8-SIG first, then language-appropriate or auto-detected encodings."""
+    """Decode raw bytes using UTF-16 BOM / UTF-8-SIG first, then language-appropriate encodings."""
     normalized_lang = lang_profiles.normalize_source_lang(source_lang)
+
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return data.decode("utf-16"), "utf-16"
+        except UnicodeDecodeError:
+            pass
 
     try:
         return data.decode("utf-8-sig"), "utf-8-sig"
@@ -105,19 +228,31 @@ def decode_raw_bytes(data: bytes, source_lang: str = "auto") -> tuple[str, str]:
 
     if normalized_lang != "auto":
         profile = lang_profiles.get_language_profile(normalized_lang)
-        for enc in profile.encodings:
-            if enc == "utf-8-sig":
-                continue
+        non_utf8_encs = [
+            enc for enc in profile.encodings if enc not in ("utf-8-sig", "utf-8")
+        ]
+        for enc in non_utf8_encs:
             try:
                 return data.decode(enc), enc
             except UnicodeDecodeError:
                 continue
-        fallback_enc = profile.encodings[1] if len(profile.encodings) > 1 else "gb18030"
+        fallback_enc = non_utf8_encs[0] if non_utf8_encs else "gb18030"
         return data.decode(fallback_enc, errors="replace"), f"{fallback_enc} (replace)"
 
     best_score = -1.0
     best_result: tuple[str, str] | None = None
-    for enc in ("gb18030", "cp932", "cp949", "big5", "euc_jp", "euc_kr"):
+    for enc in (
+        "gb18030",
+        "cp932",
+        "cp949",
+        "big5",
+        "euc_jp",
+        "euc_kr",
+        "cp1251",
+        "cp1256",
+        "cp1252",
+        "latin-1",
+    ):
         try:
             decoded = data.decode(enc)
         except UnicodeDecodeError:
@@ -353,10 +488,15 @@ def clean_text(text: str, source_lang: str = "zh") -> str:
 
 
 def split_chapters(
-    text: str, min_hanzi: int = 50, source_lang: str = "zh"
+    text: str, min_hanzi: int | None = None, source_lang: str = "zh"
 ) -> list[dict[str, int | str]]:
     """Split cleaned text into chapters, skipping preamble and TOC stubs below min_hanzi."""
     profile = _resolve_profile(text, source_lang)
+    effective_min_chars = (
+        get_default_min_chapter_chars(profile.code)
+        if min_hanzi is None
+        else int(min_hanzi)
+    )
     chapter_header_re = CHAPTER_HEADER_RE if profile.code == "zh" else profile.chapter_header_re
     sections: list[tuple[str, list[str]]] = []
     current_title: str | None = None
@@ -383,7 +523,7 @@ def split_chapters(
             if profile.code == "zh"
             else lang_profiles.count_source_chars(body_text, profile.code)
         )
-        if source_char_count < min_hanzi:
+        if source_char_count < effective_min_chars:
             continue
         chapters.append(
             {
@@ -583,7 +723,8 @@ def main(argv: list[str] | None = None) -> int:
     chapters = split_chapters(cleaned, source_lang=resolved_lang)
     total_chapters = len(chapters)
     if total_chapters == 0:
-        print(f"FAIL: No valid chapters (>=50 source chars) found in {raw_file}")
+        min_req = get_default_min_chapter_chars(resolved_lang)
+        print(f"FAIL: No valid chapters (>={min_req} source chars) found in {raw_file}")
         return 1
 
     try:

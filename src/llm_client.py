@@ -45,18 +45,51 @@ DEEPSEEK_INPUT_COST_PER_M = 0.15
 DEEPSEEK_CACHED_INPUT_COST_PER_M = 0.003
 DEEPSEEK_OUTPUT_COST_PER_M = 0.60
 
+DEEPSEEK_PRICING: dict[str, dict[str, float]] = {
+    "deepseek-flash": {
+        "input": DEEPSEEK_INPUT_COST_PER_M,
+        "cached_input": DEEPSEEK_CACHED_INPUT_COST_PER_M,
+        "output": DEEPSEEK_OUTPUT_COST_PER_M,
+    },
+    "deepseek-v4.1-flash": {
+        "input": 0.10,
+        "cached_input": 0.003,
+        "output": 0.40,
+    },
+    "deepseek-v4-pro": {
+        "input": 1.32,
+        "cached_input": 0.132,
+        "output": 3.96,
+        "offpeak_input": 0.66,
+        "offpeak_cached_input": 0.066,
+        "offpeak_output": 1.98,
+    },
+}
+
 GEMINI_3_8_FLASH_INPUT_COST_PER_M = 0.75
 GEMINI_3_8_FLASH_OUTPUT_COST_PER_M = 3.75
 GEMINI_3_8_FLASH_STANDARD_INPUT_COST_PER_M = 1.50
 GEMINI_3_8_FLASH_STANDARD_OUTPUT_COST_PER_M = 7.50
 GEMINI_3_8_FLASH_LITE_INPUT_COST_PER_M = 0.25
 GEMINI_3_8_FLASH_LITE_OUTPUT_COST_PER_M = 1.50
+GEMINI_3_1_FLASH_LITE_INPUT_COST_PER_M = 0.25
+GEMINI_3_1_FLASH_LITE_OUTPUT_COST_PER_M = 1.50
+GEMINI_4_HYDROGEN_INPUT_COST_PER_M = 1.50
+GEMINI_4_HYDROGEN_OUTPUT_COST_PER_M = 7.50
+GEMINI_4_NEON_INPUT_COST_PER_M = 3.00
+GEMINI_4_NEON_OUTPUT_COST_PER_M = 15.00
+GEMINI_4_CARBON_INPUT_COST_PER_M = 4.00
+GEMINI_4_CARBON_OUTPUT_COST_PER_M = 20.00
 GEMINI_PRO_INPUT_COST_PER_M = 1.25
 GEMINI_PRO_OUTPUT_COST_PER_M = 10.00
 GEMINI_CACHED_INPUT_MULTIPLIER = 0.25
 GEMINI_3_8_STANDARD_EFFECTIVE_DATE = datetime(2027, 1, 1, tzinfo=timezone.utc)
 
 OPENAI_PRICING: dict[str, dict[str, float]] = {
+    "gpt-6.3-astra": {"input": 8.00, "cached_input": 2.00, "output": 40.00},
+    "gpt-6.2-sol": {"input": 2.00, "cached_input": 0.50, "output": 10.00},
+    "gpt-6.1-terra": {"input": 0.50, "cached_input": 0.125, "output": 2.50},
+    "gpt-6-luna": {"input": 0.10, "cached_input": 0.025, "output": 0.50},
     "gpt-5-nano": {"input": 0.05, "cached_input": 0.0125, "output": 0.40},
     "gpt-5-mini": {"input": 0.25, "cached_input": 0.0625, "output": 2.00},
     "gpt-5": {"input": 1.25, "cached_input": 0.3125, "output": 10.00},
@@ -154,6 +187,18 @@ ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
         "batch_cache_write_1h": 4.00,
         "cache_read": 0.20,
         "batch_cache_read": 0.10,
+    },
+    "claude-fable-5-2": {
+        "input": 8.00,
+        "output": 40.00,
+        "batch_input": 4.00,
+        "batch_output": 20.00,
+        "cache_write": 10.00,
+        "batch_cache_write": 5.00,
+        "cache_write_1h": 16.00,
+        "batch_cache_write_1h": 8.00,
+        "cache_read": 0.80,
+        "batch_cache_read": 0.40,
     },
 }
 
@@ -287,15 +332,25 @@ def get_gemini_pricing(
 ) -> tuple[float, float]:
     """Return (input_per_1m, output_per_1m) USD pricing for a Gemini model.
 
-    Supports `gemini-3.8-flash-lite` ($0.25/$1.50), `pro` ($1.25/$10.00), `2.5` ($0.30/$1.20),
-    and date-aware `gemini-3.8-flash` ($0.75/$3.75 through Dec 2026; $1.50/$7.50 standard
-    effective Jan 1, 2027 UTC).
+    Supports `gemini-3.1-flash-lite` / `gemini-3.8-flash-lite` ($0.25/$1.50),
+    `gemini-4-hydrogen` ($1.50/$7.50), `gemini-4-neon` ($3.00/$15.00),
+    `gemini-4-carbon` / `gemini-4-argon` ($4.00/$20.00), `pro` ($1.25/$10.00),
+    `2.5` ($0.30/$1.20), and date-aware `gemini-3.8-flash` ($0.75/$3.75 through Dec 2026;
+    $1.50/$7.50 standard effective Jan 1, 2027 UTC).
     """
     lower = (model or "").strip().lower()
     if "flash-lite" in lower or "flash_lite" in lower or "lite" in lower:
         return GEMINI_3_8_FLASH_LITE_INPUT_COST_PER_M, GEMINI_3_8_FLASH_LITE_OUTPUT_COST_PER_M
+    if "carbon" in lower or "argon" in lower:
+        return GEMINI_4_CARBON_INPUT_COST_PER_M, GEMINI_4_CARBON_OUTPUT_COST_PER_M
+    if "neon" in lower:
+        return GEMINI_4_NEON_INPUT_COST_PER_M, GEMINI_4_NEON_OUTPUT_COST_PER_M
+    if "hydrogen" in lower:
+        return GEMINI_4_HYDROGEN_INPUT_COST_PER_M, GEMINI_4_HYDROGEN_OUTPUT_COST_PER_M
     if "pro" in lower:
         return GEMINI_PRO_INPUT_COST_PER_M, GEMINI_PRO_OUTPUT_COST_PER_M
+    if "gemini-4" in lower or "gemini4" in lower:
+        return GEMINI_4_HYDROGEN_INPUT_COST_PER_M, GEMINI_4_HYDROGEN_OUTPUT_COST_PER_M
     if "2.5" in lower:
         return 0.30, 1.20
     now_dt = as_of if as_of is not None else datetime.now(timezone.utc)
@@ -309,6 +364,57 @@ def get_gemini_pricing(
     return GEMINI_3_8_FLASH_INPUT_COST_PER_M, GEMINI_3_8_FLASH_OUTPUT_COST_PER_M
 
 
+def get_deepseek_pricing(
+    model: str | None = None,
+    *,
+    off_peak: bool = False,
+) -> dict[str, float]:
+    """Return per-1M-token USD pricing {input, cached_input, output} for a native DeepSeek model."""
+    lower = (model or "").strip().lower()
+    if (
+        "v4-pro" in lower
+        or "v4.pro" in lower
+        or "v4_pro" in lower
+        or ("v4" in lower and "pro" in lower)
+    ):
+        entry = dict(DEEPSEEK_PRICING["deepseek-v4-pro"])
+        if off_peak:
+            entry["input"] = entry["offpeak_input"]
+            entry["cached_input"] = entry["offpeak_cached_input"]
+            entry["output"] = entry["offpeak_output"]
+        return entry
+    if "v4.1" in lower or "v4-1" in lower or "v4_1" in lower:
+        return dict(DEEPSEEK_PRICING["deepseek-v4.1-flash"])
+    return {
+        "input": DEEPSEEK_INPUT_COST_PER_M,
+        "cached_input": DEEPSEEK_CACHED_INPUT_COST_PER_M,
+        "output": DEEPSEEK_OUTPUT_COST_PER_M,
+    }
+
+
+def estimate_deepseek_cost(
+    model: str | None,
+    usage: dict[str, int],
+    *,
+    off_peak: bool = False,
+) -> float:
+    """Estimate USD cost for a native DeepSeek API call, honoring cached_input and peak/off-peak rates."""
+    rates = get_deepseek_pricing(model, off_peak=off_peak)
+    u = usage or {}
+    in_tok = max(0, int(u.get("input", u.get("input_tokens", 0)) or 0))
+    cached_tok = min(
+        in_tok,
+        max(0, int(u.get("cached_input", u.get("cached_tokens", 0)) or 0)),
+    )
+    uncached_tok = max(0, in_tok - cached_tok)
+    out_tok = max(0, int(u.get("output", u.get("output_tokens", 0)) or 0))
+    return (
+        (uncached_tok / 1_000_000.0) * rates["input"]
+        + (cached_tok / 1_000_000.0) * rates["cached_input"]
+        + (out_tok / 1_000_000.0) * rates["output"]
+    )
+
+
 def get_openrouter_pricing(
     model: str | None,
     *,
@@ -318,6 +424,8 @@ def get_openrouter_pricing(
     lower = (model or "").strip().lower()
     if not lower:
         return OPENROUTER_DEFAULT_INPUT_COST_PER_M, OPENROUTER_DEFAULT_OUTPUT_COST_PER_M
+    if "fable" in lower:
+        return 8.00, 40.00
     if "haiku" in lower:
         if any(ver in lower for ver in ("5.5", "5-5", "5.6", "5-6")):
             return 0.10, 0.50
@@ -342,6 +450,9 @@ def get_openrouter_pricing(
         if "v4.1" in lower or "v4-1" in lower or "flash" in lower:
             return 0.10, 0.40
         return 0.27, 1.10
+    if "gpt-6" in lower or "gpt6" in lower:
+        p6 = get_openai_pricing(lower)
+        return p6["input"], p6["output"]
     if "gpt-5" in lower or "gpt5" in lower:
         if "nano" in lower:
             return 0.05, 0.40
@@ -366,6 +477,14 @@ def get_openai_pricing(model: str | None) -> dict[str, float]:
     lower = (model or "").strip().lower()
     if not lower:
         return dict(OPENAI_PRICING["gpt-5-mini"])
+    if "gpt-6" in lower or "gpt6" in lower:
+        if "astra" in lower or "6.3" in lower or "6-3" in lower:
+            return dict(OPENAI_PRICING["gpt-6.3-astra"])
+        if "sol" in lower or "6.2" in lower or "6-2" in lower:
+            return dict(OPENAI_PRICING["gpt-6.2-sol"])
+        if "terra" in lower or "6.1" in lower or "6-1" in lower:
+            return dict(OPENAI_PRICING["gpt-6.1-terra"])
+        return dict(OPENAI_PRICING["gpt-6-luna"])
     if "gpt-5" in lower or "gpt5" in lower:
         if "nano" in lower:
             return dict(OPENAI_PRICING["gpt-5-nano"])
@@ -1103,8 +1222,10 @@ class AnthropicRefusalError(RuntimeError):
 
 
 def get_anthropic_pricing(model: str | None) -> dict[str, float]:
-    """Return per-1M-token USD pricing for a Claude 5.5 / 5.6 model family."""
+    """Return per-1M-token USD pricing for Claude 5.x (Haiku, Sonnet, Opus, Fable) models."""
     lower = (model or "").strip().lower()
+    if "fable" in lower:
+        return ANTHROPIC_PRICING["claude-fable-5-2"]
     if "haiku" in lower:
         return ANTHROPIC_PRICING["claude-haiku-5-5"]
     if "opus" in lower:
@@ -1247,7 +1368,7 @@ def build_anthropic_prose_params(
     lower = model.lower()
     if "haiku" in lower:
         params["thinking"] = {"type": "disabled"}
-    elif "opus" in lower:
+    elif "opus" in lower or "fable" in lower:
         params["output_config"] = {"effort": "low"}
     else:
         params["thinking"] = {"type": "between_tools"}

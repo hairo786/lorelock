@@ -103,7 +103,7 @@ function normalizeBooks(rawList) {
     .filter((b) => b.slug);
 }
 
-function buildBookItems(books, hasQuery) {
+function buildBookItems(books, hasQuery, isSimpleMode = false) {
   const items = [];
   for (const book of books) {
     const enc = encodeURIComponent(book.slug);
@@ -115,8 +115,8 @@ function buildBookItems(books, hasQuery) {
       group: "Books",
       title: book.enTitle,
       subtitle: metaSubtitle,
-      badge: "Reader",
-      hash: `#/reader/${enc}`,
+      badge: isSimpleMode ? "Read" : "Reader",
+      hash: isSimpleMode ? `#/simple/book/${enc}/read` : `#/reader/${enc}`,
       keywords: `${baseKeywords} read reader chapters`,
     });
 
@@ -126,17 +126,17 @@ function buildBookItems(books, hasQuery) {
         group: "Books",
         title: `${book.enTitle} — Story Bible`,
         subtitle: book.zhTitle ? `${book.zhTitle} · Glossary & Lore` : `${book.slug} · Glossary & Lore`,
-        badge: "Bible",
-        hash: `#/bible/${enc}`,
-        keywords: `${baseKeywords} story bible glossary lore characters`,
+        badge: isSimpleMode ? "Names" : "Bible",
+        hash: isSimpleMode ? `#/simple/book/${enc}/glossary` : `#/bible/${enc}`,
+        keywords: `${baseKeywords} story bible glossary lore characters names`,
       });
       items.push({
         id: `book:pipeline:${book.slug}`,
         group: "Books",
         title: `${book.enTitle} — Pipeline`,
         subtitle: book.zhTitle ? `${book.zhTitle} · Translate & Estimate` : `${book.slug} · Translate & Estimate`,
-        badge: "Pipeline",
-        hash: `#/pipeline/${enc}`,
+        badge: isSimpleMode ? "Translate" : "Pipeline",
+        hash: isSimpleMode ? `#/simple/book/${enc}/translate` : `#/pipeline/${enc}`,
         keywords: `${baseKeywords} pipeline translate estimate run`,
       });
     }
@@ -150,7 +150,7 @@ function matchesTokens(item, tokens) {
   return tokens.every((tok) => haystack.includes(tok));
 }
 
-function normalizeSearchHit(hit, idx, fallbackQuery) {
+function normalizeSearchHit(hit, idx, fallbackQuery, isSimpleMode = false) {
   const slug = String(hit?.slug || hit?.book_slug || hit?.book || "").trim();
   const chapterRaw =
     hit?.chapter_index ?? hit?.chapter ?? hit?.chapter_num ?? hit?.chapter_number ?? hit?.ch;
@@ -176,6 +176,10 @@ function normalizeSearchHit(hit, idx, fallbackQuery) {
   const rawRoute = typeof hit?.route === "string" && hit.route.trim() ? hit.route : hit?.hash;
   if (typeof rawRoute === "string" && rawRoute.trim()) {
     hash = rawRoute.startsWith("#") ? rawRoute : `#${rawRoute}`;
+  } else if (isSimpleMode && slug) {
+    hash = isBible
+      ? `#/simple/book/${encodeURIComponent(slug)}/glossary`
+      : `#/simple/book/${encodeURIComponent(slug)}/read`;
   } else if (isBible && slug) {
     hash = `#/bible/${encodeURIComponent(slug)}`;
   } else if (slug && hasChapter) {
@@ -214,6 +218,8 @@ function normalizeSearchHit(hit, idx, fallbackQuery) {
     subtitle: String(snippet || ""),
     badge,
     hash,
+    simpleSlug: isSimpleMode && slug && hasChapter ? slug : "",
+    simpleChapter: isSimpleMode && slug && hasChapter ? chapterStr : "",
   };
 }
 
@@ -286,10 +292,11 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
       .toLowerCase()
       .split(/\s+/)
       .filter(Boolean);
+    const isSimpleMode = String(window.location.hash || "").startsWith("#/simple");
 
     const viewMatches = STUDIO_VIEWS.filter((v) => matchesTokens(v, tokens));
     const books = normalizeBooks(typeof getBooks === "function" ? getBooks() : []);
-    const bookItems = buildBookItems(books, tokens.length > 0).filter((b) =>
+    const bookItems = buildBookItems(books, tokens.length > 0, isSimpleMode).filter((b) =>
       matchesTokens(b, tokens)
     );
 
@@ -435,6 +442,13 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
   function activateIndex(idx) {
     const item = flatItems[idx];
     if (!item) return;
+    if (item.simpleSlug && item.simpleChapter) {
+      try {
+        window.localStorage.setItem(`lorelock.simple.ch.${item.simpleSlug}`, String(item.simpleChapter));
+      } catch {
+        // ignore
+      }
+    }
     close({ restoreFocus: false });
     if (typeof navigate === "function") {
       navigate(item.hash);
@@ -468,7 +482,8 @@ export function initCommandPalette({ getBooks, navigate } = {}) {
         );
         if (seq !== querySeq) return;
         const hits = extractSearchList(payload);
-        liveResults = hits.map((hit, idx) => normalizeSearchHit(hit, idx, trimmed));
+        const isSimpleMode = String(window.location.hash || "").startsWith("#/simple");
+        liveResults = hits.map((hit, idx) => normalizeSearchHit(hit, idx, trimmed, isSimpleMode));
         setStatus(liveResults.length ? `${liveResults.length} corpus hit${liveResults.length === 1 ? "" : "s"}` : "");
       } catch (err) {
         if (err?.name === "AbortError") return;

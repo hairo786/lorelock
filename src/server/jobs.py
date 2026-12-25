@@ -806,6 +806,7 @@ class JobManager:
             self._append_opt(cmd, "--chapters", options.get("chapters"), flags)
             self._append_opt(cmd, "--rate", options.get("rate"), flags)
             self._append_opt(cmd, "--bitrate", options.get("bitrate"), flags)
+            self._append_opt(cmd, "--workers", options.get("workers"), flags)
             if options.get("force") and "--force" in flags:
                 cmd.append("--force")
             if options.get("multi_voice") and "--multi-voice" in flags:

@@ -104,7 +104,8 @@ from translate.common import (  # noqa: F401
     sanitize_chapter_markdown,
 )
 
-_CACHE_PREFIX_PROVIDERS = ("anthropic", "deepseek", "openai", "openrouter")
+PROMPT_CACHE_PROVIDERS = ("anthropic", "deepseek", "gemini", "openai", "openrouter")
+_CACHE_PREFIX_PROVIDERS = PROMPT_CACHE_PROVIDERS
 
 DEFAULT_CALQUES_PATH = Path(__file__).resolve().parent.parent / "calques.json"
 _word_inflections = qa_utils.word_inflections
@@ -525,7 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt-cache",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable per-book static Story Bible prompt caching for Anthropic, DeepSeek, OpenAI, and OpenRouter Pass 2 (default: True).",
+        help="Enable per-book static Story Bible prompt caching for Anthropic, DeepSeek, Gemini, OpenAI, and OpenRouter Pass 2 (default: True).",
     )
     parser.add_argument(
         "--lookahead",
@@ -742,9 +743,12 @@ def _call_translation_model(
 ) -> tuple[str, tuple[int, int, int, int, int]]:
     """Dispatch translation or Paragraph Surgery to Gemini, Anthropic, or OpenAI-compatible provider."""
     if provider == "gemini":
+        effective_sys = system_instruction
+        if cached_book_context and cached_book_context.strip():
+            effective_sys = f"{system_instruction}\n\n{cached_book_context.strip()}"
         extra_kwargs: dict[str, Any] = {}
-        if system_instruction != SYSTEM_INSTRUCTION:
-            extra_kwargs["system_instruction"] = system_instruction
+        if effective_sys != SYSTEM_INSTRUCTION:
+            extra_kwargs["system_instruction"] = effective_sys
         if service_tier != "standard":
             extra_kwargs["service_tier"] = service_tier
         if not extra_kwargs:
@@ -766,7 +770,7 @@ def _call_translation_model(
                             prompt,
                             thinking_level,
                             model=model,
-                            system_instruction=system_instruction,
+                            system_instruction=effective_sys,
                         )
                     except TypeError:
                         text, raw_toks = call_gemini_with_backoff(
@@ -1030,7 +1034,27 @@ def _invoke_translation_model(
     cached_book_context: str | None = None,
 ) -> tuple[str, tuple[int, int, int, int, int]]:
     """Invoke _call_translation_model, passing optional cache/service_tier only when needed."""
-    if provider in _CACHE_PREFIX_PROVIDERS and cached_book_context and cached_book_context.strip():
+    has_cache = bool(
+        provider in _CACHE_PREFIX_PROVIDERS
+        and cached_book_context
+        and cached_book_context.strip()
+    )
+    has_tier = bool(service_tier != "standard" and provider == "gemini")
+    if has_cache and has_tier:
+        try:
+            return _call_translation_model(
+                prompt,
+                thinking_level,
+                model=model,
+                provider=provider,
+                base_url=base_url,
+                system_instruction=system_instruction,
+                service_tier=service_tier,
+                cached_book_context=cached_book_context,
+            )
+        except TypeError:
+            pass
+    if has_cache:
         try:
             return _call_translation_model(
                 prompt,
@@ -1043,7 +1067,7 @@ def _invoke_translation_model(
             )
         except TypeError:
             pass
-    if service_tier != "standard" and provider == "gemini":
+    if has_tier:
         try:
             return _call_translation_model(
                 prompt,
@@ -1115,6 +1139,11 @@ def translate_chapter_chunked(
         if provider in _CACHE_PREFIX_PROVIDERS and cached_book_context and cached_book_context.strip()
         else {}
     )
+    chunk_prompt_cache_kw: dict[str, Any] = (
+        {"cached_prefix": cached_book_context.strip()}
+        if chunk_cache_kw and cached_book_context
+        else {}
+    )
 
     chunks = split_chinese_into_chunks(
         raw_text,
@@ -1129,7 +1158,12 @@ def translate_chapter_chunked(
             else context
         )
         prompt = build_translation_prompt(
-            chapter, single_context, qa_feedback=None, target_lang=resolved_target, **style_kw
+            chapter,
+            single_context,
+            qa_feedback=None,
+            target_lang=resolved_target,
+            **chunk_prompt_cache_kw,
+            **style_kw,
         )
         raw, toks = _invoke_translation_model(
             prompt,
@@ -1201,12 +1235,18 @@ def translate_chapter_chunked(
             else (final_next_preview if chunk_num == total_chunks else None)
         )
         if bible is not None and hanzi_count > single_shot_limit:
+            chunk1_recaps: dict[int, str] = {}
+            if chunk_num == 1:
+                if context.get("prev_recaps"):
+                    for item in context["prev_recaps"]:
+                        if isinstance(item, dict) and item.get("index") is not None and item.get("recap"):
+                            chunk1_recaps[int(item["index"])] = str(item["recap"])
+                elif context.get("prev_recap"):
+                    chunk1_recaps[index - 1] = str(context["prev_recap"])
             chunk_context = build_chapter_context(
                 chunk_chapter,
                 bible,
-                {index - 1: context["prev_recap"]}
-                if chunk_num == 1 and context.get("prev_recap")
-                else {},
+                chunk1_recaps,
                 calques=calques,
                 source_lang=resolved_lang,
                 **({"target_lang": resolved_target} if resolved_target != "en" else {}),
@@ -1220,6 +1260,7 @@ def translate_chapter_chunked(
                 else {
                     **context,
                     "prev_recap": None,
+                    "prev_recaps": [],
                     "next_chapter_preview": chunk_next_preview,
                 }
             )
@@ -1241,7 +1282,12 @@ def translate_chapter_chunked(
             ]
 
         prompt = build_translation_prompt(
-            chunk_chapter, chunk_context, qa_feedback=feedback, target_lang=resolved_target, **style_kw
+            chunk_chapter,
+            chunk_context,
+            qa_feedback=feedback,
+            target_lang=resolved_target,
+            **chunk_prompt_cache_kw,
+            **style_kw,
         )
         raw_chunk = ""
         chunk_primary_toks = (0, 0, 0, 0, 0)
@@ -1277,11 +1323,15 @@ def translate_chapter_chunked(
                     )
                 fallback_prompt = (
                     prompt
-                    if rescue_mode
+                    if (rescue_mode and not chunk_prompt_cache_kw)
                     else build_translation_prompt(
                         chunk_chapter,
                         chunk_context,
-                        qa_feedback=[feedback[0] + rescue_lyric_guidance],
+                        qa_feedback=[
+                            feedback[0]
+                            if rescue_mode
+                            else feedback[0] + rescue_lyric_guidance
+                        ],
                         target_lang=resolved_target,
                         **style_kw,
                     )
@@ -1767,11 +1817,17 @@ def heal_chapter_from_initial(
                         heal_tokens = _add_tokens(heal_tokens, toks)
                         fallback_meta = _merge_fallback_meta(fallback_meta, fb_delta)
                     else:
+                        heal_prompt_cache_kw: dict[str, Any] = (
+                            {"cached_prefix": cached_book_context.strip()}
+                            if heal_cache_kw and cached_book_context
+                            else {}
+                        )
                         prompt = build_translation_prompt(
                             chapter,
                             context,
                             qa_feedback,
                             target_lang=resolved_target,
+                            **heal_prompt_cache_kw,
                             **style_kw,
                         )
                         translation, toks = _invoke_translation_model(
@@ -1952,8 +2008,18 @@ def translate_chapter(
                 **style_kw,
             )
         else:
+            ch_prompt_cache_kw: dict[str, Any] = (
+                {"cached_prefix": cached_book_context.strip()}
+                if ch_cache_kw and cached_book_context
+                else {}
+            )
             prompt = build_translation_prompt(
-                chapter, context, qa_feedback=None, target_lang=resolved_target, **style_kw
+                chapter,
+                context,
+                qa_feedback=None,
+                target_lang=resolved_target,
+                **ch_prompt_cache_kw,
+                **style_kw,
             )
             translation, initial_tokens = _invoke_translation_model(
                 prompt,
@@ -2560,6 +2626,7 @@ def main(argv: list[str] | None = None) -> int:
                     args=args,
                     **scout_batch_kw,
                     **lang_call_kw,
+                    **cache_kw,
                     **lookahead_kw,
                 )
             for ch in pending_chapters:

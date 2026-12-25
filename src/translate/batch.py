@@ -148,7 +148,8 @@ from .prompts import (
 
 MASS_SYNC_FALLBACK_MIN_CHAPTERS = 20
 MASS_SYNC_FALLBACK_MAX_FAILED_RATIO = 0.80
-_CACHE_PREFIX_PROVIDERS = ("anthropic", "deepseek", "openai", "openrouter")
+PROMPT_CACHE_PROVIDERS = ("anthropic", "deepseek", "gemini", "openai", "openrouter")
+_CACHE_PREFIX_PROVIDERS = PROMPT_CACHE_PROVIDERS
 
 
 def _check_mass_batch_failure_guard(
@@ -403,15 +404,28 @@ def build_batch_jsonl_entries(
     source_lang: str = "auto",
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
+    cached_book_context: str | None = None,
+    prompt_cache: bool = True,
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
     style_guidance: str = "",
 ) -> list[dict[str, Any]]:
-    """Build Gemini Batch API JSONL request dicts with ThinkingLevel.LOW."""
+    """Build Gemini Batch API JSONL request dicts with ThinkingLevel.LOW and optional static prefix cache."""
     entries: list[dict[str, Any]] = []
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     effective_pct = _normalize_lookahead_pct(lookahead_pct)
     style_kw = {"style_guidance": style_guidance.strip()} if style_guidance and style_guidance.strip() else {}
+    effective_cache = cached_book_context
+    if effective_cache is None and prompt_cache:
+        candidate = build_book_cache_prefix(bible, target_lang=resolved_target)
+        if len(candidate) >= MIN_BOOK_CACHE_CHARS:
+            effective_cache = candidate
+    eff_cache_str = (
+        effective_cache.strip()
+        if isinstance(effective_cache, str) and effective_cache.strip()
+        else ""
+    )
+    prompt_cache_kw = {"cached_prefix": eff_cache_str} if eff_cache_str else {}
     for chapter in chapters:
         index = int(chapter["index"])
         resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
@@ -432,8 +446,16 @@ def build_batch_jsonl_entries(
             **style_kw,
         )
         prompt = build_translation_prompt(
-            chapter, context, qa_feedback=None, target_lang=resolved_target, **style_kw
+            chapter,
+            context,
+            qa_feedback=None,
+            target_lang=resolved_target,
+            **prompt_cache_kw,
+            **style_kw,
         )
+        sys_text = build_system_instruction(resolved_lang, resolved_target)
+        if eff_cache_str:
+            sys_text = f"{sys_text}\n\n{eff_cache_str}"
         entries.append(
             {
                 "key": f"chapter-{index}",
@@ -447,9 +469,7 @@ def build_batch_jsonl_entries(
                     "systemInstruction": {
                         "parts": [
                             {
-                                "text": build_system_instruction(
-                                    resolved_lang, resolved_target
-                                )
+                                "text": sys_text
                             }
                         ],
                     },
@@ -645,6 +665,7 @@ def _process_single_batch_chunk(
     source_lang: str = "auto",
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
+    cached_book_context: str | None = None,
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
     style_guidance: str = "",
@@ -672,6 +693,7 @@ def _process_single_batch_chunk(
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
     effective_pct = _normalize_lookahead_pct(lookahead_pct)
     batch_lang_kw: dict[str, Any] = {}
+    req_only_kw: dict[str, Any] = {}
     if source_lang != "auto":
         batch_lang_kw["source_lang"] = source_lang
     if resolved_target != "en":
@@ -680,6 +702,10 @@ def _process_single_batch_chunk(
         batch_lang_kw["calques"] = calques
     if style_guidance and style_guidance.strip():
         batch_lang_kw["style_guidance"] = style_guidance.strip()
+    if cached_book_context is not None:
+        batch_lang_kw["cached_book_context"] = cached_book_context
+    elif not getattr(args, "prompt_cache", True):
+        req_only_kw["prompt_cache"] = False
     if next_chapter_by_index is not None:
         batch_lang_kw["next_chapter_by_index"] = next_chapter_by_index
     if effective_pct != DEFAULT_LOOKAHEAD_PCT:
@@ -699,17 +725,18 @@ def _process_single_batch_chunk(
         )
     else:
         jsonl_path = out_dir / f"batch_chunk_{batch_num:03d}.jsonl"
+        jsonl_kw = {**batch_lang_kw, **req_only_kw}
         entries = (
             _build_jsonl_fn(
                 chunk,
                 bible,
                 recap_by_index,
                 scout_notes_by_index=scout_notes_by_index,
-                **batch_lang_kw,
+                **jsonl_kw,
             )
             if scout_notes_by_index
             else _build_jsonl_fn(
-                chunk, bible, recap_by_index, **batch_lang_kw
+                chunk, bible, recap_by_index, **jsonl_kw
             )
         )
         _write_jsonl_fn(entries, jsonl_path)
@@ -1048,6 +1075,7 @@ def run_batch_translation(
     source_lang: str = "auto",
     target_lang: str = "en",
     calques: dict[str, str] | None = None,
+    cached_book_context: str | None = None,
     next_chapter_by_index: dict[int, dict[str, Any]] | None = None,
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
     style_guidance: str = "",
@@ -1080,6 +1108,8 @@ def run_batch_translation(
         lang_kw["calques"] = calques
     if style_guidance and style_guidance.strip():
         lang_kw["style_guidance"] = style_guidance.strip()
+    if cached_book_context is not None:
+        lang_kw["cached_book_context"] = cached_book_context
     if next_chapter_by_index is not None:
         lang_kw["next_chapter_by_index"] = next_chapter_by_index
     if effective_pct != DEFAULT_LOOKAHEAD_PCT:
@@ -1271,6 +1301,12 @@ def build_anthropic_batch_requests(
         candidate = build_book_cache_prefix(bible, target_lang=resolved_target)
         if len(candidate) >= MIN_BOOK_CACHE_CHARS:
             effective_cache = candidate
+    eff_cache_str = (
+        effective_cache.strip()
+        if isinstance(effective_cache, str) and effective_cache.strip()
+        else ""
+    )
+    prompt_cache_kw = {"cached_prefix": eff_cache_str} if eff_cache_str else {}
     for chapter in chapters:
         index = int(chapter["index"])
         resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
@@ -1291,11 +1327,16 @@ def build_anthropic_batch_requests(
             **style_kw,
         )
         prompt = build_translation_prompt(
-            chapter, context, qa_feedback=None, target_lang=resolved_target, **style_kw
+            chapter,
+            context,
+            qa_feedback=None,
+            target_lang=resolved_target,
+            **prompt_cache_kw,
+            **style_kw,
         )
         prose_kw: dict[str, Any] = {}
-        if effective_cache and effective_cache.strip():
-            prose_kw["cached_context"] = effective_cache
+        if eff_cache_str:
+            prose_kw["cached_context"] = eff_cache_str
         if cache_ttl is not None and str(cache_ttl).strip():
             prose_kw["cache_ttl"] = str(cache_ttl).strip()
         params = llm_client.build_anthropic_prose_params(

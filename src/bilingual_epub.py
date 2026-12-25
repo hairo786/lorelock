@@ -5,11 +5,13 @@ from __future__ import annotations
 import html
 import importlib
 import json
+import math
 import os
 import re
 import sys
 import threading
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
 from itertools import zip_longest
@@ -1058,6 +1060,111 @@ def strip_xml_control_chars(text: Any) -> str:
     return XML_ILLEGAL_CTRL_RE.sub("", str(text))
 
 
+_ALIGN_DP_MAX_PARAS = 400
+_ALIGN_MERGE_PENALTY = 0.15
+_ALIGN_SKIP_PENALTY = 0.45
+
+
+def align_paragraphs(
+    src_paras: list[str],
+    tgt_paras: list[str],
+) -> list[tuple[str, str]]:
+    """Align source and target paragraphs using Gale-Church-style length-weighted DP.
+
+    Fast-paths to direct 1:1 pairing when counts match, either list is empty,
+    or either chapter exceeds 400 paragraphs. Otherwise aligns via DP over
+    1-1, 2-1, 1-2, 1-0, and 0-1 moves using normalized relative character lengths
+    so merged or split paragraphs stay synchronized instead of drifting off-by-one.
+    """
+    n = len(src_paras)
+    m = len(tgt_paras)
+    if n == 0 or m == 0 or n == m or n > _ALIGN_DP_MAX_PARAS or m > _ALIGN_DP_MAX_PARAS:
+        return list(zip_longest(src_paras, tgt_paras, fillvalue=""))
+
+    src_lens = [max(1, len(p.strip())) for p in src_paras]
+    tgt_lens = [max(1, len(p.strip())) for p in tgt_paras]
+    total_src = float(sum(src_lens))
+    total_tgt = float(sum(tgt_lens))
+    scale = 0.5 * (n + m)
+    s_w = [(length / total_src) * scale for length in src_lens]
+    t_w = [(length / total_tgt) * scale for length in tgt_lens]
+
+    def _pair_cost(sw: float, tw: float) -> float:
+        mean = max(0.05, 0.5 * (sw + tw))
+        return abs(sw - tw) / math.sqrt(mean)
+
+    inf = float("inf")
+    dp: list[list[float]] = [[inf] * (m + 1) for _ in range(n + 1)]
+    back: list[list[tuple[int, int] | None]] = [[None] * (m + 1) for _ in range(n + 1)]
+    dp[0][0] = 0.0
+
+    for i in range(n + 1):
+        row = dp[i]
+        for j in range(m + 1):
+            cur = row[j]
+            if cur == inf:
+                continue
+
+            # 1-1 alignment
+            if i < n and j < m:
+                cost = cur + _pair_cost(s_w[i], t_w[j])
+                if cost < dp[i + 1][j + 1]:
+                    dp[i + 1][j + 1] = cost
+                    back[i + 1][j + 1] = (1, 1)
+
+            # 2-1 alignment (two source paragraphs merged into one target paragraph)
+            if i + 2 <= n and j < m:
+                cost = cur + _pair_cost(s_w[i] + s_w[i + 1], t_w[j]) + _ALIGN_MERGE_PENALTY
+                if cost < dp[i + 2][j + 1]:
+                    dp[i + 2][j + 1] = cost
+                    back[i + 2][j + 1] = (2, 1)
+
+            # 1-2 alignment (one source paragraph split into two target paragraphs)
+            if i < n and j + 2 <= m:
+                cost = cur + _pair_cost(s_w[i], t_w[j] + t_w[j + 1]) + _ALIGN_MERGE_PENALTY
+                if cost < dp[i + 1][j + 2]:
+                    dp[i + 1][j + 2] = cost
+                    back[i + 1][j + 2] = (1, 2)
+
+            # 1-0 alignment (unmatched source paragraph)
+            if i < n:
+                cost = cur + (s_w[i] / math.sqrt(max(0.05, 0.5 * s_w[i]))) + _ALIGN_SKIP_PENALTY
+                if cost < dp[i + 1][j]:
+                    dp[i + 1][j] = cost
+                    back[i + 1][j] = (1, 0)
+
+            # 0-1 alignment (unmatched target paragraph)
+            if j < m:
+                cost = cur + (t_w[j] / math.sqrt(max(0.05, 0.5 * t_w[j]))) + _ALIGN_SKIP_PENALTY
+                if cost < dp[i][j + 1]:
+                    dp[i][j + 1] = cost
+                    back[i][j + 1] = (0, 1)
+
+    aligned_rev: list[tuple[str, str]] = []
+    i, j = n, m
+    while i > 0 or j > 0:
+        step = back[i][j]
+        if step is None:
+            return list(zip_longest(src_paras, tgt_paras, fillvalue=""))
+        ds, dt = step
+        src_chunk = "\n\n".join(src_paras[i - ds : i]) if ds else ""
+        tgt_chunk = "\n\n".join(tgt_paras[j - dt : j]) if dt else ""
+        aligned_rev.append((src_chunk, tgt_chunk))
+        i -= ds
+        j -= dt
+
+    aligned_rev.reverse()
+    return aligned_rev
+
+
+def _verify_xhtml_well_formed(xhtml: str, *, label: str = "chapter") -> None:
+    """Validate that a generated XHTML document parses as well-formed XML."""
+    try:
+        ET.fromstring(xhtml.encode("utf-8"))
+    except ET.ParseError as exc:
+        raise ValueError(f"Generated malformed XHTML for {label}: {exc}") from exc
+
+
 def _normalize_lang_code(raw: Any, *, default: str, for_source: bool = False) -> str:
     """Normalize language codes cleanly while tolerating extended RTL codes (he, fa, ur)."""
     text = str(raw or "").strip()
@@ -1701,15 +1808,20 @@ def _render_bilingual_chapter_xhtml(
     html_dir_attr = ' dir="rtl"' if target_rtl else ""
 
     pair_blocks: list[str] = []
-    for src_p, tgt_p in zip_longest(src_paras, tgt_paras, fillvalue=""):
+    for src_p, tgt_p in align_paragraphs(src_paras, tgt_paras):
         src_html = ""
         if src_p:
+            src_parts = [part.strip() for part in src_p.split("\n\n") if part.strip()]
             if include_ruby:
-                src_html = annotate_ruby_html(
-                    src_p, source_lang=source_lang, bible=bible
+                src_html = "<br />\n        ".join(
+                    annotate_ruby_html(part, source_lang=source_lang, bible=bible)
+                    for part in src_parts
                 )
             else:
-                src_html = html.escape(strip_xml_control_chars(src_p), quote=False)
+                src_html = "<br />\n        ".join(
+                    html.escape(strip_xml_control_chars(part), quote=False)
+                    for part in src_parts
+                )
 
         tgt_html = ""
         is_scene_break = False
@@ -1845,6 +1957,7 @@ def _render_bilingual_chapter_xhtml(
   </body>
 </html>
 """
+    _verify_xhtml_well_formed(xhtml, label=f"bilingual chapter {ch_idx}")
     return heading, xhtml, len(chapter_lore_notes)
 
 

@@ -1,6 +1,7 @@
 """Subtext Scout (Pass 1.5), Literary Escalation (Pass 2.5), and TL footnote helpers."""
 
 import random
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -22,6 +23,7 @@ from .common import (
     COLLOQUIAL_END_PARTICLES,
     COLLOQUIAL_PROSE_MARKERS,
     HANZI_RE,
+    INLINE_TL_NOTE_RE,
     LITERARY_CLAUSE_SPLIT_RE,
     MAX_API_BACKOFF_ATTEMPTS,
     NARRATIVE_PARTICLES,
@@ -358,11 +360,18 @@ def build_literary_escalation_prompt(
     target_indices: list[int],
     source_snippets: list[str],
     scout_notes: list[dict[str, Any]] | None = None,
+    source_lang: str = "zh",
+    target_lang: str = "en",
 ) -> str:
     """Format a surgical transcreation prompt for high-craft paragraphs."""
+    src_profile = lang_profiles.get_language_profile(source_lang)
+    tgt_profile = lang_profiles.get_target_language_profile(target_lang)
+    src_name = src_profile.name
+    tgt_name = tgt_profile.name
+
     sections: list[str] = [
         f"Chapter Index: {chapter['index']}",
-        "Goal: Preserve meter, rhythm, wordplay, and emotional punch in natural English while respecting all locked names.",
+        f"Goal: Preserve meter, rhythm, wordplay, and emotional punch in natural {tgt_name} while respecting all locked names.",
         "",
     ]
     if context.get("characters"):
@@ -398,7 +407,7 @@ def build_literary_escalation_prompt(
         sections.append("")
 
     if source_snippets:
-        sections.append("=== CHINESE SOURCE PASSAGES ===")
+        sections.append(f"=== {src_name.upper()} SOURCE PASSAGES ===")
         sections.extend(source_snippets)
         sections.append("")
 
@@ -415,9 +424,13 @@ def build_literary_escalation_prompt(
         sections.append(translation_blocks[idx])
         sections.append("")
 
+    if src_profile.code == tgt_profile.code:
+        tail_rule = f"Keep every locked term intact in natural {tgt_name}."
+    else:
+        tail_rule = f"Keep every locked term intact and leave zero {src_name} characters."
     sections.append(
         "Return ONLY the transcreated paragraphs using the exact `[PARAGRAPH N]` header before each block. "
-        "Keep every locked term intact and leave zero Chinese characters."
+        + tail_rule
     )
     return "\n".join(sections)
 
@@ -456,9 +469,12 @@ def escalate_literary_paragraphs(
     if not flagged_raw_indices:
         return base_translation, base_issues, base_word_count, base_ratio, None
 
+    base_min_ratio = lang_profiles.get_completeness_min_ratio(
+        resolved_lang, resolved_target
+    )
     if (
         not base_translation.strip()
-        or base_ratio < profile.completeness_min_ratio
+        or base_ratio < base_min_ratio
         or detect_refusal(base_translation)
         or detect_meta_chatter(base_translation)
     ):
@@ -496,6 +512,8 @@ def escalate_literary_paragraphs(
         target_indices=target_indices,
         source_snippets=source_snippets,
         scout_notes=scout_notes,
+        source_lang=resolved_lang,
+        target_lang=resolved_target,
     )
     esc_tier = service_tier if escalation_provider == "gemini" else "standard"
     esc_tokens = (0, 0, 0, 0, 0)
@@ -570,6 +588,32 @@ def escalate_literary_paragraphs(
     meta["accepted"] = True
     return sanitized, cand_issues, cand_words, cand_ratio, meta
 
+_INLINE_TL_WITH_SPACE_RE = re.compile(
+    rf"([ \t]*){INLINE_TL_NOTE_RE.pattern}([ \t]*)",
+    INLINE_TL_NOTE_RE.flags,
+)
+_INLINE_TL_DASH_SPLIT_RE = re.compile(r"\s*(?:—|–|\s-\s)\s*")
+_INLINE_TL_COLON_SPLIT_RE = re.compile(r"\s*[:：]\s*")
+_TRAILING_PUNCT_CHARS = frozenset(".,!?;:)]}\"”’、。！？；：）】》」』")
+
+
+def _parse_inline_tl_payload(raw_content: str) -> tuple[str, str]:
+    """Split '[TL: term — explanation]' payload into (anchor_text, note_text)."""
+    cleaned = raw_content.strip()
+    if not cleaned:
+        return "", ""
+    dash_parts = _INLINE_TL_DASH_SPLIT_RE.split(cleaned, maxsplit=1)
+    if len(dash_parts) == 2 and dash_parts[0].strip() and dash_parts[1].strip():
+        return dash_parts[0].strip(), dash_parts[1].strip()
+    colon_parts = _INLINE_TL_COLON_SPLIT_RE.split(cleaned, maxsplit=1)
+    if len(colon_parts) == 2:
+        left = colon_parts[0].strip()
+        right = colon_parts[1].strip()
+        if left and right and len(left) <= 50 and len(left.split()) <= 5:
+            return left, right
+    return "", cleaned
+
+
 def build_chapter_tl_notes(
     translation: str,
     scout_notes: list[dict[str, Any]] | None = None,
@@ -582,7 +626,8 @@ def build_chapter_tl_notes(
         for n in (scout_notes or [])
         if isinstance(n, dict) and n.get("needs_tl_note") and str(n.get("tl_note", "")).strip()
     ]
-    if not enable_tl_notes and not scout_tl_items:
+    has_inline_markers = bool(translation and INLINE_TL_NOTE_RE.search(translation))
+    if not enable_tl_notes and not scout_tl_items and not has_inline_markers:
         return translation, []
 
     tl_notes: list[dict[str, str]] = []
@@ -604,4 +649,40 @@ def build_chapter_tl_notes(
         )
         next_id += 1
 
-    return translation, tl_notes
+    cleaned_translation = translation
+    if has_inline_markers:
+        src_text = translation
+
+        def _extract_inline(match: re.Match[str]) -> str:
+            nonlocal next_id
+            lead_ws = match.group(1)
+            raw_payload = match.group(2)
+            trail_ws = match.group(3)
+            anchor, note_text = _parse_inline_tl_payload(raw_payload)
+            if note_text and note_text not in seen_notes:
+                seen_notes.add(note_text)
+                tl_notes.append(
+                    {
+                        "id": f"fn-{next_id}",
+                        "anchor_text": anchor,
+                        "note": note_text,
+                    }
+                )
+                next_id += 1
+
+            prev_ch = src_text[match.start() - 1] if match.start() > 0 else ""
+            next_ch = src_text[match.end()] if match.end() < len(src_text) else ""
+            if not prev_ch or prev_ch == "\n":
+                return ""
+            if not next_ch or next_ch == "\n":
+                return ""
+            if next_ch in _TRAILING_PUNCT_CHARS:
+                return ""
+            if lead_ws or trail_ws:
+                return " "
+            return ""
+
+        cleaned_translation = _INLINE_TL_WITH_SPACE_RE.sub(_extract_inline, src_text)
+        cleaned_translation = re.sub(r"\n{3,}", "\n\n", cleaned_translation).strip()
+
+    return cleaned_translation, tl_notes

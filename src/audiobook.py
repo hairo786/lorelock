@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import inspect
+import ipaddress
 import json
 import os
 import random
@@ -277,7 +278,83 @@ BACKEND_SPECS: dict[str, dict[str, Any]] = {
             "energetic young protagonist",
         ],
     },
+    "chatterbox": {
+        "id": "chatterbox",
+        "label": "Chatterbox Local Zero-Shot Voice Cloning (MIT)",
+        "free": True,
+        "offline": True,
+        "requires_api_key": False,
+        "env_key": None,
+        "base_url_env": "CHATTERBOX_BASE_URL",
+        "default_base_url": "http://127.0.0.1:8004",
+        "requires_ffmpeg": False,
+        "default_model": "chatterbox",
+        "models": ["chatterbox", "chatterbox-turbo", "chatterbox-multilingual"],
+        "default_voice": "narrator",
+        "voices": [
+            "narrator",
+            "male_lead",
+            "female_lead",
+            "elder",
+            "system",
+        ],
+    },
 }
+
+SUPPORTED_BACKENDS: tuple[str, ...] = tuple(BACKEND_SPECS.keys())
+DEFAULT_VOICES: dict[str, str] = {
+    key: str(spec["default_voice"]) for key, spec in BACKEND_SPECS.items()
+}
+
+_FALLBACK_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "metadata.google.internal",
+        "metadata.goog",
+        "fd00:ec2::254",
+    }
+)
+
+
+def _validate_tts_base_url(url: str) -> str:
+    """Validate an outbound TTS base URL against SSRF (metadata IPs, bad schemes, credentials)."""
+    validator: Callable[..., str] | None = None
+    try:
+        from server.security import validate_outbound_base_url as validator
+    except ImportError:
+        try:
+            from src.server.security import validate_outbound_base_url as validator
+        except ImportError:
+            validator = None
+    if callable(validator):
+        return validator(url, allow_private=True)
+
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        raise ValueError("Base URL cannot be empty.")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"Unsupported URL scheme {scheme!r}; only http and https are allowed."
+        )
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host:
+        raise ValueError("Base URL must include a valid hostname.")
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials in base URL are not allowed.")
+    if host in _FALLBACK_METADATA_HOSTS:
+        raise ValueError(f"Blocked cloud metadata host in URL: {host!r}.")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified
+    ):
+        raise ValueError(f"Blocked restricted IP address in URL: {host!r}.")
+    return cleaned
 
 
 def _validate_slug(slug: str) -> str:
@@ -606,6 +683,7 @@ def list_backends() -> dict[str, Any]:
     kokoro_base_url = os.getenv("KOKORO_BASE_URL", "").strip()
     custom_tts_base_url = os.getenv("CUSTOM_TTS_BASE_URL", "").strip()
     qwen3_tts_base_url = os.getenv("QWEN3_TTS_BASE_URL", "").strip()
+    chatterbox_base_url = os.getenv("CHATTERBOX_BASE_URL", "").strip()
 
     backends: dict[str, dict[str, Any]] = {}
     for key, spec in BACKEND_SPECS.items():
@@ -645,6 +723,12 @@ def list_backends() -> dict[str, Any]:
                 spec.get("default_base_url") or "http://127.0.0.1:8890/v1"
             )
             entry["base_url_set"] = bool(qwen3_tts_base_url)
+            entry["available"] = requests_installed
+        elif key == "chatterbox":
+            entry["base_url"] = chatterbox_base_url or str(
+                spec.get("default_base_url") or "http://127.0.0.1:8004"
+            )
+            entry["base_url_set"] = bool(chatterbox_base_url)
             entry["available"] = requests_installed
         backends[key] = entry
 
@@ -1337,7 +1421,7 @@ def _synthesize_qwen3_tts_mp3(
         or os.getenv(str(spec.get("base_url_env") or "QWEN3_TTS_BASE_URL"), "").strip()
         or str(spec.get("default_base_url") or "http://127.0.0.1:8890/v1")
     )
-    base = raw_base.rstrip("/")
+    base = _validate_tts_base_url(raw_base).rstrip("/")
     endpoint = (
         base
         if base.endswith("/audio/speech")
@@ -1395,6 +1479,156 @@ def _synthesize_qwen3_tts_mp3(
     return tmp_final
 
 
+def _parse_float_env(name: str, default: float, *, low: float = 0.0, high: float = 2.0) -> float:
+    """Parse a bounded float environment variable with safe default fallback."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return max(low, min(high, val))
+
+
+def _synthesize_chatterbox_mp3(
+    chunks: list[str],
+    tmp_dir: Path,
+    tmp_final: Path,
+    *,
+    voice: str,
+    model: str | None = None,
+    rate: str = "+0%",
+    bitrate: str = "128k",
+    loudnorm: bool = False,
+    base_url: str | None = None,
+    exaggeration: float | None = None,
+    cfg_weight: float | None = None,
+) -> Path:
+    """Synthesize chunks via local Chatterbox TTS server (`/v1/audio/speech` with `/tts` fallback)."""
+    import requests
+
+    spec = BACKEND_SPECS["chatterbox"]
+    raw_base = (
+        (base_url or "").strip()
+        or os.getenv(str(spec.get("base_url_env") or "CHATTERBOX_BASE_URL"), "").strip()
+        or str(spec.get("default_base_url") or "http://127.0.0.1:8004")
+    )
+    validated_base = _validate_tts_base_url(raw_base).rstrip("/")
+
+    if validated_base.endswith("/v1/audio/speech"):
+        openai_endpoint = validated_base
+        tts_endpoint: str | None = f"{validated_base[:-len('/v1/audio/speech')]}/tts"
+    elif validated_base.endswith("/audio/speech"):
+        openai_endpoint = validated_base
+        tts_endpoint = f"{validated_base[:-len('/audio/speech')]}/tts"
+    elif validated_base.endswith("/tts"):
+        openai_endpoint = validated_base
+        tts_endpoint = None
+    elif validated_base.endswith("/v1"):
+        openai_endpoint = f"{validated_base}/audio/speech"
+        tts_endpoint = f"{validated_base[:-3]}/tts"
+    else:
+        openai_endpoint = f"{validated_base}/v1/audio/speech"
+        tts_endpoint = f"{validated_base}/tts"
+
+    api_key = os.getenv("CHATTERBOX_API_KEY", "").strip()
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    resolved_model = (model or "").strip() or str(spec["default_model"])
+    resolved_voice = (voice or "").strip() or str(spec["default_voice"])
+    speed = _parse_rate_multiplier(rate)
+    resolved_exag = (
+        max(0.0, min(2.0, float(exaggeration)))
+        if exaggeration is not None
+        else _parse_float_env("CHATTERBOX_EXAGGERATION", 0.5, low=0.0, high=2.0)
+    )
+    resolved_cfg = (
+        max(0.0, min(2.0, float(cfg_weight)))
+        if cfg_weight is not None
+        else _parse_float_env("CHATTERBOX_CFG_WEIGHT", 0.5, low=0.0, high=2.0)
+    )
+
+    use_tts_fallback = tts_endpoint is None and openai_endpoint.endswith("/tts")
+    chunk_files: list[Path] = []
+
+    for idx, chunk in enumerate(chunks):
+        part_mp3 = tmp_dir / f"chunk_{idx:04d}.mp3"
+
+        def _do_chatterbox_chunk(c: str = chunk) -> bytes:
+            nonlocal use_tts_fallback
+            is_clone_file = resolved_voice.lower().endswith((".wav", ".mp3", ".flac", ".ogg"))
+            tts_payload = {
+                "text": c,
+                "voice": resolved_voice,
+                "voice_mode": "clone" if is_clone_file else "predefined",
+                "predefined_voice_id": resolved_voice,
+                "reference_audio_filename": resolved_voice,
+                "exaggeration": resolved_exag,
+                "cfg_weight": resolved_cfg,
+                "speed_factor": speed,
+                "output_format": "mp3",
+            }
+            if use_tts_fallback:
+                target_url = tts_endpoint or openai_endpoint
+                resp = requests.post(
+                    target_url,
+                    headers=headers,
+                    json=tts_payload,
+                    timeout=180,
+                )
+            else:
+                openai_payload = {
+                    "model": resolved_model,
+                    "voice": resolved_voice,
+                    "input": c,
+                    "response_format": "mp3",
+                    "speed": speed,
+                    "exaggeration": resolved_exag,
+                    "cfg_weight": resolved_cfg,
+                }
+                resp = requests.post(
+                    openai_endpoint,
+                    headers=headers,
+                    json=openai_payload,
+                    timeout=180,
+                )
+                if resp.status_code in (404, 405) and tts_endpoint:
+                    use_tts_fallback = True
+                    resp = requests.post(
+                        tts_endpoint,
+                        headers=headers,
+                        json=tts_payload,
+                        timeout=180,
+                    )
+
+            if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                raise _TransientTTSError(
+                    f"Chatterbox TTS transient error {resp.status_code}: {resp.text[:300]}",
+                    status_code=resp.status_code,
+                    retry_after=_parse_retry_after(getattr(resp, "headers", None)),
+                )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Chatterbox TTS endpoint error {resp.status_code}: {resp.text[:300]}"
+                )
+            return bytes(resp.content)
+
+        audio_bytes = _call_with_tts_retry(_do_chatterbox_chunk)
+        if audio_bytes[:4] == b"RIFF" and find_ffmpeg():
+            part_wav = tmp_dir / f"chunk_{idx:04d}.wav"
+            part_wav.write_bytes(audio_bytes)
+            _transcode_to_mp3(part_wav, part_mp3, bitrate=bitrate)
+        else:
+            part_mp3.write_bytes(audio_bytes)
+        chunk_files.append(part_mp3)
+
+    _concat_mp3_chunks(chunk_files, tmp_final, loudnorm=loudnorm, bitrate=bitrate)
+    return tmp_final
+
+
 def synthesize_chapter_mp3(
     text: str,
     out_mp3: Path,
@@ -1412,6 +1646,8 @@ def synthesize_chapter_mp3(
     book_dir: Path | None = None,
     use_ssml: bool = False,
     target_lang: str | None = None,
+    exaggeration: float | None = None,
+    cfg_weight: float | None = None,
 ) -> Path:
     """Synthesize spoken `text` into an MP3 file at `out_mp3` using the chosen backend."""
     resolved_voice = _resolve_backend_voice(backend, voice)
@@ -1701,7 +1937,7 @@ def synthesize_chapter_mp3(
                 if kokoro_url:
                     import requests
 
-                    base = kokoro_url.rstrip("/")
+                    base = _validate_tts_base_url(kokoro_url).rstrip("/")
                     endpoint = base if base.endswith("/audio/speech") else (
                         f"{base}/audio/speech" if base.endswith("/v1") else f"{base}/v1/audio/speech"
                     )
@@ -1821,7 +2057,7 @@ def synthesize_chapter_mp3(
                     raise RuntimeError(
                         "CUSTOM_TTS_BASE_URL is required for the 'openai_compat' TTS backend."
                     )
-                base = base_url.rstrip("/")
+                base = _validate_tts_base_url(base_url).rstrip("/")
                 endpoint = base if base.endswith("/audio/speech") else (
                     f"{base}/audio/speech" if base.endswith("/v1") else f"{base}/v1/audio/speech"
                 )
@@ -1878,6 +2114,20 @@ def synthesize_chapter_mp3(
                     loudnorm=loudnorm,
                     instructions=instructions,
                     speech_style=speech_style,
+                )
+
+            elif backend == "chatterbox":
+                _synthesize_chatterbox_mp3(
+                    chunks,
+                    tmp_dir,
+                    tmp_final,
+                    voice=resolved_voice,
+                    model=model,
+                    rate=rate,
+                    bitrate=bitrate,
+                    loudnorm=loudnorm,
+                    exaggeration=exaggeration,
+                    cfg_weight=cfg_weight,
                 )
 
         _atomic_replace_file(tmp_final, out_mp3)
@@ -2746,12 +2996,14 @@ def export_audiobook(
     pronunciation_entries: list[dict[str, Any]] | None = None,
     instructions: str | None = None,
     target_lang: str | None = None,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Export translated chapters for `slug` to cached MP3s, MP3 ZIP, and/or chaptered M4B."""
     valid_slug = _validate_slug(slug)
     if fmt not in VALID_FORMATS:
         raise ValueError(f"Invalid format {fmt!r}. Expected one of: {', '.join(VALID_FORMATS)}")
     resolved_voice = _resolve_backend_voice(backend, voice)
+    resolved_workers = max(1, min(8, int(workers or 1)))
 
     root_path = Path(root_dir).resolve()
     work_book_dir = (root_path / "work" / valid_slug).resolve()
@@ -2860,17 +3112,19 @@ def export_audiobook(
     synthesized_count = 0
     cached_count = 0
     total_duration_ms = 0
-    chapter_records: list[dict[str, Any]] = []
     total_selected = len(selected)
     accepts_instructions = _callable_accepts_kwarg(synthesize_chapter_mp3, "instructions")
     accepts_target_lang = _callable_accepts_kwarg(synthesize_chapter_mp3, "target_lang")
+    manifest_lock = threading.Lock()
 
     print(
         f"[audiobook] Exporting '{book_meta['title']}' ({valid_slug}) "
-        f"— {total_selected} chapter(s), backend={backend}, voice={resolved_voice}, format={fmt}",
+        f"— {total_selected} chapter(s), backend={backend}, voice={resolved_voice}, "
+        f"format={fmt}, workers={resolved_workers}",
         flush=True,
     )
 
+    prepared_items: list[dict[str, Any]] = []
     for step_idx, (ch_idx, ch) in enumerate(selected, start=1):
         raw_md = str(ch.get("translation") or ch.get("text") or "")
         fallback_title = str(ch.get("title") or ch.get("en_title") or f"Chapter {ch_idx}")
@@ -2902,9 +3156,37 @@ def export_audiobook(
             and out_mp3.is_file()
             and out_mp3.stat().st_size > 0
         )
+        prepared_items.append(
+            {
+                "slot": step_idx - 1,
+                "step_idx": step_idx,
+                "ch_idx": ch_idx,
+                "raw_md": raw_md,
+                "clean_title": clean_title,
+                "spoken_text": spoken_text,
+                "content_hash": content_hash,
+                "filename": filename,
+                "out_mp3": out_mp3,
+                "timing_path": timing_path,
+                "cached_entry": cached_entry,
+                "cache_hit": cache_hit,
+            }
+        )
+
+    def _process_chapter_item(item: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        step_idx = item["step_idx"]
+        ch_idx = item["ch_idx"]
+        raw_md = item["raw_md"]
+        clean_title = item["clean_title"]
+        spoken_text = item["spoken_text"]
+        content_hash = item["content_hash"]
+        filename = item["filename"]
+        out_mp3 = item["out_mp3"]
+        timing_path = item["timing_path"]
+        cached_entry = item["cached_entry"]
+        cache_hit = item["cache_hit"]
 
         if cache_hit:
-            cached_count += 1
             duration_ms = int(cached_entry.get("duration_ms") or 0)
             if duration_ms <= 0:
                 duration_ms = probe_duration_ms(out_mp3)
@@ -2921,6 +3203,7 @@ def export_audiobook(
                 f"{clean_title} ({duration_ms} ms)",
                 flush=True,
             )
+            was_synthesized = False
         else:
             print(
                 f"[audiobook] [{step_idx}/{total_selected}] Synthesizing Chapter {ch_idx}: "
@@ -2991,26 +3274,61 @@ def export_audiobook(
                 intro_offset_sec=0.35 if intro_chime else 0.0,
             )
             _atomic_write_json(timing_path, timing_manifest)
-            synthesized_count += 1
+            was_synthesized = True
 
-        manifest_chapters[str(ch_idx)] = {
-            "hash": content_hash,
-            "title": clean_title,
-            "duration_ms": duration_ms,
-            "file": filename,
-        }
-        _atomic_write_json(manifest_path, manifest)
-
-        total_duration_ms += duration_ms
-        chapter_records.append(
-            {
-                "index": ch_idx,
+        with manifest_lock:
+            manifest_chapters[str(ch_idx)] = {
+                "hash": content_hash,
                 "title": clean_title,
                 "duration_ms": duration_ms,
                 "file": filename,
-                "path": out_mp3,
             }
-        )
+            _atomic_write_json(manifest_path, manifest)
+
+        record = {
+            "index": ch_idx,
+            "title": clean_title,
+            "duration_ms": duration_ms,
+            "file": filename,
+            "path": out_mp3,
+        }
+        return record, was_synthesized
+
+    records_slots: list[dict[str, Any] | None] = [None] * total_selected
+    uncached_items = [item for item in prepared_items if not item["cache_hit"]]
+
+    if resolved_workers > 1 and len(uncached_items) > 1:
+        for item in prepared_items:
+            if item["cache_hit"]:
+                rec, _ = _process_chapter_item(item)
+                records_slots[item["slot"]] = rec
+                cached_count += 1
+        max_pool_workers = min(resolved_workers, len(uncached_items))
+        with ThreadPoolExecutor(max_workers=max_pool_workers) as pool:
+            futures = [
+                (item["slot"], pool.submit(_process_chapter_item, item))
+                for item in uncached_items
+            ]
+            for slot, fut in futures:
+                rec, was_synth = fut.result()
+                records_slots[slot] = rec
+                if was_synth:
+                    synthesized_count += 1
+                else:
+                    cached_count += 1
+    else:
+        for item in prepared_items:
+            rec, was_synth = _process_chapter_item(item)
+            records_slots[item["slot"]] = rec
+            if was_synth:
+                synthesized_count += 1
+            else:
+                cached_count += 1
+
+    chapter_records: list[dict[str, Any]] = [
+        rec for rec in records_slots if rec is not None
+    ]
+    total_duration_ms = sum(int(rec["duration_ms"]) for rec in chapter_records)
 
     mp3_zip_path: Path | None = None
     if fmt in ("mp3_zip", "both"):
@@ -3066,6 +3384,7 @@ def export_audiobook(
         "multi_voice": bool(multi_voice),
         "llm_dialogue_tagger": bool(llm_dialogue_tagger),
         "loudnorm": bool(loudnorm),
+        "workers": resolved_workers,
         "chapters_total": total_selected,
         "synthesized": synthesized_count,
         "cached": cached_count,
@@ -3267,6 +3586,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable FFmpeg EBU R128 loudness normalization (loudnorm) during mastering.",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of concurrent chapter synthesis workers (1-8, default: 1).",
+    )
+    parser.add_argument(
         "--list-backends",
         action="store_true",
         help="Print available TTS backends, voices, and FFmpeg status as JSON and exit.",
@@ -3316,6 +3641,7 @@ def main(argv: list[str] | None = None) -> int:
         ambient_volume=args.ambient_volume,
         intro_chime=args.intro_chime,
         loudnorm=not args.no_loudnorm,
+        workers=args.workers,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
     return 0

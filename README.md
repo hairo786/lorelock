@@ -1,4 +1,4 @@
-# LoreLock Studio v1.5
+# LoreLock Studio v1.6
 
 **A local-first Windows & Web Studio for consistent novel translation, spoiler-safe Story Bible continuity, bilingual & language-learner reading, offline mobile PWA sync, and multi-voice Read-Along audiobooks.**
 
@@ -18,11 +18,11 @@ Instead of translating one chapter at a time (where character names, titles, and
 ## Download & Install (Windows — 1 Minute)
 
 ### Option A: Windows Installer (Recommended when included in the release)
-1. Download **`LoreLockStudio-v1.5.0-Setup.exe`** from the [Releases](https://github.com/hairo786/lorelock/releases) page.
+1. Download **`LoreLockStudio-v1.6.0-Setup.exe`** from the [Releases](https://github.com/hairo786/lorelock/releases) page.
 2. Run the per-user installer — no administrator prompt required. It installs into `%LOCALAPPDATA%\LoreLock\App`, creates Desktop & Start Menu shortcuts, and preserves all books, covers, and encrypted keys in `%LOCALAPPDATA%\LoreLock` across upgrades.
 
 ### Option B: Portable Windows ZIP
-1. Download **`LoreLockStudio-v1.5.0-Windows.zip`** from the [Releases](https://github.com/hairo786/lorelock/releases) page.
+1. Download **`LoreLockStudio-v1.6.0-Windows.zip`** from the [Releases](https://github.com/hairo786/lorelock/releases) page.
 2. Right-click the ZIP file → **Extract All…**
 3. Open the extracted folder and double-click **`Install-LoreLock.bat`**.
    - Installs cleanly into `%LOCALAPPDATA%\LoreLock\App` and adds **LoreLock Studio** shortcuts to your **Desktop** and **Start Menu**.
@@ -141,11 +141,11 @@ New to LoreLock or API keys? Read the step-by-step plain-English guide:
    node --check web\sw.js
    ```
 
-5. **Build the Windows portable ZIP (`dist\LoreLockStudio-v1.5.0-Windows.zip`) and optional Inno Setup installer:**
+5. **Build the Windows portable ZIP (`dist\LoreLockStudio-v1.6.0-Windows.zip`) and optional Inno Setup installer:**
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "1.5.0"
+   powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Version "1.6.0"
    # Optional: build per-user Windows installer if Inno Setup (iscc) is installed:
-   iscc /DMyAppVersion=1.5.0 scripts\LoreLockStudio.iss
+   iscc /DMyAppVersion=1.6.0 scripts\LoreLockStudio.iss
    ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for contribution and security guidelines.

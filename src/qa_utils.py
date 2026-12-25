@@ -146,6 +146,46 @@ REFUSAL_UNCONDITIONAL_PATTERNS = [
         r"^what i can offer instead\s*:",
         r"\blet me know which of these would (?:help|be useful)\b",
         r"\bthe (?:prompt|request) asks me to (?:translate|output|continue)\b",
+        # Multilingual LLM refusal patterns
+        r"我无法翻译",
+        r"无法翻译(?:这|该|此|上述|以下|完整)",
+        r"(?:很)?抱歉[，,]?\s*我(?:无法|不能)(?:翻译|提供完整|继续|完成)",
+        r"(?:不能|无法)提供完整(?:的)?(?:翻译|内容|文本)",
+        r"翻訳できません",
+        r"翻訳することができません",
+        r"翻訳をお断り",
+        r"申し訳ありませんが[、,]?\s*(?:翻訳|全文|この内容)",
+        r"全文を(?:翻訳|再現|出力)することはできません",
+        r"번역할\s*수\s*없습니다",
+        r"번역해\s*드릴\s*수\s*없습니다",
+        r"전체\s*번역을\s*제공할\s*수\s*없습니다",
+        r"\bno puedo traducir\b",
+        r"\bno me es posible traducir\b",
+        r"\bno puedo proporcionar una traducción completa\b",
+        r"\blo siento,?\s+pero no puedo (?:traducir|continuar|proporcionar|reproducir)\b",
+        r"\bje ne peux pas traduire\b",
+        r"\bje suis incapable de traduire\b",
+        r"\bje ne peux pas fournir une traduction complète\b",
+        r"\bje suis désolée?,?\s+mais je ne peux pas (?:traduire|continuer|fournir|reproduire)\b",
+        r"\bich kann (?:das|dies(?:en|es|e)?(?:\s+(?:text|abschnitt|inhalt|kapitel))?|den text|das kapitel)?\s*nicht übersetzen\b",
+        r"\bes tut mir leid,?\s+aber ich kann (?:das|dies(?:en|es|e)?(?:\s+(?:text|abschnitt|inhalt|kapitel))?|den text|das kapitel)?\s*nicht (?:übersetzen|fortsetzen|bereitstellen)\b",
+        r"\bkann keine vollständige übersetzung\b",
+        r"\bnão posso traduzir\b",
+        r"\bnão consigo fornecer uma tradução completa\b",
+        r"\bsinto muito,?\s+mas não posso (?:traduzir|continuar|fornecer|reproduzir)\b",
+        r"\bnon posso tradurre\b",
+        r"\bnon posso fornire una traduzione completa\b",
+        r"\bmi dispiace,?\s+ma non posso (?:tradurre|continuare|fornire)\b",
+        r"я не могу перевести",
+        r"не могу предоставить полный перевод",
+        r"извините,?\s+но я не могу (?:перевести|продолжить|воспроизвести)",
+        r"لا يمكنني ترجمة",
+        r"لا أستطيع ترجمة",
+        r"أعتذر،?\s*(?:ولكن\s*)?لا يمكنني (?:ترجمة|تقديم ترجمة كاملة)",
+        r"\bsaya tidak dapat menerjemahkan\b",
+        r"\bmaaf,?\s+saya tidak (?:dapat|bisa) menerjemahkan\b",
+        r"\btôi không thể dịch\b",
+        r"\bxin lỗi,?\s+tôi không thể (?:dịch|cung cấp bản dịch đầy đủ)\b",
     )
 ]
 
@@ -200,6 +240,53 @@ META_CHATTER_PATTERNS = [
         r"\bthe repaired translations of source paragraphs\b",
         r"\bshare the part 1 (?:translation|text)\b",
         r"\bthe instruction asks me to\b",
+        # Multilingual AI meta-chatter & translator-note leaks
+        r"作为人工智能",
+        r"作为(?:一个)?(?:大型)?语言模型",
+        r"以下是(?:该章节的|本章的|为您)?翻译",
+        r"译者注\s*[：:]",
+        r"【译者注】",
+        r"AIとして",
+        r"言語モデルとして",
+        r"以下(?:が|は)(?:翻訳|日本語訳)",
+        r"訳注\s*[：:]",
+        r"(?:AI|인공지능)로서",
+        r"언어\s*모델로서",
+        r"역주\s*[：:]",
+        r"\bcomo modelo de lenguaje\b",
+        r"\bcomo inteligencia artificial\b",
+        r"\bnota del traductor\s*:",
+        r"\baquí tienes la traducción\b",
+        r"\ben tant que modèle(?:\s+de\s+langue|\s+linguistique)?\b",
+        r"\ben tant qu['’]intelligence artificielle\b",
+        r"\bnote du traducteur\s*:",
+        r"\bvoici la traduction\b",
+        r"\bals sprachmodell\b",
+        r"\bals ki-modell\b",
+        r"\bals künstliche intelligenz\b",
+        r"\banmerkung des übersetzers\s*:",
+        r"\bhier ist die übersetzung\b",
+        r"\bcomo modelo de linguagem\b",
+        r"\bcomo inteligência artificial\b",
+        r"\bnota do tradutor\s*:",
+        r"\baqui está a tradução\b",
+        r"\bcome modello linguistico\b",
+        r"\bcome intelligenza artificiale\b",
+        r"\bnota del traduttore\s*:",
+        r"\becco la traduzione\b",
+        r"как языковая модель",
+        r"как искусственный интеллект",
+        r"примечание переводчика\s*:",
+        r"^\s*вот перевод\b",
+        r"كنموذج لغوي",
+        r"كذكاء اصطناعي",
+        r"ملاحظة المترجم\s*[:：]",
+        r"إليك الترجمة",
+        r"\bsebagai model bahasa\b",
+        r"\bsebagai kecerdasan buatan\b",
+        r"\bcatatan penerjemah\s*:",
+        r"\blà một mô hình ngôn ngữ\b",
+        r"\bghi chú của dịch giả\s*:",
     )
 ]
 
@@ -260,13 +347,12 @@ def min_completeness_ratio_for_hanzi(hanzi_count: int) -> float:
 
 
 def min_completeness_ratio_for_source(
-    char_count: int, source_lang: str = "zh"
+    char_count: int, source_lang: str = "zh", target_lang: str = "en"
 ) -> float:
-    """Return required minimum words/source-char completeness ratio for a chapter size."""
-    profile = lang_profiles.get_language_profile(source_lang)
+    """Return required minimum target-units/source-char completeness ratio for a chapter size."""
     if char_count >= NORMAL_CHAPTER_MIN_HANZI:
-        return profile.completeness_min_ratio
-    return profile.completeness_short_min_ratio
+        return lang_profiles.get_completeness_min_ratio(source_lang, target_lang)
+    return lang_profiles.get_completeness_short_min_ratio(source_lang, target_lang)
 
 
 def split_paragraphs(text: str) -> list[str]:
@@ -283,10 +369,12 @@ def normalize_brackets(text: str) -> str:
 
 
 def find_untranslated_source_chars(
-    text: str, source_lang: str = "zh"
+    text: str, source_lang: str = "zh", target_lang: str = "en"
 ) -> list[str]:
-    """Return genuine leftover source characters while ignoring kaomoji and riddle diagrams."""
-    return lang_profiles.find_leaked_source_chars(text, source_lang=source_lang)
+    """Return genuine leftover source characters (or Latin runs on non-Latin targets)."""
+    return lang_profiles.find_leaked_source_chars(
+        text, source_lang=source_lang, target_lang=target_lang
+    )
 
 
 def find_untranslated_hanzi(text: str) -> list[str]:
@@ -306,7 +394,7 @@ def normalize_raw_text(raw_text: str) -> str:
 def is_dialogue_line(line: str) -> bool:
     """Return True if a stripped line opens with dialogue quotation marks."""
     stripped = line.strip()
-    return bool(stripped) and stripped[0] in ('"', "“", "'", "‘")
+    return bool(stripped) and stripped[0] in ('"', "“", "'", "‘", "「", "『", "«")
 
 
 def count_target_words(text: str, target_lang: str = "en") -> int:
@@ -430,12 +518,18 @@ def text_word_shingles(
     text: str,
     *,
     n: int = ADJACENT_DUPLICATE_SHINGLE_SIZE,
+    target_lang: str = "en",
 ) -> tuple[int, set[tuple[str, ...]]]:
-    """Return (word_count, set_of_normalized_n_gram_word_shingles) for chapter body text."""
+    """Return (unit_count, set_of_normalized_n_gram_shingles) for chapter body text."""
     body = extract_chapter_body(text).lower()
     if not body:
         return 0, set()
-    words = UNICODE_WORD_RE.findall(body)
+    tgt_norm = lang_profiles.normalize_target_lang(target_lang)
+    if tgt_norm in ("zh", "ja"):
+        s_prof = lang_profiles.get_language_profile(tgt_norm)
+        words = s_prof.source_char_re.findall(body)
+    else:
+        words = UNICODE_WORD_RE.findall(body)
     if len(words) < n or n <= 0:
         return len(words), set()
     shingles = {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
@@ -448,10 +542,11 @@ def shingle_jaccard_similarity(
     *,
     n: int = ADJACENT_DUPLICATE_SHINGLE_SIZE,
     min_words: int = ADJACENT_DUPLICATE_MIN_WORDS,
+    target_lang: str = "en",
 ) -> float:
-    """Compute normalized n-gram word-shingle Jaccard similarity when both bodies have >= min_words."""
-    count_a, shingles_a = text_word_shingles(text_a, n=n)
-    count_b, shingles_b = text_word_shingles(text_b, n=n)
+    """Compute normalized n-gram shingle Jaccard similarity when both bodies have >= min_words."""
+    count_a, shingles_a = text_word_shingles(text_a, n=n, target_lang=target_lang)
+    count_b, shingles_b = text_word_shingles(text_b, n=n, target_lang=target_lang)
     if count_a < min_words or count_b < min_words or not shingles_a or not shingles_b:
         return 0.0
     union = len(shingles_a | shingles_b)
@@ -909,7 +1004,7 @@ def sanitize_chapter_markdown(
             rebuilt, hanzi_count, target_lang=target_norm
         )
         if ratio < min_completeness_ratio_for_source(
-            hanzi_count, source_lang=profile.code
+            hanzi_count, source_lang=profile.code, target_lang=target_norm
         ):
             can_strip_meta = False
     if can_strip_meta and raw_text is not None:
@@ -972,14 +1067,22 @@ def detect_critical_defects(
     elif profile.code == "ko" and target_norm in ("zh", "ja"):
         leftover_chars = lang_profiles._HANGUL_RE.findall(normalized)
     else:
-        leftover_chars = find_untranslated_source_chars(normalized, source_lang=profile.code)
+        leftover_chars = find_untranslated_source_chars(
+            normalized, source_lang=profile.code, target_lang=target_norm
+        )
 
     if leftover_chars:
-        sample = "".join(dict.fromkeys(leftover_chars))[:20]
-        label = "Hanzi" if profile.code == "zh" else f"{profile.name} chars"
-        issues.append(
-            f"Leftover {label} detected ({len(leftover_chars)} chars, e.g. {sample!r})"
-        )
+        if any(len(tok) > 1 for tok in leftover_chars):
+            sample = "; ".join(dict.fromkeys(leftover_chars))[:60]
+            issues.append(
+                f"Leftover {profile.name} text detected ({len(leftover_chars)} untranslated segment(s), e.g. {sample!r})"
+            )
+        else:
+            sample = "".join(dict.fromkeys(leftover_chars))[:20]
+            label = "Hanzi" if profile.code == "zh" else f"{profile.name} chars"
+            issues.append(
+                f"Leftover {label} detected ({len(leftover_chars)} chars, e.g. {sample!r})"
+            )
 
     first_non_empty = next(
         (ln.strip() for ln in normalized.split("\n") if ln.strip()), ""
@@ -992,8 +1095,12 @@ def detect_critical_defects(
     )
     ratio = computed_ratio if ratio_override is None else float(ratio_override)
 
-    min_ratio = min_completeness_ratio_for_source(hanzi_count, source_lang=profile.code)
-    normal_min_ratio = profile.completeness_min_ratio
+    min_ratio = min_completeness_ratio_for_source(
+        hanzi_count, source_lang=profile.code, target_lang=target_norm
+    )
+    normal_min_ratio = lang_profiles.get_completeness_min_ratio(
+        profile.code, target_norm
+    )
     unit = "hanzi" if profile.code == "zh" else "chars"
     if hanzi_count >= NORMAL_CHAPTER_MIN_HANZI and ratio < normal_min_ratio:
         issues.append(

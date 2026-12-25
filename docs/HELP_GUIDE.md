@@ -173,7 +173,7 @@ LoreLock inspects translated chapters automatically so nothing silently breaks:
 - **Calques (Literal Idioms):** Literal machine-translation phrasing caught by LoreLock's `ZH`/`JA`/`KO` anti-calque dictionaries (e.g., *"sucked in a breath of cold air"* → *"gasped"*).
 - **Filler Density (Advisory):** Tracks per-100-chapter counts of repetitive translationese fillers (*"after all"*, *"couldn't help"*, *"it seemed"*, *"nodded his/her head"*).
 - **Adjacent-Chapter Duplicates & Stray Scripts:** Flags accidentally duplicated consecutive chapters or stray third-language scripts.
-- **AI Literary Critic (Judge):** In Advanced Reader (**Tools & Export ▾ → AI Literary Critic**), score any chapter from `1–5` across **Prose Naturalness**, **Voice Consistency**, **Subtext Fidelity**, and **Pacing** — using either the instant **Offline Heuristic** analyzer (zero cost) or an LLM critic (**Gemini**, **Claude**, **OpenAI**, **DeepSeek**, or **OpenRouter**) for actionable line-level suggestions.
+- **AI Literary Critic (Judge):** In Advanced Reader (**Tools & Export ▾ → AI Literary Critic**), score any chapter from `1–5` across **Voice Distinction**, **Pronoun Accuracy**, **Subtext Fidelity**, and **Natural Flow** — using either the instant **Offline Heuristic** analyzer (zero cost) or an LLM critic (**Gemini**, **Claude**, **OpenAI**, **DeepSeek**, or **OpenRouter**) for actionable line-level suggestions.
 
 ---
 

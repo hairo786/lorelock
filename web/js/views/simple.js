@@ -32,9 +32,22 @@ import {
   saveBookOffline,
 } from "../offline_store.js";
 import {
+  BOLD_RE,
+  ITALIC_RE,
+  INLINE_TL_RE,
+  SCENE_BREAK_RE,
+  SYSTEM_LINE_RE,
+  TL_TOKEN_PREFIX,
+  TL_TOKEN_SUFFIX,
+  TL_TOKEN_RE,
   decorateGlossaryTermsHtml,
   openLoreTermCardModal,
+  prepareChapterFootnotes,
+  renderFootnotesSection,
 } from "./reader/format.js";
+import { openBilingualEpubModal } from "./reader.js";
+
+export { openBilingualEpubModal };
 
 const SUPPORTED_EXTENSIONS = ".txt,.epub,.md,.zip,.docx,.html,.htm,.mhtml,.pdf,.cbz";
 const FONT_SIZE_KEY = "lorelock.simple.readerFontSize";
@@ -50,6 +63,8 @@ const SIMPLE_PROVIDERS = [
     hint: "Fast, reliable, and great value for full novels.",
     models: [
       { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash — Fast & Balanced" },
+      { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen — Frontier Fast" },
+      { id: "gemini-4-neon", label: "Gemini 4 Neon — Frontier Flagship" },
     ],
   },
   {
@@ -59,6 +74,7 @@ const SIMPLE_PROVIDERS = [
     models: [
       { id: "claude-haiku-5-5", label: "Claude Haiku 5.5 — Fast & Affordable" },
       { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5 — Best Quality" },
+      { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6 — Late-2026 Frontier" },
       { id: "claude-opus-5-5", label: "Claude Opus 5.5 — Flagship" },
     ],
   },
@@ -68,16 +84,20 @@ const SIMPLE_PROVIDERS = [
     hint: "Lowest-cost option for Chinese/CJK translation.",
     models: [
       { id: "deepseek-flash", label: "DeepSeek Flash — Lowest Cost" },
+      { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro — Frontier Literary" },
     ],
   },
   {
     id: "openai",
-    name: "OpenAI — GPT-5 / GPT-4o",
-    hint: "High-fluency prose with GPT-5 Mini, GPT-5, or GPT-4o.",
+    name: "OpenAI — GPT-5 / GPT-6 / GPT-4o",
+    hint: "High-fluency prose with GPT-5, GPT-6 frontier series, or GPT-4o.",
     models: [
       { id: "gpt-5-mini", label: "GPT-5 Mini — Fast & Balanced" },
       { id: "gpt-5", label: "GPT-5 — Flagship Literary" },
       { id: "gpt-5-nano", label: "GPT-5 Nano — Ultra-Low Cost" },
+      { id: "gpt-6-luna", label: "GPT-6 Luna — Frontier Fast" },
+      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra — Frontier Literary" },
+      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol — Frontier Flagship" },
       { id: "gpt-4o", label: "GPT-4o — Classic Flagship" },
       { id: "gpt-4o-mini", label: "GPT-4o Mini — Budget" },
     ],
@@ -90,8 +110,13 @@ const SIMPLE_PROVIDERS = [
       { id: "google/gemini-3.8-flash", label: "Gemini 3.8 Flash — Fast & Balanced" },
       { id: "anthropic/claude-haiku-5.5", label: "Claude Haiku 5.5 — Fast & Affordable" },
       { id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5 — Best Quality" },
+      { id: "anthropic/claude-sonnet-5.6", label: "Claude Sonnet 5.6 — Late-2026 Frontier" },
       { id: "anthropic/claude-opus-5.5", label: "Claude Opus 5.5 — Flagship" },
+      { id: "google/gemini-4-hydrogen", label: "Gemini 4 Hydrogen — Frontier Fast" },
+      { id: "google/gemini-4-neon", label: "Gemini 4 Neon — Frontier Flagship" },
+      { id: "openai/gpt-6.2-sol", label: "GPT-6.2 Sol — Frontier Flagship" },
       { id: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash — Lowest Cost" },
+      { id: "deepseek/deepseek-v4-pro", label: "DeepSeek V4 Pro — Frontier Literary" },
     ],
   },
 ];
@@ -199,6 +224,66 @@ function syncKeysIndicator(providers) {
   if (dot) {
     dot.classList.toggle("hidden", hasAnyConfiguredKey(providers));
   }
+}
+
+function getEffectiveAuthState(authOverride = null) {
+  if (authOverride && typeof authOverride === "object") return authOverride;
+  const storeAuth = store.getState()?.auth;
+  if (storeAuth && typeof storeAuth === "object") return storeAuth;
+  if (typeof window !== "undefined" && window.__LORELOCK_AUTH__ && typeof window.__LORELOCK_AUTH__ === "object") {
+    return window.__LORELOCK_AUTH__;
+  }
+  return null;
+}
+
+function syncSimpleAuthSlot(authOverride = null) {
+  const slot = document.getElementById("simple-auth-slot");
+  if (!slot) return;
+  const auth = getEffectiveAuthState(authOverride);
+  const enabled = Boolean(auth?.enabled ?? auth?.auth_enabled);
+  const user = auth?.user;
+  const authenticated = auth?.authenticated !== false && Boolean(user);
+
+  if (!enabled || !authenticated || !user) {
+    slot.innerHTML = "";
+    slot.classList.add("hidden");
+    return;
+  }
+
+  const username = String(user.username || user.display_name || "user");
+  const role = user.role ? ` (${user.role})` : "";
+  slot.innerHTML = `
+    <span id="simple-auth-user" class="font-mono" style="font-size:12px;">${escapeHtml(username + role)}</span>
+    <button type="button" class="btn btn-ghost btn-sm" id="simple-auth-logout-btn" style="padding:2px 6px; font-size:11px;">Sign Out</button>
+  `;
+  slot.classList.remove("hidden");
+
+  slot.querySelector("#simple-auth-logout-btn")?.addEventListener("click", async () => {
+    const advLogout = document.getElementById("auth-logout-btn");
+    if (advLogout && typeof advLogout.click === "function") {
+      advLogout.click();
+      if (store.getState()?.auth) {
+        store.setState({ auth: { ...store.getState().auth, authenticated: false, user: null } });
+      }
+      syncSimpleAuthSlot({ ...auth, authenticated: false, user: null });
+      return;
+    }
+    try {
+      await apiPost("/api/auth/logout", {});
+    } catch {
+      // ignore
+    }
+    const nextAuth = { ...auth, authenticated: false, user: null };
+    if (typeof window !== "undefined") {
+      window.__LORELOCK_AUTH__ = nextAuth;
+      window.dispatchEvent(new CustomEvent("lorelock:auth-changed", { detail: nextAuth }));
+    }
+    if (store.getState()?.auth) {
+      store.setState({ auth: nextAuth });
+    }
+    syncSimpleAuthSlot(nextAuth);
+    showToast("Signed out.", "info");
+  });
 }
 
 function normalizeDashboardBooks(dashboard) {
@@ -853,8 +938,34 @@ export function openAppendChaptersModal(slug, bookTitle = "", onAppended = null)
   });
 }
 
-function renderParagraphsHtml(text) {
-  const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+function isSimpleSystemLine(line) {
+  const trimmed = String(line || "").trim();
+  if (!trimmed) return false;
+  INLINE_TL_RE.lastIndex = 0;
+  if (INLINE_TL_RE.test(trimmed)) {
+    INLINE_TL_RE.lastIndex = 0;
+    return false;
+  }
+  INLINE_TL_RE.lastIndex = 0;
+  if (/^\[System(?:\s+[^\]]*)?\](?:\s*:|\s+)/i.test(trimmed)) return true;
+  return SYSTEM_LINE_RE.test(trimmed);
+}
+
+function formatSimpleInlineHtml(text, footnotes) {
+  let html = escapeHtml(String(text || ""));
+  html = html.replace(BOLD_RE, "<strong>$1</strong>");
+  html = html.replace(ITALIC_RE, "<em>$1</em>");
+  html = html.replace(TL_TOKEN_RE, (_m, rawIdx) => {
+    const idx = Number(rawIdx);
+    const fn = footnotes[idx];
+    if (!fn) return "";
+    return `<button type="button" class="reader-tl-ref" data-fn-id="${escapeHtml(fn.id)}" title="${escapeHtml(fn.note)}"><sup>[${escapeHtml(fn.num)}]</sup></button>`;
+  });
+  return html;
+}
+
+function renderParagraphsHtml(text, structuredNotes = null) {
+  const lines = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
   let heading = "";
   const bodyLines = [...lines];
 
@@ -865,26 +976,67 @@ function renderParagraphsHtml(text) {
     heading = bodyLines.shift().trim().replace(/^#{1,3}\s+/, "");
   }
 
-  const paragraphs = [];
-  let buffer = [];
-  for (const line of bodyLines) {
+  const rawBody = bodyLines.join("\n").trim();
+  const { workingBody, footnotes } = prepareChapterFootnotes(rawBody, structuredNotes);
+
+  // Also strip/extract any inline [TL: ...] that might appear inside the heading itself
+  const cleanHeading = heading.replace(INLINE_TL_RE, (_m, rawNote) => {
+    const noteText = String(rawNote || "").trim();
+    if (!noteText) return "";
+    const num = String(footnotes.length + 1);
+    const id = `fn-h-${num}`;
+    const idx = footnotes.length;
+    footnotes.push({ id, num, note: noteText, anchor_text: "" });
+    return `${TL_TOKEN_PREFIX}${idx}${TL_TOKEN_SUFFIX}`;
+  });
+
+  const out = [];
+  let paraBuffer = [];
+  let sysBuffer = [];
+
+  const flushPara = () => {
+    if (!paraBuffer.length) return;
+    const html = paraBuffer.map((ln) => formatSimpleInlineHtml(ln, footnotes)).join("<br>");
+    out.push(`<p>${html}</p>`);
+    paraBuffer = [];
+  };
+
+  const flushSys = () => {
+    if (!sysBuffer.length) return;
+    const inner = sysBuffer.map((ln) => `<p>${formatSimpleInlineHtml(ln, footnotes)}</p>`).join("");
+    out.push(`<div class="reader-system-box">${inner}</div>`);
+    sysBuffer = [];
+  };
+
+  const workingLines = workingBody ? workingBody.split("\n") : [];
+  for (const line of workingLines) {
     const trimmed = line.trim();
     if (!trimmed) {
-      if (buffer.length) {
-        paragraphs.push(buffer.join(" "));
-        buffer = [];
-      }
-    } else {
-      buffer.push(trimmed);
+      flushPara();
+      flushSys();
+      continue;
     }
+    if (SCENE_BREAK_RE.test(trimmed) || /^_{3,}$/.test(trimmed)) {
+      flushPara();
+      flushSys();
+      out.push(`<hr class="reader-scene-break" />`);
+      continue;
+    }
+    if (isSimpleSystemLine(trimmed)) {
+      flushPara();
+      sysBuffer.push(trimmed);
+      continue;
+    }
+    flushSys();
+    paraBuffer.push(trimmed);
   }
-  if (buffer.length) paragraphs.push(buffer.join(" "));
+  flushPara();
+  flushSys();
 
-  const headHtml = heading ? `<h2>${escapeHtml(heading)}</h2>` : "";
-  const bodyHtml = paragraphs.length
-    ? paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join("")
-    : `<p class="text-muted">(Empty chapter)</p>`;
-  return `${headHtml}${bodyHtml}`;
+  const headHtml = cleanHeading ? `<h2>${formatSimpleInlineHtml(cleanHeading, footnotes)}</h2>` : "";
+  const bodyHtml = out.length ? out.join("") : `<p class="text-muted">(Empty chapter)</p>`;
+  const notesHtml = renderFootnotesSection(footnotes, "");
+  return `${headHtml}${bodyHtml}${notesHtml}`;
 }
 
 function readReaderFontSize() {
@@ -911,6 +1063,15 @@ export async function render(container, params = {}) {
   let storeUnsub = null;
   let extraCleanup = null;
 
+  syncSimpleAuthSlot();
+  const onAuthChanged = (ev) => {
+    if (!disposed) syncSimpleAuthSlot(ev?.detail || null);
+  };
+  window.addEventListener("lorelock:auth-changed", onAuthChanged);
+  const authStoreUnsub = store.subscribe((nextState) => {
+    if (!disposed) syncSimpleAuthSlot(nextState?.auth || null);
+  });
+
   function closeStream() {
     if (activeStream) {
       try {
@@ -925,6 +1086,10 @@ export async function render(container, params = {}) {
   const cleanup = () => {
     disposed = true;
     closeStream();
+    window.removeEventListener("lorelock:auth-changed", onAuthChanged);
+    if (typeof authStoreUnsub === "function") {
+      authStoreUnsub();
+    }
     if (typeof storeUnsub === "function") {
       storeUnsub();
       storeUnsub = null;
@@ -2575,11 +2740,8 @@ export async function render(container, params = {}) {
       });
 
       bodyEl.querySelector("#sm-dl-bilingual-epub")?.addEventListener("click", () => {
-        triggerFileDownload(
-          `/api/books/${encodeURIComponent(slug)}/export/bilingual-epub?mode=interleaved&ruby=1&tooltips=1`,
-          `${slug}_bilingual.epub`
-        );
-        showToast("Downloading Bilingual EPUB…", "success");
+        const title = bookDetail?.en_title || bookDetail?.meta?.en_title || slug;
+        openBilingualEpubModal(slug, title);
       });
 
       bodyEl.querySelector("#sm-dl-anki")?.addEventListener("click", () => {
@@ -2634,6 +2796,46 @@ export async function render(container, params = {}) {
     const tooltipCache = new Map();
     let glossaryTerms = [];
 
+    const formatSimpleChapterOption = (c, activeIdx) => {
+      const idx = Number(c.index);
+      const label = c.en_title
+        ? `Ch ${idx}: ${c.en_title}`
+        : c.source_title
+        ? `Ch ${idx}: ${c.source_title}`
+        : `Chapter ${idx}`;
+      return `<option value="${idx}" ${idx === Number(activeIdx) ? "selected" : ""}>${escapeHtml(label)}</option>`;
+    };
+
+    const renderSimpleChapterOptionsHtml = (chaptersList, activeIdx) => {
+      const WINDOW_THRESHOLD = 600;
+      const WINDOW_RADIUS = 250;
+      if (chaptersList.length <= WINDOW_THRESHOLD) {
+        return chaptersList.map((c) => formatSimpleChapterOption(c, activeIdx)).join("");
+      }
+      let anchor = chaptersList.findIndex((c) => Number(c.index) === Number(activeIdx));
+      if (anchor < 0) anchor = 0;
+      const start = Math.max(0, anchor - WINDOW_RADIUS);
+      const end = Math.min(chaptersList.length - 1, anchor + WINDOW_RADIUS);
+      const parts = [];
+      if (start > 0) {
+        parts.push(formatSimpleChapterOption(chaptersList[0], activeIdx));
+        if (start > 1) {
+          parts.push(`<option value="" disabled>&hellip; ${start - 1} earlier chapters &hellip;</option>`);
+        }
+      }
+      for (let i = start; i <= end; i += 1) {
+        parts.push(formatSimpleChapterOption(chaptersList[i], activeIdx));
+      }
+      if (end < chaptersList.length - 1) {
+        const skippedAfter = chaptersList.length - 2 - end;
+        if (skippedAfter > 0) {
+          parts.push(`<option value="" disabled>&hellip; ${skippedAfter} more chapters &hellip;</option>`);
+        }
+        parts.push(formatSimpleChapterOption(chaptersList[chaptersList.length - 1], activeIdx));
+      }
+      return parts.join("");
+    };
+
     try {
       const pageSize = 2000;
       const firstPage = await apiGet(`/api/books/${encodeURIComponent(slug)}/chapters?page=1&page_size=${pageSize}`);
@@ -2656,17 +2858,7 @@ export async function render(container, params = {}) {
             }
             const sel = bodyEl.querySelector("#sm-ch-select");
             if (sel) {
-              sel.innerHTML = chapters
-                .map((c) => {
-                  const idx = Number(c.index);
-                  const label = c.en_title
-                    ? `Ch ${idx}: ${c.en_title}`
-                    : c.source_title
-                    ? `Ch ${idx}: ${c.source_title}`
-                    : `Chapter ${idx}`;
-                  return `<option value="${idx}" ${idx === currentIndex ? "selected" : ""}>${escapeHtml(label)}</option>`;
-                })
-                .join("");
+              sel.innerHTML = renderSimpleChapterOptionsHtml(chapters, currentIndex);
             }
           })
           .catch(() => {});
@@ -2783,10 +2975,66 @@ export async function render(container, params = {}) {
     let draftText = "";
     let saving = false;
     let ttsSpeaking = false;
+    let ttsGen = 0;
+    let ttsChunks = [];
+    let ttsChunkIdx = 0;
     let chapterReqSeq = 0;
 
+    const getTargetLangCode = () => {
+      const rawLang =
+        chapterData?.target_lang ||
+        bookDetail?.target_lang ||
+        bookDetail?.meta?.target_lang ||
+        bookDetail?.translated_meta?.target_lang ||
+        "en";
+      return String(rawLang || "en").trim().replace(/_/g, "-") || "en";
+    };
+
+    const extractSpeechChunks = (text) => {
+      const normalized = String(text || "")
+        .replace(/\r\n/g, "\n")
+        .replace(/\r/g, "\n")
+        .replace(INLINE_TL_RE, "")
+        .replace(/^#+\s*/gm, "")
+        .replace(BOLD_RE, "$1")
+        .replace(ITALIC_RE, "$1");
+      const rawBlocks = normalized.split(/\n\s*\n+/);
+      const chunks = [];
+      for (const block of rawBlocks) {
+        const cleaned = block
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l && !SCENE_BREAK_RE.test(l) && !/^_{3,}$/.test(l))
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!cleaned) continue;
+        if (cleaned.length <= 280) {
+          chunks.push(cleaned);
+        } else {
+          const sentences = cleaned.split(/(?<=[.!?。！？])\s+/);
+          let cur = "";
+          for (const sent of sentences) {
+            const s = sent.trim();
+            if (!s) continue;
+            if (cur && cur.length + 1 + s.length > 280) {
+              chunks.push(cur);
+              cur = s;
+            } else {
+              cur = cur ? `${cur} ${s}` : s;
+            }
+          }
+          if (cur) chunks.push(cur);
+        }
+      }
+      return chunks;
+    };
+
     const stopSimpleTts = () => {
+      ttsGen += 1;
       ttsSpeaking = false;
+      ttsChunks = [];
+      ttsChunkIdx = 0;
       if (ttsSupported) {
         try {
           window.speechSynthesis.cancel();
@@ -2802,42 +3050,81 @@ export async function render(container, params = {}) {
       }
     };
 
+    const speakNextChunk = (gen, langCode, matchedVoice) => {
+      if (disposed || !ttsSpeaking || gen !== ttsGen) return;
+      if (ttsChunkIdx >= ttsChunks.length) {
+        stopSimpleTts();
+        return;
+      }
+      const textChunk = ttsChunks[ttsChunkIdx];
+      try {
+        const utter = new window.SpeechSynthesisUtterance(textChunk);
+        utter.lang = langCode;
+        if (matchedVoice) utter.voice = matchedVoice;
+        utter.onend = () => {
+          if (disposed || !ttsSpeaking || gen !== ttsGen) return;
+          ttsChunkIdx += 1;
+          speakNextChunk(gen, langCode, matchedVoice);
+        };
+        utter.onerror = (ev) => {
+          const errCode = String(ev?.error || "").toLowerCase();
+          if (errCode === "canceled" || errCode === "interrupted") return;
+          if (!disposed && gen === ttsGen) stopSimpleTts();
+        };
+        window.speechSynthesis.speak(utter);
+      } catch {
+        if (!disposed && gen === ttsGen) stopSimpleTts();
+      }
+    };
+
+    const speakChapter = () => {
+      if (!ttsSupported) return;
+      const chunks = extractSpeechChunks(chapterData?.translation || "");
+      if (chunks.length === 0) {
+        showToast("Nothing to read aloud in this chapter.", "info");
+        return;
+      }
+      const langCode = getTargetLangCode();
+      const langPrefix = langCode.toLowerCase().split("-")[0];
+      let matchedVoice = null;
+      try {
+        const voices = window.speechSynthesis.getVoices() || [];
+        matchedVoice =
+          voices.find((v) => String(v?.lang || "").toLowerCase().replace(/_/g, "-") === langCode.toLowerCase()) ||
+          voices.find((v) => String(v?.lang || "").toLowerCase().replace(/_/g, "-").startsWith(`${langPrefix}-`)) ||
+          voices.find((v) => String(v?.lang || "").toLowerCase() === langPrefix) ||
+          null;
+      } catch {
+        matchedVoice = null;
+      }
+
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+      ttsGen += 1;
+      const gen = ttsGen;
+      ttsChunks = chunks;
+      ttsChunkIdx = 0;
+      ttsSpeaking = true;
+
+      const ttsBtn = bodyEl.querySelector("#sm-tts-btn");
+      if (ttsBtn) {
+        ttsBtn.textContent = "⏹ Stop Audio";
+        ttsBtn.classList.remove("btn-secondary");
+        ttsBtn.classList.add("btn-primary");
+      }
+      speakNextChunk(gen, langCode, matchedVoice);
+    };
+
     const toggleSimpleTts = () => {
       if (!ttsSupported) return;
       if (ttsSpeaking) {
         stopSimpleTts();
         return;
       }
-      const rawText = String(chapterData?.translation || "")
-        .replace(/^#+\s*/gm, "")
-        .replace(/\*\*(.*?)\*\*/g, "$1")
-        .replace(/\*(.*?)\*/g, "$1")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!rawText) {
-        showToast("Nothing to read aloud in this chapter.", "info");
-        return;
-      }
-      try {
-        window.speechSynthesis.cancel();
-        const utter = new window.SpeechSynthesisUtterance(rawText);
-        utter.onend = () => {
-          if (!disposed) stopSimpleTts();
-        };
-        utter.onerror = () => {
-          if (!disposed) stopSimpleTts();
-        };
-        ttsSpeaking = true;
-        window.speechSynthesis.speak(utter);
-        const ttsBtn = bodyEl.querySelector("#sm-tts-btn");
-        if (ttsBtn) {
-          ttsBtn.textContent = "⏹ Stop Audio";
-          ttsBtn.classList.remove("btn-secondary");
-          ttsBtn.classList.add("btn-primary");
-        }
-      } catch {
-        stopSimpleTts();
-      }
+      speakChapter();
     };
 
     const isRtlTarget = () => {
@@ -3053,10 +3340,11 @@ export async function render(container, params = {}) {
       const rtl = isRtlTarget();
       const rtlAttrs = rtl ? ' dir="rtl" style="direction:rtl; text-align:right;"' : "";
       const isBookmarked = bookmarks.some((b) => Number(b.chapter_index) === Number(currentIndex));
+      const formattedTranslationHtml = renderParagraphsHtml(trText, chapterData?.tl_notes);
       const renderedTranslationHtml =
         glossaryTerms.length > 0
-          ? decorateGlossaryTermsHtml(renderParagraphsHtml(trText), glossaryTerms)
-          : renderParagraphsHtml(trText);
+          ? decorateGlossaryTermsHtml(formattedTranslationHtml, glossaryTerms)
+          : formattedTranslationHtml;
 
       bodyEl.innerHTML = `
         <div class="sm-stack" style="gap:14px;">
@@ -3071,19 +3359,7 @@ export async function render(container, params = {}) {
                 prevIdx === null || prevIdx === undefined ? "disabled" : ""
               } title="Previous chapter (Left Arrow)">◀ Prev</button>
               <select id="sm-ch-select" class="select sm-reader-select" aria-label="Choose chapter">
-                ${chapters
-                  .map((c) => {
-                    const idx = Number(c.index);
-                    const label = c.en_title
-                      ? `Ch ${idx}: ${c.en_title}`
-                      : c.source_title
-                      ? `Ch ${idx}: ${c.source_title}`
-                      : `Chapter ${idx}`;
-                    return `<option value="${idx}" ${idx === currentIndex ? "selected" : ""}>${escapeHtml(
-                      label
-                    )}</option>`;
-                  })
-                  .join("")}
+                ${renderSimpleChapterOptionsHtml(chapters, currentIndex)}
               </select>
               <button type="button" class="btn btn-secondary btn-sm" id="sm-ch-next" ${
                 nextIdx === null || nextIdx === undefined ? "disabled" : ""
@@ -3121,7 +3397,11 @@ export async function render(container, params = {}) {
             </div>
           </div>
 
-          <div class="sm-reader-surface" id="sm-reader-surface" style="font-size:${fontSize}px;">
+          <div
+            class="sm-reader-surface"
+            id="sm-reader-surface"
+            style="font-size:${fontSize}px; --reader-box-bg: var(--bg-elevated); --reader-box-accent: var(--accent-gold); --reader-border: var(--border-strong); --reader-note-bg: var(--bg-elevated); --reader-muted: var(--text-muted);"
+          >
             ${
               chapterError && !editMode
                 ? `
@@ -3180,7 +3460,7 @@ export async function render(container, params = {}) {
         if (nextIdx !== null && nextIdx !== undefined) loadChapter(nextIdx);
       });
       bodyEl.querySelector("#sm-ch-select")?.addEventListener("change", (e) => {
-        loadChapter(e.target.value);
+        if (e.target.value) loadChapter(e.target.value);
       });
 
       bodyEl.querySelector("#sm-font-dec")?.addEventListener("click", () => {
@@ -3204,6 +3484,20 @@ export async function render(container, params = {}) {
           const idx = Number(chip.getAttribute("data-lore-term-idx"));
           const termObj = Number.isFinite(idx) ? glossaryTerms[idx] : null;
           if (termObj) openLoreTermCardModal(termObj, currentIndex);
+        });
+      });
+
+      bodyEl.querySelectorAll(".reader-tl-ref").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const fnId = btn.getAttribute("data-fn-id");
+          if (!fnId) return;
+          bodyEl.querySelectorAll(".reader-footnote-item").forEach((card) => {
+            const match = card.getAttribute("data-footnote-id") === fnId;
+            card.classList.toggle("active", match);
+            if (match) {
+              card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }
+          });
         });
       });
 

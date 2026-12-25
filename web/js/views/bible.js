@@ -463,7 +463,7 @@ function ensureStyles() {
     }
     .bb-tier-editor-row {
       display: grid;
-      grid-template-columns: 36px 1fr 1fr auto;
+      grid-template-columns: 36px 1fr 1fr auto auto;
       gap: 8px;
       align-items: center;
       padding: 6px 8px;
@@ -647,6 +647,46 @@ function countWords(text) {
   return trimmed.split(/\s+/).filter(Boolean).length;
 }
 
+function parseEvolutionNotesText(rawText, fallbackChapter = 1) {
+  const lines = safeStr(rawText).replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  const defaultCh = Math.max(1, Math.floor(Number(fallbackChapter) || 1));
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let m = line.match(/^(?:ch\.?|chapter)\s*(\d+)\s*[:\-–—]\s*(.+)$/i);
+    if (m) {
+      const ch = Math.max(1, parseInt(m[1], 10) || defaultCh);
+      const note = m[2].trim();
+      if (note) out.push({ chapter: ch, note });
+      continue;
+    }
+    m = line.match(/^(\d+)\s*[:\-–—]\s*(.+)$/);
+    if (m) {
+      const ch = Math.max(1, parseInt(m[1], 10) || defaultCh);
+      const note = m[2].trim();
+      if (note) out.push({ chapter: ch, note });
+      continue;
+    }
+    out.push({ chapter: defaultCh, note: line });
+  }
+  return out;
+}
+
+function formatEvolutionNotesText(notes) {
+  if (!Array.isArray(notes) || notes.length === 0) return '';
+  return notes
+    .map((item) => {
+      if (!item) return '';
+      if (typeof item === 'string') return item.trim();
+      const ch = Math.max(1, Math.floor(Number(item.chapter) || 1));
+      const note = safeStr(item.note || item.text || '').trim();
+      return note ? `Ch ${ch}: ${note}` : '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
 function normalizeBibleResponse(res) {
   if (!res || res.exists === false) {
     return { exists: false, bible: null, health: res?.health || null };
@@ -654,6 +694,9 @@ function normalizeBibleResponse(res) {
   const src = res.bible && typeof res.bible === 'object' ? res.bible : res;
   const wp = src.world_profile && typeof src.world_profile === 'object' ? src.world_profile : {};
   const bible = {
+    ...(src.schema_version !== undefined ? { schema_version: src.schema_version } : {}),
+    ...(src.source_lang !== undefined ? { source_lang: src.source_lang } : {}),
+    ...(src.target_lang !== undefined ? { target_lang: src.target_lang } : {}),
     world_profile: {
       genre: safeStr(wp.genre),
       tone: safeStr(wp.tone),
@@ -663,16 +706,35 @@ function normalizeBibleResponse(res) {
         : [],
     },
     characters: Array.isArray(src.characters)
-      ? src.characters.map((c) => ({
-          zh: safeStr(c.zh).trim(),
-          en: safeStr(c.en).trim(),
-          aliases: Array.isArray(c.aliases) ? c.aliases.map((a) => safeStr(a).trim()).filter(Boolean) : [],
-          gender: GENDERS.includes(c.gender) ? c.gender : 'unknown',
-          role: safeStr(c.role),
-          speech_style: safeStr(c.speech_style),
-          address_notes: safeStr(c.address_notes),
-          strict: c.strict !== false,
-        }))
+      ? src.characters.map((c) => {
+          const firstCh = Math.max(1, Math.floor(Number(c.first_appearance_chapter) || 1));
+          const rawEvo = Array.isArray(c.evolution_notes) ? c.evolution_notes : [];
+          const evoNotes = rawEvo
+            .map((ev) => {
+              if (!ev) return null;
+              if (typeof ev === 'string') {
+                const parsed = parseEvolutionNotesText(ev, firstCh);
+                return parsed[0] || null;
+              }
+              const note = safeStr(ev.note || ev.text).trim();
+              if (!note) return null;
+              return { chapter: Math.max(1, Math.floor(Number(ev.chapter) || firstCh)), note };
+            })
+            .filter(Boolean);
+          return {
+            zh: safeStr(c.zh).trim(),
+            en: safeStr(c.en).trim(),
+            aliases: Array.isArray(c.aliases) ? c.aliases.map((a) => safeStr(a).trim()).filter(Boolean) : [],
+            gender: GENDERS.includes(c.gender) ? c.gender : 'unknown',
+            role: safeStr(c.role),
+            speech_style: safeStr(c.speech_style),
+            address_notes: safeStr(c.address_notes),
+            strict: c.strict !== false,
+            first_appearance_chapter: firstCh,
+            pronunciation: safeStr(c.pronunciation).trim(),
+            evolution_notes: evoNotes,
+          };
+        })
       : [],
     hierarchies: Array.isArray(src.hierarchies)
       ? src.hierarchies.map((h) => ({
@@ -696,6 +758,8 @@ function normalizeBibleResponse(res) {
           en: safeStr(l.en).trim(),
           usage_note: safeStr(l.usage_note),
           strict: l.strict !== false,
+          first_appearance_chapter: Math.max(1, Math.floor(Number(l.first_appearance_chapter) || 1)),
+          pronunciation: safeStr(l.pronunciation).trim(),
         }))
       : [],
     chapter_recaps: Array.isArray(src.chapter_recaps)
@@ -705,6 +769,19 @@ function normalizeBibleResponse(res) {
             recap: safeStr(r.recap),
           }))
           .sort((a, b) => a.index - b.index)
+      : [],
+    relationships: Array.isArray(src.relationships)
+      ? src.relationships
+          .filter((r) => r && typeof r === 'object')
+          .map((r) => ({
+            source: safeStr(r.source).trim(),
+            target: safeStr(r.target).trim(),
+            relation: safeStr(r.relation).trim(),
+            address_form: safeStr(r.address_form).trim(),
+            register: safeStr(r.register).trim(),
+            chapter: Math.max(1, Math.floor(Number(r.chapter) || 1)),
+          }))
+          .filter((r) => r.source && r.target && r.relation)
       : [],
   };
   return {
@@ -945,6 +1022,7 @@ export async function render(container, params = {}) {
     charGender: 'all',
     charPage: 1,
     // Hierarchies
+    hierarchySearch: '',
     collapsedLadders: new Set(),
     // Lore
     loreSearch: '',
@@ -1086,9 +1164,21 @@ export async function render(container, params = {}) {
         c.role.toLowerCase().includes(q) ||
         c.speech_style.toLowerCase().includes(q) ||
         c.address_notes.toLowerCase().includes(q) ||
+        (c.pronunciation || '').toLowerCase().includes(q) ||
         c.aliases.some((a) => a.toLowerCase().includes(q))
       );
     });
+  }
+
+  function getFilteredHierarchies() {
+    if (!state.bible) return [];
+    const q = state.hierarchySearch.trim().toLowerCase();
+    if (!q) return state.bible.hierarchies;
+    return state.bible.hierarchies.filter(
+      (h) =>
+        h.name.toLowerCase().includes(q) ||
+        h.tiers.some((t) => t.zh.toLowerCase().includes(q) || t.en.toLowerCase().includes(q))
+    );
   }
 
   function getLoreTopics() {
@@ -1327,7 +1417,7 @@ export async function render(container, params = {}) {
     `;
   }
 
-  function renderCharactersTab() {
+  function renderCharactersListHtml() {
     const filtered = getFilteredCharacters();
     const totalPages = Math.max(1, Math.ceil(filtered.length / GLOSSARY_PAGE_SIZE));
     if (state.charPage > totalPages) state.charPage = totalPages;
@@ -1350,6 +1440,7 @@ export async function render(container, params = {}) {
                     )
                     .join('')
                 : `<span class="bb-meta-line">No aliases</span>`;
+              const evoList = Array.isArray(c.evolution_notes) ? c.evolution_notes : [];
               return `
                 <div class="bb-char-card ${hasCharCollision ? 'bb-has-collision' : ''}">
                   <div class="bb-char-head">
@@ -1370,7 +1461,11 @@ export async function render(container, params = {}) {
                       ? `<div><span class="bb-qa-badge bb-qa-fail">Name / Term Collision</span></div>`
                       : ''
                   }
-                  <div class="bb-chips">${aliasesHtml}</div>
+                  <div class="bb-chips">
+                    ${aliasesHtml}
+                    ${c.first_appearance_chapter > 1 ? `<span class="bb-chip">First: Ch. ${escapeHtml(String(c.first_appearance_chapter))}</span>` : ''}
+                    ${c.pronunciation ? `<span class="bb-chip">Pron: ${escapeHtml(c.pronunciation)}</span>` : ''}
+                  </div>
                   ${
                     c.role
                       ? `<div class="bb-meta-line"><strong>Role:</strong> ${escapeHtml(c.role)}</div>`
@@ -1384,6 +1479,13 @@ export async function render(container, params = {}) {
                   ${
                     c.address_notes
                       ? `<div class="bb-meta-line"><strong>Address:</strong> ${escapeHtml(c.address_notes)}</div>`
+                      : ''
+                  }
+                  ${
+                    evoList.length > 0
+                      ? `<div class="bb-meta-line"><strong>Evolution:</strong> ${escapeHtml(
+                          evoList.map((e) => `Ch ${e.chapter}: ${e.note}`).join(' · ')
+                        )}</div>`
                       : ''
                   }
                 </div>
@@ -1413,6 +1515,11 @@ export async function render(container, params = {}) {
       `
         : '';
 
+    return { html: `${cardsHtml}${paginationHtml}`, count: filtered.length };
+  }
+
+  function renderCharactersTab() {
+    const { html, count } = renderCharactersListHtml();
     return `
       <div class="bb-toolbar">
         <div class="bb-toolbar-left">
@@ -1431,24 +1538,24 @@ export async function render(container, params = {}) {
                 `<option value="${g}" ${state.charGender === g ? 'selected' : ''}>${escapeHtml(g)}</option>`
             ).join('')}
           </select>
-          <span class="bb-meta-line">${escapeHtml(formatNumber(filtered.length))} shown</span>
+          <span class="bb-meta-line" id="bb-char-count">${escapeHtml(formatNumber(count))} shown</span>
         </div>
         <div class="bb-toolbar-right">
           <button type="button" class="bb-btn" id="bb-char-prop-btn">Propagate Rename Across Translations</button>
           <button type="button" class="bb-btn bb-btn-primary" id="bb-add-char-btn">+ Add Character</button>
         </div>
       </div>
-      ${cardsHtml}
-      ${paginationHtml}
+      <div id="bb-char-list-wrap">${html}</div>
     `;
   }
 
-  function renderHierarchiesTab() {
-    const ladders = state.bible.hierarchies;
+  function renderHierarchiesListHtml() {
+    const ladders = getFilteredHierarchies();
     const listHtml = ladders.length
       ? `<div class="bb-ladder-list">
           ${ladders
-            .map((ladder, idx) => {
+            .map((ladder) => {
+              const idx = state.bible.hierarchies.indexOf(ladder);
               const collapsed = state.collapsedLadders.has(ladder.name);
               const tiersRows = ladder.tiers.length
                 ? `<div class="bb-table-wrap">
@@ -1511,23 +1618,35 @@ export async function render(container, params = {}) {
             })
             .join('')}
         </div>`
-      : `<div class="bb-empty">No hierarchy ladders defined yet.</div>`;
+      : `<div class="bb-empty">${state.bible.hierarchies.length ? 'No hierarchy ladders match the current filter.' : 'No hierarchy ladders defined yet.'}</div>`;
 
+    return { html: listHtml, count: ladders.length };
+  }
+
+  function renderHierarchiesTab() {
+    const { html, count } = renderHierarchiesListHtml();
     return `
       <div class="bb-toolbar">
         <div class="bb-toolbar-left">
-          <span class="bb-meta-line">${escapeHtml(formatNumber(ladders.length))} hierarchy ladders</span>
+          <input
+            id="bb-hierarchy-search"
+            class="bb-input"
+            type="search"
+            placeholder="Filter ladders or tiers (zh / en)..."
+            value="${escapeHtml(state.hierarchySearch)}"
+            style="min-width:240px;"
+          />
+          <span class="bb-meta-line" id="bb-hierarchy-count">${escapeHtml(formatNumber(count))} hierarchy ladders</span>
         </div>
         <div class="bb-toolbar-right">
           <button type="button" class="bb-btn bb-btn-primary" id="bb-add-ladder-btn">+ Add Ladder</button>
         </div>
       </div>
-      ${listHtml}
+      <div id="bb-hierarchies-list-wrap">${html}</div>
     `;
   }
 
-  function renderLoreTab() {
-    const topics = getLoreTopics();
+  function renderLoreListHtml() {
     const filtered = getFilteredLore();
     const totalPages = Math.max(1, Math.ceil(filtered.length / GLOSSARY_PAGE_SIZE));
     if (state.lorePage > totalPages) state.lorePage = totalPages;
@@ -1622,6 +1741,12 @@ export async function render(container, params = {}) {
       `
         : '';
 
+    return { html: `${tableHtml}${paginationHtml}`, count: filtered.length };
+  }
+
+  function renderLoreTab() {
+    const topics = getLoreTopics();
+    const { html, count } = renderLoreListHtml();
     return `
       <div class="bb-toolbar">
         <div class="bb-toolbar-left">
@@ -1646,19 +1771,18 @@ export async function render(container, params = {}) {
             <input type="checkbox" id="bb-lore-warn-toggle" ${state.loreOnlyWarnings ? 'checked' : ''} />
             <span>Collisions / Warnings Only</span>
           </label>
-          <span class="bb-meta-line">${escapeHtml(formatNumber(filtered.length))} shown</span>
+          <span class="bb-meta-line" id="bb-lore-count">${escapeHtml(formatNumber(count))} shown</span>
         </div>
         <div class="bb-toolbar-right">
           <button type="button" class="bb-btn" id="bb-lore-prop-btn">Propagate Rename Across Translations</button>
           <button type="button" class="bb-btn bb-btn-primary" id="bb-add-lore-btn">+ Add Lore Term</button>
         </div>
       </div>
-      ${tableHtml}
-      ${paginationHtml}
+      <div id="bb-lore-list-wrap">${html}</div>
     `;
   }
 
-  function renderRecapsTab() {
+  function renderRecapsListHtml() {
     const filtered = getFilteredRecaps();
     const totalPages = Math.max(1, Math.ceil(filtered.length / RECAPS_PAGE_SIZE));
     if (state.recapPage > totalPages) state.recapPage = totalPages;
@@ -1716,6 +1840,11 @@ export async function render(container, params = {}) {
       `
         : '';
 
+    return { html: `${listHtml}${paginationHtml}`, count: filtered.length };
+  }
+
+  function renderRecapsTab() {
+    const { html, count } = renderRecapsListHtml();
     return `
       <div class="bb-toolbar">
         <div class="bb-toolbar-left">
@@ -1731,11 +1860,10 @@ export async function render(container, params = {}) {
             <input type="checkbox" id="bb-recap-missing-toggle" ${state.recapMissingOnly ? 'checked' : ''} />
             <span>Missing Recaps Only</span>
           </label>
-          <span class="bb-meta-line">${escapeHtml(formatNumber(filtered.length))} matching</span>
+          <span class="bb-meta-line" id="bb-recap-count">${escapeHtml(formatNumber(count))} matching</span>
         </div>
       </div>
-      ${listHtml}
-      ${paginationHtml}
+      <div id="bb-recaps-list-wrap">${html}</div>
     `;
   }
 
@@ -1774,7 +1902,8 @@ export async function render(container, params = {}) {
         source: safeStr(e?.source || e?.from || e?.from_id || '').trim(),
         target: safeStr(e?.target || e?.to || e?.to_id || '').trim(),
         relation: safeStr(e?.relation || e?.type || e?.label || 'related').trim(),
-        address_form: safeStr(e?.address_form || e?.register || e?.notes || '').trim(),
+        address_form: safeStr(e?.address_form || e?.notes || '').trim(),
+        register: safeStr(e?.register || '').trim(),
         since_chapter: e?.since_chapter ?? e?.chapter ?? null,
       }))
       .filter((e) => e.source && e.target);
@@ -2043,7 +2172,8 @@ export async function render(container, params = {}) {
                             <strong>${escapeHtml(otherName)}</strong>
                             <span class="bb-chip" style="margin-left:6px; font-size:0.72rem;">${escapeHtml(e.relation)}</span>
                           </div>
-                          ${e.address_form ? `<div class="bb-meta-line" style="margin-top:2px;">Address / Register: ${escapeHtml(e.address_form)}</div>` : ''}
+                          ${e.address_form ? `<div class="bb-meta-line" style="margin-top:2px;">Address: ${escapeHtml(e.address_form)}</div>` : ''}
+                          ${e.register ? `<div class="bb-meta-line">Register: ${escapeHtml(e.register)}</div>` : ''}
                           ${e.since_chapter ? `<div class="bb-meta-line">Since Ch. ${escapeHtml(String(e.since_chapter))}</div>` : ''}
                         </div>
                       `;
@@ -2065,20 +2195,7 @@ export async function render(container, params = {}) {
         </div>
       `;
 
-    const tq = state.timelineSearch.trim().toLowerCase();
-    const filteredTimeline = timeline.filter((t) => {
-      if (!tq) return true;
-      const evText = (t.events || [])
-        .map((ev) => (typeof ev === 'string' ? ev : `${ev?.character || ''} ${ev?.note || ev?.text || ''}`))
-        .join(' ')
-        .toLowerCase();
-      return (
-        String(t.chapter).includes(tq) ||
-        t.title.toLowerCase().includes(tq) ||
-        t.recap.toLowerCase().includes(tq) ||
-        evText.includes(tq)
-      );
-    });
+    const { html: timelineHtml, count: timelineCount } = renderTimelineListHtml(timeline);
 
     return `
       <div class="bb-form-grid">
@@ -2088,6 +2205,7 @@ export async function render(container, params = {}) {
             <span class="bb-meta-line">(${escapeHtml(formatNumber(visibleNodes.length))} shown · ${escapeHtml(formatNumber(edges.length))} relationships)</span>
           </div>
           <div class="bb-toolbar-right">
+            <button type="button" class="bb-btn bb-btn-primary bb-btn-sm" id="bb-add-rel-btn">+ Add Relationship</button>
             <button type="button" class="bb-btn bb-btn-sm" id="bb-graph-refresh-btn">Refresh Graph</button>
           </div>
         </div>
@@ -2121,55 +2239,197 @@ export async function render(container, params = {}) {
                 value="${escapeHtml(state.timelineSearch)}"
                 style="min-width:240px;"
               />
-              <span class="bb-meta-line">${escapeHtml(formatNumber(filteredTimeline.length))} chapters</span>
+              <span class="bb-meta-line" id="bb-timeline-count">${escapeHtml(formatNumber(timelineCount))} chapters</span>
             </div>
           </div>
 
-          ${
-            filteredTimeline.length === 0
-              ? `<div class="bb-empty">No timeline entries match the current filter.</div>`
-              : `
-                <div class="bb-timeline-list">
-                  ${filteredTimeline
-                    .slice(0, 120)
-                    .map(
-                      (item) => `
-                        <div class="bb-timeline-item">
-                          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-                            <div>
-                              <strong style="color:var(--accent-blue, #60a5fa);">Chapter ${escapeHtml(String(item.chapter))}</strong>
-                              ${item.title ? `<span style="margin-left:6px; font-weight:600;">${escapeHtml(item.title)}</span>` : ''}
-                            </div>
-                            <a href="#/reader/${encodeURIComponent(state.slug)}/${encodeURIComponent(String(item.chapter))}" class="bb-btn bb-btn-sm">Read Ch. ${escapeHtml(String(item.chapter))} &rarr;</a>
-                          </div>
-                          ${item.recap ? `<div class="bb-meta-line" style="color:var(--text-primary, #d5dbe7);">${escapeHtml(item.recap)}</div>` : ''}
-                          ${
-                            item.events && item.events.length > 0
-                              ? `<div class="bb-chips" style="margin-top:2px;">
-                                  ${item.events
-                                    .map((ev) => {
-                                      const txt =
-                                        typeof ev === 'string'
-                                          ? ev
-                                          : [ev?.character || ev?.entity, ev?.note || ev?.text || ev?.label]
-                                              .filter(Boolean)
-                                              .join(': ');
-                                      return `<span class="bb-chip">${escapeHtml(txt)}</span>`;
-                                    })
-                                    .join('')}
-                                </div>`
-                              : ''
-                          }
-                        </div>
-                      `
-                    )
-                    .join('')}
-                </div>
-              `
-          }
+          <div id="bb-timeline-list-wrap">${timelineHtml}</div>
         </div>
       </div>
     `;
+  }
+
+  function renderTimelineListHtml(timelineInput = null) {
+    const timeline = Array.isArray(timelineInput)
+      ? timelineInput
+      : state.graphData?.timeline || [];
+    const tq = state.timelineSearch.trim().toLowerCase();
+    const filteredTimeline = timeline.filter((t) => {
+      if (!tq) return true;
+      const evText = (t.events || [])
+        .map((ev) => (typeof ev === 'string' ? ev : `${ev?.character || ''} ${ev?.note || ev?.text || ''}`))
+        .join(' ')
+        .toLowerCase();
+      return (
+        String(t.chapter).includes(tq) ||
+        t.title.toLowerCase().includes(tq) ||
+        t.recap.toLowerCase().includes(tq) ||
+        evText.includes(tq)
+      );
+    });
+
+    const html =
+      filteredTimeline.length === 0
+        ? `<div class="bb-empty">No timeline entries match the current filter.</div>`
+        : `
+            <div class="bb-timeline-list">
+              ${filteredTimeline
+                .slice(0, 120)
+                .map(
+                  (item) => `
+                    <div class="bb-timeline-item">
+                      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <div>
+                          <strong style="color:var(--accent-blue, #60a5fa);">Chapter ${escapeHtml(String(item.chapter))}</strong>
+                          ${item.title ? `<span style="margin-left:6px; font-weight:600;">${escapeHtml(item.title)}</span>` : ''}
+                        </div>
+                        <a href="#/reader/${encodeURIComponent(state.slug)}/${encodeURIComponent(String(item.chapter))}" class="bb-btn bb-btn-sm">Read Ch. ${escapeHtml(String(item.chapter))} &rarr;</a>
+                      </div>
+                      ${item.recap ? `<div class="bb-meta-line" style="color:var(--text-primary, #d5dbe7);">${escapeHtml(item.recap)}</div>` : ''}
+                      ${
+                        item.events && item.events.length > 0
+                          ? `<div class="bb-chips" style="margin-top:2px;">
+                              ${item.events
+                                .map((ev) => {
+                                  const txt =
+                                    typeof ev === 'string'
+                                      ? ev
+                                      : [ev?.character || ev?.entity, ev?.note || ev?.text || ev?.label]
+                                          .filter(Boolean)
+                                          .join(': ');
+                                  return `<span class="bb-chip">${escapeHtml(txt)}</span>`;
+                                })
+                                .join('')}
+                            </div>`
+                          : ''
+                      }
+                    </div>
+                  `
+                )
+                .join('')}
+            </div>
+          `;
+    return { html, count: filteredTimeline.length };
+  }
+
+  function updateTimelineList() {
+    const wrap = container.querySelector('#bb-timeline-list-wrap');
+    const countEl = container.querySelector('#bb-timeline-count');
+    if (!wrap) return;
+    const { html, count } = renderTimelineListHtml();
+    wrap.innerHTML = html;
+    if (countEl) countEl.textContent = `${formatNumber(count)} chapters`;
+  }
+
+  function openRelationshipModal(prefillSource = '') {
+    if (!state.slug || !state.bible) return;
+    const charNames = Array.from(
+      new Set(
+        (state.bible.characters || [])
+          .flatMap((c) => [safeStr(c.en).trim(), safeStr(c.zh).trim()])
+          .filter(Boolean)
+      )
+    );
+
+    const html = `
+      <form id="bb-rel-form" class="bb-form-grid">
+        <datalist id="bb-rel-char-list">
+          ${charNames.map((n) => `<option value="${escapeHtml(n)}"></option>`).join('')}
+        </datalist>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div class="bb-field">
+            <label class="bb-label" for="bb-m-rel-source">Source Character (Speaker) *</label>
+            <input id="bb-m-rel-source" class="bb-input bb-input-full" list="bb-rel-char-list" required value="${escapeHtml(prefillSource)}" placeholder="e.g. Lin Xiao" />
+          </div>
+          <div class="bb-field">
+            <label class="bb-label" for="bb-m-rel-target">Target Character (Addressee) *</label>
+            <input id="bb-m-rel-target" class="bb-input bb-input-full" list="bb-rel-char-list" required placeholder="e.g. Elder Shen" />
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 120px;gap:10px;">
+          <div class="bb-field">
+            <label class="bb-label" for="bb-m-rel-relation">Relationship *</label>
+            <input id="bb-m-rel-relation" class="bb-input bb-input-full" required placeholder="e.g. disciple -> master, rival, sworn sister" />
+          </div>
+          <div class="bb-field">
+            <label class="bb-label" for="bb-m-rel-chapter">Chapter</label>
+            <input id="bb-m-rel-chapter" class="bb-input bb-input-full" type="number" min="1" step="1" value="1" />
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div class="bb-field">
+            <label class="bb-label" for="bb-m-rel-address">Address Form (how source calls target)</label>
+            <input id="bb-m-rel-address" class="bb-input bb-input-full" placeholder="e.g. Senior Brother, Master Shen" />
+          </div>
+          <div class="bb-field">
+            <label class="bb-label" for="bb-m-rel-register">Speech Register</label>
+            <input id="bb-m-rel-register" class="bb-input bb-input-full" placeholder="e.g. formal deferential, casual blunt" />
+          </div>
+        </div>
+        <div class="bb-modal-actions">
+          <button type="button" class="bb-btn" data-bb-modal-cancel>Cancel</button>
+          <button type="submit" class="bb-btn bb-btn-primary" id="bb-m-rel-save">Save Relationship</button>
+        </div>
+      </form>
+    `;
+
+    closeFallbackModal = openStudioModal(
+      'Add Character Relationship',
+      html,
+      (anchor, close) => {
+        anchor.querySelector('[data-bb-modal-cancel]')?.addEventListener('click', close);
+        const form = anchor.querySelector('#bb-rel-form');
+        const saveBtn = anchor.querySelector('#bb-m-rel-save');
+
+        form?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const source = safeStr(anchor.querySelector('#bb-m-rel-source')?.value).trim();
+          const target = safeStr(anchor.querySelector('#bb-m-rel-target')?.value).trim();
+          const relation = safeStr(anchor.querySelector('#bb-m-rel-relation')?.value).trim();
+          const address_form = safeStr(anchor.querySelector('#bb-m-rel-address')?.value).trim();
+          const register = safeStr(anchor.querySelector('#bb-m-rel-register')?.value).trim();
+          const chapter = Math.max(1, Math.floor(Number(anchor.querySelector('#bb-m-rel-chapter')?.value) || 1));
+
+          if (!source || !target || !relation) {
+            showToast('Source, Target, and Relationship are required.', 'error');
+            return;
+          }
+          if (source.toLowerCase() === target.toLowerCase()) {
+            showToast('Source and Target characters must be different.', 'warning');
+            return;
+          }
+
+          if (saveBtn) saveBtn.disabled = true;
+          try {
+            const newRel = { source, target, relation, address_form, register, chapter };
+            const existingRels = Array.isArray(state.bible.relationships) ? [...state.bible.relationships] : [];
+            const dupIdx = existingRels.findIndex(
+              (r) =>
+                safeStr(r.source).toLowerCase() === source.toLowerCase() &&
+                safeStr(r.target).toLowerCase() === target.toLowerCase() &&
+                Number(r.chapter || 1) === chapter
+            );
+            if (dupIdx >= 0) {
+              existingRels[dupIdx] = newRel;
+            } else {
+              existingRels.push(newRel);
+            }
+            const updatedBible = {
+              ...state.bible,
+              relationships: existingRels,
+            };
+            await apiPut(`/api/books/${encodeURIComponent(state.slug)}/bible`, updatedBible);
+            state.bible.relationships = existingRels;
+            showToast(`Saved relationship: ${source} → ${target} (${relation}).`, 'success');
+            close();
+            await loadGraphData(true);
+          } catch (err) {
+            showToast(err?.message || 'Failed to save relationship.', 'error');
+            if (saveBtn) saveBtn.disabled = false;
+          }
+        });
+      }
+    );
   }
 
   function renderPronunciationAndSeriesTab() {
@@ -2665,10 +2925,30 @@ export async function render(container, params = {}) {
             existingChar?.role || ''
           )}" />
         </div>
+        <div style="display:grid;grid-template-columns:160px 1fr;gap:10px;">
+          <div class="bb-field">
+            <label class="bb-label" for="bb-m-char-first-ch">First Appearance Ch.</label>
+            <input id="bb-m-char-first-ch" class="bb-input bb-input-full" type="number" min="1" step="1" value="${escapeHtml(
+              String(existingChar?.first_appearance_chapter || 1)
+            )}" />
+          </div>
+          <div class="bb-field">
+            <label class="bb-label" for="bb-m-char-pron">Pronunciation Hint</label>
+            <input id="bb-m-char-pron" class="bb-input bb-input-full" type="text" placeholder="e.g. Lin Sh-yow" value="${escapeHtml(
+              existingChar?.pronunciation || ''
+            )}" />
+          </div>
+        </div>
         <div class="bb-field">
           <label class="bb-label" for="bb-m-char-address">Address Notes</label>
           <textarea id="bb-m-char-address" class="bb-textarea" rows="3">${escapeHtml(
             existingChar?.address_notes || ''
+          )}</textarea>
+        </div>
+        <div class="bb-field">
+          <label class="bb-label" for="bb-m-char-evolution">Evolution Notes (one per line, e.g. Ch 5: Breakthrough to Foundation)</label>
+          <textarea id="bb-m-char-evolution" class="bb-textarea" rows="3" placeholder="Ch 5: Breakthrough to Foundation&#10;Ch 24: Joined Azure Spire">${escapeHtml(
+            formatEvolutionNotesText(existingChar?.evolution_notes)
           )}</textarea>
         </div>
         <div class="bb-field">
@@ -2753,6 +3033,12 @@ export async function render(container, params = {}) {
             showToast('Both Chinese (zh) and English (en) names are required.', 'error');
             return;
           }
+          const firstCh = Math.max(
+            1,
+            Math.floor(Number(anchor.querySelector('#bb-m-char-first-ch')?.value) || 1)
+          );
+          const pronunciation = safeStr(anchor.querySelector('#bb-m-char-pron')?.value).trim();
+          const evolutionRaw = safeStr(anchor.querySelector('#bb-m-char-evolution')?.value);
           const payload = {
             zh,
             en,
@@ -2762,6 +3048,9 @@ export async function render(container, params = {}) {
             role: safeStr(anchor.querySelector('#bb-m-char-role')?.value).trim(),
             address_notes: safeStr(anchor.querySelector('#bb-m-char-address')?.value).trim(),
             strict: Boolean(anchor.querySelector('#bb-m-char-strict')?.checked),
+            first_appearance_chapter: firstCh,
+            pronunciation,
+            evolution_notes: parseEvolutionNotesText(evolutionRaw, firstCh),
           };
           if (isEdit) payload.original_zh = originalZh;
 
@@ -2844,6 +3133,8 @@ export async function render(container, params = {}) {
             if (!tiers[idx]) return;
             tiers[idx].zh = safeStr(row.querySelector('[data-bb-tier-zh]')?.value);
             tiers[idx].en = safeStr(row.querySelector('[data-bb-tier-en]')?.value);
+            const strictChk = row.querySelector('[data-bb-tier-strict]');
+            if (strictChk) tiers[idx].strict = Boolean(strictChk.checked);
           });
         };
 
@@ -2857,6 +3148,10 @@ export async function render(container, params = {}) {
                     <span class="bb-meta-line" style="text-align:center;font-weight:700;">#${idx + 1}</span>
                     <input class="bb-input" data-bb-tier-zh placeholder="Chinese (zh)" value="${escapeHtml(t.zh)}" />
                     <input class="bb-input" data-bb-tier-en placeholder="English (en)" value="${escapeHtml(t.en)}" />
+                    <label class="bb-btn bb-btn-sm" style="gap:4px;cursor:pointer;" title="Strict QA lock (uncheck for Reference-only)">
+                      <input type="checkbox" data-bb-tier-strict ${t.strict !== false ? 'checked' : ''} />
+                      <span>Strict</span>
+                    </label>
                     <div class="bb-controls">
                       <button type="button" class="bb-btn bb-btn-sm" data-bb-tier-up="${idx}" ${
                         idx === 0 ? 'disabled' : ''
@@ -2905,7 +3200,7 @@ export async function render(container, params = {}) {
         renderTiers();
         anchor.querySelector('#bb-m-tier-add')?.addEventListener('click', () => {
           syncInputsToState();
-          tiers.push({ order: tiers.length + 1, zh: '', en: '' });
+          tiers.push({ order: tiers.length + 1, zh: '', en: '', strict: true });
           renderTiers();
         });
         anchor.querySelector('[data-bb-modal-cancel]')?.addEventListener('click', close);
@@ -3191,15 +3486,75 @@ export async function render(container, params = {}) {
 
     // Tab 2: Characters
     if (state.activeTab === 'characters') {
+      const bindCharListEvents = () => {
+        const listRoot = container.querySelector('#bb-char-list-wrap');
+        if (!listRoot) return;
+        listRoot.querySelectorAll('[data-bb-prop-char]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const idx = Number(btn.getAttribute('data-bb-prop-char'));
+            const char = state.bible.characters[idx];
+            if (!char) return;
+            const recent = state.lastRenames.get(char.zh);
+            if (recent) {
+              openPropagateRenameModal(recent.oldEn, recent.newEn);
+            } else {
+              openPropagateRenameModal(char.en, '');
+            }
+          });
+        });
+        listRoot.querySelectorAll('[data-bb-edit-char]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const idx = Number(btn.getAttribute('data-bb-edit-char'));
+            const char = state.bible.characters[idx];
+            if (char) openCharacterModal(char);
+          });
+        });
+        listRoot.querySelectorAll('[data-bb-del-char]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const idx = Number(btn.getAttribute('data-bb-del-char'));
+            const char = state.bible.characters[idx];
+            if (!char) return;
+            openConfirmModal(
+              'Delete Character',
+              `Delete character "${char.zh}" (${char.en}) from the Story Bible?`,
+              'Delete',
+              async () => {
+                await apiDelete(
+                  `/api/books/${encodeURIComponent(state.slug)}/bible/characters/${encodeURIComponent(char.zh)}`
+                );
+                showToast(`Deleted character ${char.zh}.`, 'success');
+                await loadBible(state.slug);
+              }
+            );
+          });
+        });
+        listRoot.querySelectorAll('[data-bb-char-page]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.charPage = Math.max(1, Number(btn.getAttribute('data-bb-char-page')));
+            updateCharList();
+          });
+        });
+      };
+
+      const updateCharList = () => {
+        const listRoot = container.querySelector('#bb-char-list-wrap');
+        const countEl = container.querySelector('#bb-char-count');
+        if (!listRoot) return;
+        const { html, count } = renderCharactersListHtml();
+        listRoot.innerHTML = html;
+        if (countEl) countEl.textContent = `${formatNumber(count)} shown`;
+        bindCharListEvents();
+      };
+
       container.querySelector('#bb-char-search')?.addEventListener('input', (e) => {
         state.charSearch = e.target.value;
         state.charPage = 1;
-        paint();
+        updateCharList();
       });
       container.querySelector('#bb-char-gender')?.addEventListener('change', (e) => {
         state.charGender = e.target.value;
         state.charPage = 1;
-        paint();
+        updateCharList();
       });
       container.querySelector('#bb-add-char-btn')?.addEventListener('click', () => {
         openCharacterModal(null);
@@ -3208,120 +3563,156 @@ export async function render(container, params = {}) {
         const last = state.lastRename;
         openPropagateRenameModal(last?.oldEn || '', last?.newEn || '');
       });
-      container.querySelectorAll('[data-bb-prop-char]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const idx = Number(btn.getAttribute('data-bb-prop-char'));
-          const char = state.bible.characters[idx];
-          if (!char) return;
-          const recent = state.lastRenames.get(char.zh);
-          if (recent) {
-            openPropagateRenameModal(recent.oldEn, recent.newEn);
-          } else {
-            openPropagateRenameModal(char.en, '');
-          }
-        });
-      });
-      container.querySelectorAll('[data-bb-edit-char]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const idx = Number(btn.getAttribute('data-bb-edit-char'));
-          const char = state.bible.characters[idx];
-          if (char) openCharacterModal(char);
-        });
-      });
-      container.querySelectorAll('[data-bb-del-char]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const idx = Number(btn.getAttribute('data-bb-del-char'));
-          const char = state.bible.characters[idx];
-          if (!char) return;
-          openConfirmModal(
-            'Delete Character',
-            `Delete character "${char.zh}" (${char.en}) from the Story Bible?`,
-            'Delete',
-            async () => {
-              await apiDelete(
-                `/api/books/${encodeURIComponent(state.slug)}/bible/characters/${encodeURIComponent(char.zh)}`
-              );
-              showToast(`Deleted character ${char.zh}.`, 'success');
-              await loadBible(state.slug);
-            }
-          );
-        });
-      });
-      container.querySelectorAll('[data-bb-char-page]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          state.charPage = Math.max(1, Number(btn.getAttribute('data-bb-char-page')));
-          paint();
-        });
-      });
+      bindCharListEvents();
     }
 
     // Tab 3: Hierarchies
     if (state.activeTab === 'hierarchies') {
+      const bindHierarchyListEvents = () => {
+        const listRoot = container.querySelector('#bb-hierarchies-list-wrap');
+        if (!listRoot) return;
+        listRoot.querySelectorAll('[data-bb-toggle-ladder]').forEach((head) => {
+          head.addEventListener('click', (e) => {
+            if (e.target.closest('button')) return;
+            const idx = Number(head.getAttribute('data-bb-toggle-ladder'));
+            const ladder = state.bible.hierarchies[idx];
+            if (!ladder) return;
+            if (state.collapsedLadders.has(ladder.name)) {
+              state.collapsedLadders.delete(ladder.name);
+            } else {
+              state.collapsedLadders.add(ladder.name);
+            }
+            updateHierarchyList();
+          });
+        });
+        listRoot.querySelectorAll('[data-bb-edit-ladder]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const idx = Number(btn.getAttribute('data-bb-edit-ladder'));
+            const ladder = state.bible.hierarchies[idx];
+            if (ladder) openLadderModal(ladder);
+          });
+        });
+        listRoot.querySelectorAll('[data-bb-del-ladder]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const idx = Number(btn.getAttribute('data-bb-del-ladder'));
+            const ladder = state.bible.hierarchies[idx];
+            if (!ladder) return;
+            openConfirmModal(
+              'Delete Hierarchy Ladder',
+              `Delete hierarchy ladder "${ladder.name}" (${ladder.tiers.length} tiers)?`,
+              'Delete',
+              async () => {
+                await apiDelete(
+                  `/api/books/${encodeURIComponent(state.slug)}/bible/hierarchies/${encodeURIComponent(
+                    ladder.name
+                  )}`
+                );
+                showToast(`Deleted ladder "${ladder.name}".`, 'success');
+                await loadBible(state.slug);
+              }
+            );
+          });
+        });
+      };
+
+      const updateHierarchyList = () => {
+        const listRoot = container.querySelector('#bb-hierarchies-list-wrap');
+        const countEl = container.querySelector('#bb-hierarchy-count');
+        if (!listRoot) return;
+        const { html, count } = renderHierarchiesListHtml();
+        listRoot.innerHTML = html;
+        if (countEl) countEl.textContent = `${formatNumber(count)} hierarchy ladders`;
+        bindHierarchyListEvents();
+      };
+
+      container.querySelector('#bb-hierarchy-search')?.addEventListener('input', (e) => {
+        state.hierarchySearch = e.target.value;
+        updateHierarchyList();
+      });
       container.querySelector('#bb-add-ladder-btn')?.addEventListener('click', () => {
         openLadderModal(null);
       });
-      container.querySelectorAll('[data-bb-toggle-ladder]').forEach((head) => {
-        head.addEventListener('click', (e) => {
-          if (e.target.closest('button')) return;
-          const idx = Number(head.getAttribute('data-bb-toggle-ladder'));
-          const ladder = state.bible.hierarchies[idx];
-          if (!ladder) return;
-          if (state.collapsedLadders.has(ladder.name)) {
-            state.collapsedLadders.delete(ladder.name);
-          } else {
-            state.collapsedLadders.add(ladder.name);
-          }
-          paint();
-        });
-      });
-      container.querySelectorAll('[data-bb-edit-ladder]').forEach((btn) => {
-        btn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          const idx = Number(btn.getAttribute('data-bb-edit-ladder'));
-          const ladder = state.bible.hierarchies[idx];
-          if (ladder) openLadderModal(ladder);
-        });
-      });
-      container.querySelectorAll('[data-bb-del-ladder]').forEach((btn) => {
-        btn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          const idx = Number(btn.getAttribute('data-bb-del-ladder'));
-          const ladder = state.bible.hierarchies[idx];
-          if (!ladder) return;
-          openConfirmModal(
-            'Delete Hierarchy Ladder',
-            `Delete hierarchy ladder "${ladder.name}" (${ladder.tiers.length} tiers)?`,
-            'Delete',
-            async () => {
-              await apiDelete(
-                `/api/books/${encodeURIComponent(state.slug)}/bible/hierarchies/${encodeURIComponent(
-                  ladder.name
-                )}`
-              );
-              showToast(`Deleted ladder "${ladder.name}".`, 'success');
-              await loadBible(state.slug);
-            }
-          );
-        });
-      });
+      bindHierarchyListEvents();
     }
 
     // Tab 4: Lore Glossary
     if (state.activeTab === 'lore') {
+      const bindLoreListEvents = () => {
+        const listRoot = container.querySelector('#bb-lore-list-wrap');
+        if (!listRoot) return;
+        listRoot.querySelectorAll('[data-bb-prop-lore]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const idx = Number(btn.getAttribute('data-bb-prop-lore'));
+            const entry = state.bible.lore_entries[idx];
+            if (!entry) return;
+            const recent = state.lastRenames.get(entry.zh);
+            if (recent) {
+              openPropagateRenameModal(recent.oldEn, recent.newEn);
+            } else {
+              openPropagateRenameModal(entry.en, '');
+            }
+          });
+        });
+        listRoot.querySelectorAll('[data-bb-edit-lore]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const idx = Number(btn.getAttribute('data-bb-edit-lore'));
+            const entry = state.bible.lore_entries[idx];
+            if (entry) openLoreModal(entry);
+          });
+        });
+        listRoot.querySelectorAll('[data-bb-del-lore]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const idx = Number(btn.getAttribute('data-bb-del-lore'));
+            const entry = state.bible.lore_entries[idx];
+            if (!entry) return;
+            openConfirmModal(
+              'Delete Lore Term',
+              `Delete lore term "${entry.zh}" (${entry.en})?`,
+              'Delete',
+              async () => {
+                await apiDelete(
+                  `/api/books/${encodeURIComponent(state.slug)}/bible/lore/${encodeURIComponent(entry.zh)}`
+                );
+                showToast(`Deleted lore term ${entry.zh}.`, 'success');
+                await loadBible(state.slug);
+              }
+            );
+          });
+        });
+        listRoot.querySelectorAll('[data-bb-lore-page]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.lorePage = Math.max(1, Number(btn.getAttribute('data-bb-lore-page')));
+            updateLoreList();
+          });
+        });
+      };
+
+      const updateLoreList = () => {
+        const listRoot = container.querySelector('#bb-lore-list-wrap');
+        const countEl = container.querySelector('#bb-lore-count');
+        if (!listRoot) return;
+        const { html, count } = renderLoreListHtml();
+        listRoot.innerHTML = html;
+        if (countEl) countEl.textContent = `${formatNumber(count)} shown`;
+        bindLoreListEvents();
+      };
+
       container.querySelector('#bb-lore-search')?.addEventListener('input', (e) => {
         state.loreSearch = e.target.value;
         state.lorePage = 1;
-        paint();
+        updateLoreList();
       });
       container.querySelector('#bb-lore-topic')?.addEventListener('change', (e) => {
         state.loreTopic = e.target.value;
         state.lorePage = 1;
-        paint();
+        updateLoreList();
       });
       container.querySelector('#bb-lore-warn-toggle')?.addEventListener('change', (e) => {
         state.loreOnlyWarnings = Boolean(e.target.checked);
         state.lorePage = 1;
-        paint();
+        updateLoreList();
       });
       container.querySelector('#bb-add-lore-btn')?.addEventListener('click', () => {
         openLoreModal(null);
@@ -3330,123 +3721,99 @@ export async function render(container, params = {}) {
         const last = state.lastRename;
         openPropagateRenameModal(last?.oldEn || '', last?.newEn || '');
       });
-      container.querySelectorAll('[data-bb-prop-lore]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const idx = Number(btn.getAttribute('data-bb-prop-lore'));
-          const entry = state.bible.lore_entries[idx];
-          if (!entry) return;
-          const recent = state.lastRenames.get(entry.zh);
-          if (recent) {
-            openPropagateRenameModal(recent.oldEn, recent.newEn);
-          } else {
-            openPropagateRenameModal(entry.en, '');
-          }
-        });
-      });
-      container.querySelectorAll('[data-bb-edit-lore]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const idx = Number(btn.getAttribute('data-bb-edit-lore'));
-          const entry = state.bible.lore_entries[idx];
-          if (entry) openLoreModal(entry);
-        });
-      });
-      container.querySelectorAll('[data-bb-del-lore]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const idx = Number(btn.getAttribute('data-bb-del-lore'));
-          const entry = state.bible.lore_entries[idx];
-          if (!entry) return;
-          openConfirmModal(
-            'Delete Lore Term',
-            `Delete lore term "${entry.zh}" (${entry.en})?`,
-            'Delete',
-            async () => {
-              await apiDelete(
-                `/api/books/${encodeURIComponent(state.slug)}/bible/lore/${encodeURIComponent(entry.zh)}`
-              );
-              showToast(`Deleted lore term ${entry.zh}.`, 'success');
-              await loadBible(state.slug);
-            }
-          );
-        });
-      });
-      container.querySelectorAll('[data-bb-lore-page]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          state.lorePage = Math.max(1, Number(btn.getAttribute('data-bb-lore-page')));
-          paint();
-        });
-      });
+      bindLoreListEvents();
     }
 
     // Tab 5: Chapter Recaps
     if (state.activeTab === 'recaps') {
+      const bindRecapListEvents = () => {
+        const listRoot = container.querySelector('#bb-recaps-list-wrap');
+        if (!listRoot) return;
+        listRoot.querySelectorAll('[data-bb-recap-input]').forEach((ta) => {
+          ta.addEventListener('input', () => {
+            const idx = Number(ta.getAttribute('data-bb-recap-input'));
+            const orig = state.bible.chapter_recaps.find((r) => r.index === idx);
+            if (!orig) return;
+            if (ta.value === orig.recap) {
+              state.recapDrafts.delete(idx);
+            } else {
+              state.recapDrafts.set(idx, ta.value);
+            }
+            const row = ta.closest('[data-bb-recap-row]');
+            const saveBtn = row?.querySelector('[data-bb-recap-save]');
+            const dirty = ta.value !== orig.recap;
+            row?.classList.toggle('bb-dirty', dirty);
+            saveBtn?.classList.toggle('bb-btn-primary', dirty);
+          });
+        });
+        listRoot.querySelectorAll('[data-bb-recap-save]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const idx = Number(btn.getAttribute('data-bb-recap-save'));
+            const orig = state.bible.chapter_recaps.find((r) => r.index === idx);
+            if (!orig) return;
+            const ta = listRoot.querySelector(`[data-bb-recap-input="${idx}"]`);
+            const newRecap = safeStr(ta ? ta.value : state.recapDrafts.get(idx) ?? orig.recap);
+
+            state.recapSaving.add(idx);
+            btn.disabled = true;
+            btn.textContent = 'Saving...';
+            try {
+              await apiPut(
+                `/api/books/${encodeURIComponent(state.slug)}/bible/recaps/${encodeURIComponent(idx)}`,
+                { index: idx, recap: newRecap }
+              );
+              orig.recap = newRecap;
+              state.recapDrafts.delete(idx);
+              if (state.health && typeof state.health.covered_recaps === 'number') {
+                delete state.health.covered_recaps;
+              }
+              refreshClientQA();
+              showToast(`Saved recap for Chapter ${idx}.`, 'success');
+            } catch (err) {
+              showToast(err?.message || `Failed to save Chapter ${idx} recap`, 'error');
+            } finally {
+              state.recapSaving.delete(idx);
+              if (!isDestroyed) paint();
+            }
+          });
+        });
+        listRoot.querySelectorAll('[data-bb-recap-page]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.recapPage = Math.max(1, Number(btn.getAttribute('data-bb-recap-page')));
+            updateRecapList();
+          });
+        });
+      };
+
+      const updateRecapList = () => {
+        const listRoot = container.querySelector('#bb-recaps-list-wrap');
+        const countEl = container.querySelector('#bb-recap-count');
+        if (!listRoot) return;
+        const { html, count } = renderRecapsListHtml();
+        listRoot.innerHTML = html;
+        if (countEl) countEl.textContent = `${formatNumber(count)} matching`;
+        bindRecapListEvents();
+      };
+
       container.querySelector('#bb-recap-search')?.addEventListener('input', (e) => {
         state.recapSearch = e.target.value;
         state.recapPage = 1;
-        paint();
+        updateRecapList();
       });
       container.querySelector('#bb-recap-missing-toggle')?.addEventListener('change', (e) => {
         state.recapMissingOnly = Boolean(e.target.checked);
         state.recapPage = 1;
-        paint();
+        updateRecapList();
       });
-      container.querySelectorAll('[data-bb-recap-input]').forEach((ta) => {
-        ta.addEventListener('input', () => {
-          const idx = Number(ta.getAttribute('data-bb-recap-input'));
-          const orig = state.bible.chapter_recaps.find((r) => r.index === idx);
-          if (!orig) return;
-          if (ta.value === orig.recap) {
-            state.recapDrafts.delete(idx);
-          } else {
-            state.recapDrafts.set(idx, ta.value);
-          }
-          const row = ta.closest('[data-bb-recap-row]');
-          const saveBtn = row?.querySelector('[data-bb-recap-save]');
-          const dirty = ta.value !== orig.recap;
-          row?.classList.toggle('bb-dirty', dirty);
-          saveBtn?.classList.toggle('bb-btn-primary', dirty);
-        });
-      });
-      container.querySelectorAll('[data-bb-recap-save]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const idx = Number(btn.getAttribute('data-bb-recap-save'));
-          const orig = state.bible.chapter_recaps.find((r) => r.index === idx);
-          if (!orig) return;
-          const ta = container.querySelector(`[data-bb-recap-input="${idx}"]`);
-          const newRecap = safeStr(ta ? ta.value : state.recapDrafts.get(idx) ?? orig.recap);
-
-          state.recapSaving.add(idx);
-          btn.disabled = true;
-          btn.textContent = 'Saving...';
-          try {
-            await apiPut(
-              `/api/books/${encodeURIComponent(state.slug)}/bible/recaps/${encodeURIComponent(idx)}`,
-              { index: idx, recap: newRecap }
-            );
-            orig.recap = newRecap;
-            state.recapDrafts.delete(idx);
-            if (state.health && typeof state.health.covered_recaps === 'number') {
-              delete state.health.covered_recaps;
-            }
-            refreshClientQA();
-            showToast(`Saved recap for Chapter ${idx}.`, 'success');
-          } catch (err) {
-            showToast(err?.message || `Failed to save Chapter ${idx} recap`, 'error');
-          } finally {
-            state.recapSaving.delete(idx);
-            if (!isDestroyed) paint();
-          }
-        });
-      });
-      container.querySelectorAll('[data-bb-recap-page]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          state.recapPage = Math.max(1, Number(btn.getAttribute('data-bb-recap-page')));
-          paint();
-        });
-      });
+      bindRecapListEvents();
     }
 
     // Tab 6: Relationship Graph & Timeline
     if (state.activeTab === 'graph') {
+      container.querySelector('#bb-add-rel-btn')?.addEventListener('click', () => {
+        const selNode = (state.graphData?.nodes || []).find((n) => n.id === state.selectedGraphNodeId);
+        openRelationshipModal(selNode?.label || '');
+      });
       container.querySelector('#bb-graph-refresh-btn')?.addEventListener('click', () => {
         loadGraphData(true);
       });
@@ -3470,7 +3837,7 @@ export async function render(container, params = {}) {
       });
       container.querySelector('#bb-timeline-search')?.addEventListener('input', (e) => {
         state.timelineSearch = e.target.value;
-        paint();
+        updateTimelineList();
       });
     }
 

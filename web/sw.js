@@ -11,8 +11,8 @@
  */
 
 const CACHE_PREFIX = "lorelock-shell-";
-const CACHE_VERSION = `${CACHE_PREFIX}v1.5.0`;
-const API_CACHE_VERSION = "lorelock-api-v1.5.0";
+const CACHE_VERSION = `${CACHE_PREFIX}v1.6.0`;
+const API_CACHE_VERSION = "lorelock-api-v1.6.0";
 
 const APP_SHELL_URLS = [
   "/",

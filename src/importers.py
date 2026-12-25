@@ -36,7 +36,9 @@ from server.store import (  # noqa: E402
 )
 
 MAX_EXTRACTED_BYTES = 200 * 1024 * 1024  # 200 MiB zip-bomb guard
+MAX_ILLUSTRATION_BYTES = 15 * 1024 * 1024  # 15 MiB per extracted illustration
 _HTML_EXTENSIONS = (".xhtml", ".html", ".htm")
+_ILLUSTRATION_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _IMAGE_MIME_TYPES: dict[str, str] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -715,15 +717,32 @@ def _parse_epub_opf_info(
     return (spine_paths or nav_fallback_paths), image_mimes, cover_paths
 
 
+def _lookup_zip_member_info(
+    lookup: dict[str, zipfile.ZipInfo],
+    norm_path: str,
+) -> zipfile.ZipInfo | None:
+    """Locate ZipInfo by exact or case-insensitive normalized archive path."""
+    info = lookup.get(norm_path)
+    if info is not None:
+        return info
+    target_lower = norm_path.lower()
+    for key, candidate in lookup.items():
+        if key.lower() == target_lower:
+            return candidate
+    return None
+
+
 def extract_epub_illustrations(
     epub_bytes: bytes,
     out_dir: Path,
     *,
     write_empty_manifest: bool = True,
+    max_image_bytes: int = MAX_ILLUSTRATION_BYTES,
 ) -> list[dict[str, Any]]:
-    """Extract non-cover chapter illustrations referenced in EPUB spine HTML files."""
+    """Extract non-cover chapter illustrations (`<img>` and SVG `<image>`) from EPUB spine HTML files."""
     zf, lookup = _open_zip_validated(epub_bytes, "EPUB")
     out_path = Path(out_dir).resolve()
+    size_limit = max(1, int(max_image_bytes))
     results: list[dict[str, Any]] = []
 
     with zf:
@@ -747,8 +766,24 @@ def extract_epub_illustrations(
             html_dir = posixpath.dirname(html_path)
             soup = BeautifulSoup(_decode_bytes_smart(html_bytes), "html.parser")
 
-            for img_tag in soup.find_all("img"):
-                raw_src = str(img_tag.get("src") or "").strip()
+            for img_tag in soup.find_all(["img", "image"]):
+                tag_name = (img_tag.name or "").lower()
+                if tag_name == "img":
+                    raw_src = str(img_tag.get("src") or "").strip()
+                else:
+                    raw_src = str(
+                        img_tag.get("href")
+                        or img_tag.get("xlink:href")
+                        or next(
+                            (
+                                v
+                                for k, v in img_tag.attrs.items()
+                                if isinstance(k, str) and k.lower().endswith(":href") and v
+                            ),
+                            "",
+                        )
+                        or ""
+                    ).strip()
                 if not raw_src:
                     continue
                 lower_src = raw_src.lower()
@@ -771,18 +806,27 @@ def extract_epub_illustrations(
                     continue
 
                 ext = posixpath.splitext(resolved_img)[1].lower()
-                mime_type = image_mimes.get(resolved_img) or _IMAGE_MIME_TYPES.get(ext, "")
+                if ext not in _ILLUSTRATION_IMAGE_EXTENSIONS:
+                    continue
+                mime_type = _IMAGE_MIME_TYPES.get(ext, "") or image_mimes.get(resolved_img, "")
                 if not mime_type:
                     continue
 
+                member_info = _lookup_zip_member_info(lookup, resolved_img)
+                if member_info is None:
+                    continue
+                if int(member_info.file_size) > size_limit:
+                    continue
+
                 img_bytes = read_zip_member_bytes(zf, lookup, resolved_img)
-                if not img_bytes:
+                if not img_bytes or len(img_bytes) > size_limit:
                     continue
 
                 if resolved_img in written_by_src:
                     saved_name = written_by_src[resolved_img]
                 else:
-                    base_name = Path(posixpath.basename(resolved_img)).name or f"ch{chapter_idx}_img{ext}"
+                    raw_base = Path(posixpath.basename(resolved_img)).name
+                    base_name = raw_base if raw_base and raw_base not in (".", "..") else f"ch{chapter_idx}_img{ext}"
                     candidate_name = base_name
                     counter = 2
                     while candidate_name in used_filenames:
@@ -797,11 +841,17 @@ def extract_epub_illustrations(
                     written_by_src[resolved_img] = candidate_name
                     saved_name = candidate_name
 
+                alt_text = str(
+                    img_tag.get("alt")
+                    or img_tag.get("aria-label")
+                    or img_tag.get("title")
+                    or ""
+                ).strip()
                 results.append(
                     {
                         "chapter_index": chapter_idx,
                         "filename": saved_name,
-                        "alt": str(img_tag.get("alt") or "").strip(),
+                        "alt": alt_text,
                         "mime_type": mime_type,
                     }
                 )

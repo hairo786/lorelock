@@ -1,7 +1,7 @@
 ; Inno Setup script for LoreLock Studio (per-user install, preserves %LOCALAPPDATA%\LoreLock data on upgrades)
 #define MyAppName "LoreLock Studio"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.0"
+  #define MyAppVersion "1.6.0"
 #endif
 #define MyAppPublisher "LoreLock Studio"
 #define MyAppURL "https://github.com/hairo786/lorelock"

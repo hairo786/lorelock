@@ -180,8 +180,10 @@ class TestV13LicenseAndPackaging(unittest.TestCase):
         ):
             self.assertIn(f"User-agent: {agent}\nDisallow: /", robots)
 
+        import _version
+
         pyproj = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.5.0"', pyproj)
+        self.assertIn(f'version = "{_version.__version__}"', pyproj)
         self.assertIn('license = {file = "LICENSE"}', pyproj)
 
         spec = (REPO_ROOT / "lorelock.spec").read_text(encoding="utf-8")

@@ -241,6 +241,13 @@ VOICE_POOLS: dict[str, dict[str, Any]] = {
             "clear, calm storyteller voice",
         ],
     },
+    "chatterbox": {
+        "narrator": "narrator",
+        "system": "system",
+        "male": ["male_lead", "elder", "narrator"],
+        "female": ["female_lead", "narrator"],
+        "neutral": ["narrator", "system"],
+    },
     "sapi": {
         "narrator": "default",
         "system": "default",

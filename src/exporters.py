@@ -24,6 +24,10 @@ try:
     import app_paths
 except ImportError:
     from src import app_paths
+try:
+    from bilingual_epub import align_paragraphs
+except ImportError:
+    from src.bilingual_epub import align_paragraphs
 import cover_generator
 import lang_profiles
 import qa_utils
@@ -897,14 +901,22 @@ def export_bilingual_html(
         )
 
         rows_html: list[str] = []
-        for src_p, tgt_p in zip_longest(src_paras, tgt_paras, fillvalue=""):
+        for src_p, tgt_p in align_paragraphs(src_paras, tgt_paras):
             src_cell = (
-                f'<p class="zh-p">{html.escape(src_p, quote=False)}</p>'
+                "".join(
+                    f'<p class="zh-p">{html.escape(part, quote=False)}</p>'
+                    for part in src_p.split("\n\n")
+                    if part.strip()
+                )
                 if src_p
                 else '<p class="empty-p">—</p>'
             )
             tgt_cell = (
-                f'<p class="en-p">{html.escape(tgt_p, quote=False)}</p>'
+                "".join(
+                    f'<p class="en-p">{html.escape(part, quote=False)}</p>'
+                    for part in tgt_p.split("\n\n")
+                    if part.strip()
+                )
                 if tgt_p
                 else '<p class="empty-p">—</p>'
             )
@@ -1122,9 +1134,11 @@ def export_bilingual_md(
             header_line += f"\n\n*{src_title}*"
         ch_lines: list[str] = [header_line]
 
-        for src_p, tgt_p in zip_longest(src_paras, tgt_paras, fillvalue=""):
+        for src_p, tgt_p in align_paragraphs(src_paras, tgt_paras):
             if src_p:
-                quoted_src = "\n".join(f"> {ln}" for ln in src_p.splitlines())
+                quoted_src = "\n".join(
+                    f"> {ln}" if ln else ">" for ln in src_p.splitlines()
+                )
                 ch_lines.append(quoted_src)
             if tgt_p:
                 ch_lines.append(tgt_p)

@@ -476,14 +476,24 @@ def audit_translations(
         ratio = _compute_ratio(ch, target_lang=ch_target)
         ratios.append(ratio)
 
+        ch_min_ratio = lang_profiles.get_completeness_min_ratio(
+            ch_profile.code, ch_target
+        )
+        ch_short_min_ratio = lang_profiles.get_completeness_short_min_ratio(
+            ch_profile.code, ch_target
+        )
+        ch_severe_ratio = lang_profiles.get_completeness_severe_ratio(
+            ch_profile.code, ch_target
+        )
+
         if (
             hanzi_count >= qa_utils.NORMAL_CHAPTER_MIN_HANZI
-            and ratio < ch_profile.completeness_min_ratio
+            and ratio < ch_min_ratio
         ) or (
             qa_utils.SHORT_CHAPTER_MIN_HANZI
             <= hanzi_count
             < qa_utils.NORMAL_CHAPTER_MIN_HANZI
-            and ratio < ch_profile.completeness_short_min_ratio
+            and ratio < ch_short_min_ratio
         ):
             low_ratio_chapters.append(
                 {"index": idx, "ratio": ratio, "hanzi_count": hanzi_count}
@@ -491,7 +501,7 @@ def audit_translations(
 
         if (
             hanzi_count >= qa_utils.SHORT_CHAPTER_MIN_HANZI
-            and ratio < ch_profile.completeness_severe_ratio
+            and ratio < ch_severe_ratio
         ):
             severe_low_ratio_chapters.append(
                 {"index": idx, "ratio": ratio, "hanzi_count": hanzi_count}
@@ -507,13 +517,18 @@ def audit_translations(
             hanzi_chars = lang_profiles._HANGUL_RE.findall(translation)
         else:
             hanzi_chars = qa_utils.find_untranslated_source_chars(
-                translation, source_lang=ch_profile.code
+                translation, source_lang=ch_profile.code, target_lang=ch_target
             )
         if hanzi_chars:
+            is_segment_leak = any(len(tok) > 1 for tok in hanzi_chars)
             entry = {
                 "index": idx,
                 "count": len(hanzi_chars),
-                "sample": "".join(dict.fromkeys(hanzi_chars))[:12],
+                "sample": (
+                    "; ".join(dict.fromkeys(hanzi_chars))[:40]
+                    if is_segment_leak
+                    else "".join(dict.fromkeys(hanzi_chars))[:12]
+                ),
             }
             if idx in accepted_set:
                 accepted_hanzi_list.append(entry)
@@ -582,27 +597,30 @@ def audit_translations(
             if paragraphs and ch_rx["valid"].match(paragraphs[0])
             else paragraphs
         )
-        for p in body_paras[-3:]:
-            if p and p[0] in ('"', "“", "'", "‘"):
-                continue
-            matched_promo = next(
-                (pat.search(p) for pat in TRAILING_PROMO_PATTERNS if pat.search(p)),
-                None,
-            )
-            if matched_promo:
-                trailing_promo_hits.append(
-                    {"index": idx, "phrase": matched_promo.group(0)}
+        if ch_target == "en":
+            for p in body_paras[-3:]:
+                if p and p[0] in ('"', "“", "'", "‘"):
+                    continue
+                matched_promo = next(
+                    (pat.search(p) for pat in TRAILING_PROMO_PATTERNS if pat.search(p)),
+                    None,
                 )
-                break
+                if matched_promo:
+                    trailing_promo_hits.append(
+                        {"index": idx, "phrase": matched_promo.group(0)}
+                    )
+                    break
 
-        for pat in LITERAL_IDIOM_PATTERNS:
-            literal_idiom_count += len(pat.findall(translation))
+            for pat in LITERAL_IDIOM_PATTERNS:
+                literal_idiom_count += len(pat.findall(translation))
 
-        ch_fillers = qa_utils.count_translationese_fillers(translation)
-        for label, cnt in ch_fillers.items():
-            filler_breakdown[label] = filler_breakdown.get(label, 0) + cnt
+            ch_fillers = qa_utils.count_translationese_fillers(translation)
+            for label, cnt in ch_fillers.items():
+                filler_breakdown[label] = filler_breakdown.get(label, 0) + cnt
 
-        cur_word_count, cur_shingles = qa_utils.text_word_shingles(translation)
+        cur_word_count, cur_shingles = qa_utils.text_word_shingles(
+            translation, target_lang=ch_target
+        )
         if (
             prev_shingles is not None
             and prev_idx is not None
@@ -661,8 +679,9 @@ def audit_translations(
         )
 
     filler_total = sum(filler_breakdown.values())
+    filler_denom = len(en_target_chapters)
     filler_per_100 = (
-        round((filler_total / len(chapters)) * 100.0, 2) if chapters else 0.0
+        round((filler_total / filler_denom) * 100.0, 2) if filler_denom else 0.0
     )
     filler_density: dict[str, Any] = {
         "total": filler_total,
@@ -670,6 +689,9 @@ def audit_translations(
         "breakdown": filler_breakdown,
     }
 
+    # Keep adjacent_duplicate_chapters and stray_script_chapters as non-critical
+    # warnings (surfaced via has_warnings and report summary) to preserve existing
+    # audit contract expected by unit tests.
     has_critical = bool(
         hanzi_leak_chapters
         or refusal_hits
@@ -679,12 +701,23 @@ def audit_translations(
         or paragraph_deficit_chapters
         or truncated_endings
     )
+    has_warnings = bool(
+        adjacent_duplicate_chapters
+        or stray_script_chapters
+        or duplicate_paragraph_chapters
+        or trailing_promo_hits
+        or seam_outliers
+    )
 
     return {
         "source_lang": active_profile.code,
         "target_lang": book_target_lang,
-        "completeness_min_ratio": active_profile.completeness_min_ratio,
-        "completeness_severe_ratio": active_profile.completeness_severe_ratio,
+        "completeness_min_ratio": lang_profiles.get_completeness_min_ratio(
+            active_profile.code, book_target_lang
+        ),
+        "completeness_severe_ratio": lang_profiles.get_completeness_severe_ratio(
+            active_profile.code, book_target_lang
+        ),
         "chapter_count": len(chapters),
         "min_index": min(indices) if indices else None,
         "max_index": max(indices) if indices else None,
@@ -717,6 +750,7 @@ def audit_translations(
         "top_flagged_issues": flagged_issues[:10],
         "total_flagged_issues": len(flagged_issues),
         "has_critical": has_critical,
+        "has_warnings": has_warnings,
     }
 
 
@@ -791,10 +825,16 @@ def format_audit_report(
     lines.append(filler_summary)
 
     adj_dupes = report.get("adjacent_duplicate_chapters") or []
-    lines.append(f"Adjacent duplicate chapters: {len(adj_dupes)}")
+    lines.append(
+        f"Adjacent duplicate chapters: {len(adj_dupes)}"
+        + (" [WARNING]" if adj_dupes else "")
+    )
 
     stray_scripts = report.get("stray_script_chapters") or []
-    lines.append(f"Stray third-language script chapters: {len(stray_scripts)}")
+    lines.append(
+        f"Stray third-language script chapters: {len(stray_scripts)}"
+        + (" [WARNING]" if stray_scripts else "")
+    )
 
     detail_sections: list[tuple[str, list[int]]] = [
         ("Refusal chapters", [h["index"] for h in report["refusal_hits"]]),
@@ -864,7 +904,7 @@ def format_audit_report(
             tr_preview = " / ".join(tr_paras[:2])[:260]
             lines.append(
                 f"[Sample Ch {idx}] status={tr_ch.get('qa_status')} "
-                f"ratio={_compute_ratio(tr_ch):.2f}"
+                f"ratio={_compute_ratio(tr_ch, target_lang=report.get('target_lang')):.2f}"
             )
             if raw_by_index and idx in raw_by_index:
                 raw_title = str(raw_by_index[idx].get("title", "")).strip()

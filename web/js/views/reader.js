@@ -54,6 +54,82 @@ import { createTtsController } from "./reader/tts_player.js";
 import { createCollabController } from "./reader/collab_panel.js";
 import { createSelectionController } from "./reader/selection_actions.js";
 
+function triggerDownloadUrl(url, filename) {
+  const a = document.createElement("a");
+  a.href = url;
+  if (filename) a.setAttribute("download", filename);
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+/**
+ * Open the Bilingual EPUB Export Options modal (Interleaved vs Tap-to-Reveal,
+ * Pinyin/Furigana <ruby> guides, and Spoiler-Safe Story Bible Footnotes).
+ */
+export function openBilingualEpubModal(slug, bookTitle = "") {
+  if (!slug) return;
+  const displayTitle = String(bookTitle || slug).trim();
+  showModal({
+    title: `Export Bilingual EPUB — ${displayTitle}`,
+    bodyHtml: `
+      <form id="ll-bep-form" style="display:flex; flex-direction:column; gap:14px;">
+        <p style="margin:0; font-size:0.86rem; color:var(--text-secondary, #a4aec0);">
+          Customize your language-learner Bilingual EPUB 3 layout before downloading.
+        </p>
+
+        <fieldset style="border:1px solid var(--border-subtle, rgba(232,236,244,0.14)); border-radius:8px; padding:10px 12px; margin:0; display:flex; flex-direction:column; gap:8px;">
+          <legend style="font-size:0.8rem; font-weight:600; padding:0 6px; color:var(--text-secondary, #a4aec0);">Layout Mode</legend>
+          <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer; font-size:0.88rem;">
+            <input type="radio" name="ll-bep-mode" id="ll-bep-mode-interleaved" value="interleaved" checked style="margin-top:3px;" />
+            <span>
+              <strong>Interleaved</strong>
+              <span style="display:block; font-size:0.78rem; color:var(--text-muted, #8b949e);">Displays each original source paragraph directly above its translation.</span>
+            </span>
+          </label>
+          <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer; font-size:0.88rem;">
+            <input type="radio" name="ll-bep-mode" id="ll-bep-mode-reveal" value="reveal" style="margin-top:3px;" />
+            <span>
+              <strong>Tap-to-Reveal</strong>
+              <span style="display:block; font-size:0.78rem; color:var(--text-muted, #8b949e);">Hides original text inside collapsible <code>&lt;details&gt;</code> disclosures until tapped.</span>
+            </span>
+          </label>
+        </fieldset>
+
+        <div style="display:flex; flex-direction:column; gap:8px;">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.88rem;">
+            <input type="checkbox" id="ll-bep-ruby" checked />
+            <span>Include Pinyin / Furigana <code>&lt;ruby&gt;</code> guides</span>
+          </label>
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.88rem;">
+            <input type="checkbox" id="ll-bep-tooltips" checked />
+            <span>Include Spoiler-Safe Story Bible Footnotes</span>
+          </label>
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+          <button type="button" class="btn btn-secondary btn-sm" data-modal-close="1">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm" id="ll-bep-download-btn">Download Bilingual EPUB</button>
+        </div>
+      </form>
+    `,
+    onMount: (modalEl) => {
+      modalEl.querySelector("#ll-bep-form")?.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const mode = modalEl.querySelector('input[name="ll-bep-mode"]:checked')?.value || "interleaved";
+        const ruby = modalEl.querySelector("#ll-bep-ruby")?.checked ? "1" : "0";
+        const tooltips = modalEl.querySelector("#ll-bep-tooltips")?.checked ? "1" : "0";
+        const slugEnc = encodeURIComponent(slug);
+        const url = `/api/books/${slugEnc}/export/bilingual-epub?mode=${encodeURIComponent(mode)}&ruby=${ruby}&tooltips=${tooltips}`;
+        triggerDownloadUrl(url, `${slug}_bilingual.epub`);
+        closeModal();
+        showToast?.("Downloading Bilingual EPUB…", "success");
+      });
+    },
+  });
+}
+
 export async function render(container, params = {}) {
   const ttsSupported =
     typeof window !== "undefined" &&
@@ -646,6 +722,68 @@ export async function render(container, params = {}) {
     }
   }
 
+  function buildContinuousChunkInnerHtml(appCh, appTerms) {
+    const appParsed = extractHeadingAndBody(appCh);
+    const appPrep = prepareChapterFootnotes(appParsed.body, appCh.tl_notes);
+    let appBodyHtml = renderReadingBodyHtml(appPrep.workingBody, appPrep.footnotes, -1);
+    if (Array.isArray(appTerms) && appTerms.length > 0) {
+      appBodyHtml = decorateGlossaryTermsHtml(appBodyHtml, appTerms);
+    }
+    const chLabel = escapeHtml(String(appCh.index));
+    return `
+      <div class="reader-continuous-divider">
+        <span>Continued &middot; Chapter ${chLabel}</span>
+        <button type="button" class="reader-btn" data-jump-chapter="${chLabel}" style="padding:3px 8px; font-size:0.76rem;">Focus Ch. ${chLabel}</button>
+      </div>
+      <article class="reader-prose" data-continuous-chapter="${chLabel}">
+        <h1 class="reader-chapter-title">${escapeHtml(appParsed.heading)}</h1>
+        ${appBodyHtml}
+      </article>
+      ${renderFootnotesSection(appPrep.footnotes, "")}
+    `;
+  }
+
+  function bindContinuousChunkEvents(chunkEl, appTerms, chapterIdx) {
+    if (!chunkEl) return;
+    if (Array.isArray(appTerms) && appTerms.length > 0) {
+      chunkEl.querySelectorAll(".lore-term-chip").forEach((chip) => {
+        if (chip.dataset.loreBound === "1") return;
+        chip.dataset.loreBound = "1";
+        chip.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const idx = Number(chip.getAttribute("data-lore-term-idx"));
+          const termObj = Number.isFinite(idx) ? appTerms[idx] : null;
+          if (termObj) {
+            openLoreTermCardModal(termObj, chapterIdx || 1);
+          }
+        });
+      });
+    }
+    chunkEl.querySelectorAll("[data-jump-chapter]").forEach((btn) => {
+      if (btn.dataset.jumpBound === "1") return;
+      btn.dataset.jumpBound = "1";
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-jump-chapter"));
+        if (Number.isFinite(idx)) loadChapterDetail(idx, true, { resetScroll: true });
+      });
+    });
+    chunkEl.querySelectorAll(".reader-tl-ref").forEach((btn) => {
+      if (btn.dataset.fnBound === "1") return;
+      btn.dataset.fnBound = "1";
+      btn.addEventListener("click", () => {
+        const fnId = btn.getAttribute("data-fn-id");
+        if (!fnId) return;
+        chunkEl.querySelectorAll(".reader-footnote-item").forEach((card) => {
+          const match = card.getAttribute("data-footnote-id") === fnId;
+          card.classList.toggle("active", match);
+          if (match) {
+            card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+        });
+      });
+    });
+  }
+
   async function loadNextContinuousChapter() {
     if (!state.continuousScroll || state.viewMode !== "reading" || state.loadingNextContinuous || !state.slug) {
       return;
@@ -662,24 +800,84 @@ export async function render(container, params = {}) {
 
     state.loadingNextContinuous = true;
     const activeSlug = state.slug;
+    const slugEnc = encodeURIComponent(activeSlug);
     try {
-      let chObj = chapterDetailCache.get(nextIdx)?.chapter || null;
-      if (!chObj) {
-        try {
-          const detail = await apiGet(`/api/books/${encodeURIComponent(activeSlug)}/chapters/${nextIdx}`);
-          chObj = detail?.chapter && typeof detail.chapter === "object" ? detail.chapter : detail;
-          if (chObj) {
-            cacheChapterDetail(nextIdx, { chapter: chObj, version: Number(detail?.version ?? chObj?.version ?? 1) });
+      const fetchChapterPromise = (async () => {
+        let chObj = chapterDetailCache.get(nextIdx)?.chapter || null;
+        if (!chObj) {
+          try {
+            const detail = await apiGet(`/api/books/${slugEnc}/chapters/${nextIdx}`);
+            chObj = detail?.chapter && typeof detail.chapter === "object" ? detail.chapter : detail;
+            if (chObj) {
+              cacheChapterDetail(nextIdx, { chapter: chObj, version: Number(detail?.version ?? chObj?.version ?? 1) });
+            }
+          } catch {
+            chObj = await getOfflineChapter(activeSlug, nextIdx).catch(() => null);
           }
-        } catch {
-          chObj = await getOfflineChapter(activeSlug, nextIdx).catch(() => null);
         }
+        return chObj;
+      })();
+
+      const fetchTooltipsPromise = (async () => {
+        const tipKey = `${activeSlug}::${nextIdx}`;
+        if (glossaryTooltipCache.has(tipKey)) {
+          return glossaryTooltipCache.get(tipKey) || [];
+        }
+        try {
+          const tipRes = await apiGet(
+            `/api/books/${slugEnc}/bible/glossary-tooltips?chapter=${encodeURIComponent(nextIdx)}`
+          );
+          const terms = Array.isArray(tipRes?.terms) ? tipRes.terms : [];
+          glossaryTooltipCache.set(tipKey, terms);
+          return terms;
+        } catch {
+          return [];
+        }
+      })();
+
+      const [chObj, nextTerms] = await Promise.all([fetchChapterPromise, fetchTooltipsPromise]);
+      if (state.disposed || state.slug !== activeSlug || !state.continuousScroll || state.viewMode !== "reading" || !chObj) {
+        return;
       }
-      if (state.disposed || state.slug !== activeSlug || !chObj) return;
-      const merged = { ...nextMeta, ...chObj };
+      if (state.appendedChapters.some((c) => Number(c.index) === nextIdx)) return;
+
+      const merged = { ...nextMeta, ...chObj, _glossaryTerms: nextTerms };
       state.appendedChapters.push(merged);
       trackCurrentChapter(nextIdx);
-      renderUI();
+
+      const stageEl = container.querySelector(".reader-stage");
+      if (!stageEl) {
+        renderUI();
+        return;
+      }
+
+      const chunkEl = document.createElement("section");
+      chunkEl.className = "reader-continuous-chunk";
+      chunkEl.setAttribute("data-ch-index", String(nextIdx));
+      chunkEl.innerHTML = buildContinuousChunkInnerHtml(merged, nextTerms);
+
+      const moreWrap = stageEl.querySelector("#reader-continuous-more-wrap");
+      const bottomNav = stageEl.querySelector(".reader-bottom-nav");
+      const anchorNode = moreWrap || bottomNav || null;
+      if (anchorNode && anchorNode.parentNode === stageEl) {
+        stageEl.insertBefore(chunkEl, anchorNode);
+      } else {
+        stageEl.appendChild(chunkEl);
+      }
+
+      bindContinuousChunkEvents(chunkEl, nextTerms, nextIdx);
+
+      const nextPos = state.chapters.findIndex((c) => Number(c.index) === nextIdx);
+      const nextAfter = nextPos >= 0 && nextPos < state.chapters.length - 1 ? state.chapters[nextPos + 1] : null;
+      if (moreWrap) {
+        const moreBtn = moreWrap.querySelector("#reader-continuous-more-btn");
+        if (nextAfter && moreBtn) {
+          moreBtn.textContent = `Continue Reading: Chapter ${nextAfter.index} ↓`;
+          moreWrap.style.display = "flex";
+        } else {
+          moreWrap.style.display = "none";
+        }
+      }
     } finally {
       state.loadingNextContinuous = false;
     }
@@ -1253,16 +1451,6 @@ export async function render(container, params = {}) {
       state.offlineSaving = false;
       if (!state.disposed) renderUI();
     }
-  }
-
-  function triggerDownloadUrl(url, filename) {
-    const a = document.createElement("a");
-    a.href = url;
-    if (filename) a.setAttribute("download", filename);
-    a.style.display = "none";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
   }
 
   async function handleDeleteBookmark(bmId) {
@@ -2118,21 +2306,13 @@ export async function render(container, params = {}) {
       const appendedHtml = state.continuousScroll && state.appendedChapters.length > 0
         ? state.appendedChapters
             .map((appCh) => {
-              const appParsed = extractHeadingAndBody(appCh);
-              const appPrep = prepareChapterFootnotes(appParsed.body, appCh.tl_notes);
-              let appBodyHtml = renderReadingBodyHtml(appPrep.workingBody, appPrep.footnotes, -1);
-              if (state.glossaryTerms.length > 0) {
-                appBodyHtml = decorateGlossaryTermsHtml(appBodyHtml, state.glossaryTerms);
-              }
+              const appTerms = Array.isArray(appCh._glossaryTerms)
+                ? appCh._glossaryTerms
+                : glossaryTooltipCache.get(`${state.slug}::${appCh.index}`) || [];
               return `
-                <div class="reader-continuous-divider">
-                  <span>Continued &middot; Chapter ${escapeHtml(String(appCh.index))}</span>
-                  <button type="button" class="reader-btn" data-jump-chapter="${escapeHtml(String(appCh.index))}" style="padding:3px 8px; font-size:0.76rem;">Focus Ch. ${escapeHtml(String(appCh.index))}</button>
-                </div>
-                <article class="reader-prose" data-continuous-chapter="${escapeHtml(String(appCh.index))}">
-                  <h1 class="reader-chapter-title">${escapeHtml(appParsed.heading)}</h1>
-                  ${appBodyHtml}
-                </article>
+                <section class="reader-continuous-chunk" data-ch-index="${escapeHtml(String(appCh.index))}">
+                  ${buildContinuousChunkInnerHtml(appCh, appTerms)}
+                </section>
               `;
             })
             .join("")
@@ -2158,11 +2338,11 @@ export async function render(container, params = {}) {
           ${renderFootnotesSection(footnotes, state.activeFnId)}
           ${appendedHtml}
           ${
-            state.continuousScroll && nextContinuous
+            state.continuousScroll
               ? `
-                <div style="display:flex; justify-content:center; margin:20px auto 0; max-width:var(--reader-max-width, 720px);">
+                <div id="reader-continuous-more-wrap" style="display:${nextContinuous ? "flex" : "none"}; justify-content:center; margin:20px auto 0; max-width:var(--reader-max-width, 720px);">
                   <button type="button" class="reader-btn" id="reader-continuous-more-btn">
-                    Continue Reading: Chapter ${escapeHtml(String(nextContinuous.index))} ↓
+                    ${nextContinuous ? `Continue Reading: Chapter ${escapeHtml(String(nextContinuous.index))} ↓` : ""}
                   </button>
                 </div>
               `
@@ -2580,12 +2760,7 @@ export async function render(container, params = {}) {
     container.querySelector("#reader-bilingual-epub-btn")?.addEventListener("click", () => {
       closeToolsDropdown();
       if (!state.slug) return;
-      const slugEnc = encodeURIComponent(state.slug);
-      triggerDownloadUrl(
-        `/api/books/${slugEnc}/export/bilingual-epub?mode=interleaved&ruby=1&tooltips=1`,
-        `${state.slug}_bilingual.epub`
-      );
-      showToast?.("Downloading Bilingual EPUB...", "success");
+      openBilingualEpubModal(state.slug, state.bookTitle || state.slug);
     });
 
     container.querySelector("#reader-readalong-epub-btn")?.addEventListener("click", () => {
@@ -2617,8 +2792,18 @@ export async function render(container, params = {}) {
       openJudgeModal();
     });
 
-    // v1.5 Spoiler-Safe Story Bible Lore Chips
+    // v1.5 Spoiler-Safe Story Bible Lore Chips (main chapter + per-chapter continuous chunks)
+    container.querySelectorAll(".reader-continuous-chunk").forEach((chunkEl) => {
+      const chIdx = Number(chunkEl.getAttribute("data-ch-index"));
+      const matchedApp = state.appendedChapters.find((c) => Number(c.index) === chIdx);
+      const appTerms = Array.isArray(matchedApp?._glossaryTerms)
+        ? matchedApp._glossaryTerms
+        : glossaryTooltipCache.get(`${state.slug}::${chIdx}`) || [];
+      bindContinuousChunkEvents(chunkEl, appTerms, chIdx);
+    });
     container.querySelectorAll(".lore-term-chip").forEach((chip) => {
+      if (chip.closest(".reader-continuous-chunk") || chip.dataset.loreBound === "1") return;
+      chip.dataset.loreBound = "1";
       chip.addEventListener("click", (e) => {
         e.stopPropagation();
         const idx = Number(chip.getAttribute("data-lore-term-idx"));
@@ -2771,6 +2956,8 @@ export async function render(container, params = {}) {
     container.querySelector("#reader-inspector-hl-btn")?.addEventListener("click", triggerHighlightModal);
 
     container.querySelectorAll("[data-jump-chapter]").forEach((btn) => {
+      if (btn.dataset.jumpBound === "1") return;
+      btn.dataset.jumpBound = "1";
       btn.addEventListener("click", () => {
         const idx = Number(btn.getAttribute("data-jump-chapter"));
         if (Number.isFinite(idx)) loadChapterDetail(idx, true, { resetScroll: true });
@@ -2822,11 +3009,14 @@ export async function render(container, params = {}) {
     });
 
     container.querySelectorAll(".reader-tl-ref").forEach((btn) => {
+      if (btn.closest(".reader-continuous-chunk") || btn.dataset.fnBound === "1") return;
+      btn.dataset.fnBound = "1";
       btn.addEventListener("click", () => {
         const fnId = btn.getAttribute("data-fn-id");
         if (!fnId) return;
         state.activeFnId = fnId;
         container.querySelectorAll(".reader-footnote-item").forEach((card) => {
+          if (card.closest(".reader-continuous-chunk")) return;
           const match = card.getAttribute("data-footnote-id") === fnId;
           card.classList.toggle("active", match);
           if (match) {

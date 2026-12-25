@@ -19,6 +19,7 @@ const PROVIDER_DEFAULT_MODELS = {
   deepseek: "deepseek-flash",
   openai: "gpt-5-mini",
   openrouter: "google/gemini-3.8-flash",
+  local: "qwen3.5-9b",
 };
 
 const PROVIDER_ANCHOR_MODELS = {
@@ -27,14 +28,34 @@ const PROVIDER_ANCHOR_MODELS = {
   deepseek: "deepseek-flash",
   openai: "gpt-5",
   openrouter: "google/gemini-3.8-flash",
+  local: "qwen3.5-9b",
+};
+
+const PROVIDER_MODEL_SUGGESTIONS = {
+  anthropic: ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-opus-5-5", "claude-opus-5-6"],
+  gemini: ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-neon"],
+  deepseek: ["deepseek-flash", "deepseek-v4-pro"],
+  openai: ["gpt-5-mini", "gpt-5", "gpt-5-nano", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-4o", "gpt-4o-mini"],
+  openrouter: [
+    "google/gemini-3.8-flash",
+    "anthropic/claude-haiku-5.5",
+    "anthropic/claude-sonnet-5.5",
+    "anthropic/claude-sonnet-5.6",
+    "google/gemini-4-hydrogen",
+    "google/gemini-4-neon",
+    "openai/gpt-6.2-sol",
+    "deepseek/deepseek-v4-pro",
+  ],
+  local: ["qwen3.5-9b", "qwen3.5-27b", "llama-4-scout", "deepseek-r1-distill"],
 };
 
 const PIPELINE_PROVIDER_OPTIONS = [
   { id: "anthropic", label: "Anthropic Claude" },
   { id: "gemini", label: "Google Gemini" },
   { id: "deepseek", label: "DeepSeek" },
-  { id: "openai", label: "OpenAI — GPT-5 / GPT-4o" },
+  { id: "openai", label: "OpenAI — GPT-5 / GPT-6 / GPT-4o" },
   { id: "openrouter", label: "OpenRouter (All Models)" },
+  { id: "local", label: "Local OpenAI-Compatible Server" },
 ];
 
 const QUALITY_MODES = [
@@ -444,6 +465,7 @@ export async function render(container, params = {}) {
   let bookDetail = null;
   let qualityMode = "balanced";
   let glossaryPacks = [];
+  let styleProfiles = [];
   let sourceLanguages = [...FALLBACK_SOURCE_LANGUAGES];
   let targetLanguages = [...FALLBACK_TARGET_LANGUAGES];
   let estimateData = null;
@@ -473,6 +495,7 @@ export async function render(container, params = {}) {
     auto_cover: true,
     lookahead_pct: 10,
     glossary_pack: "",
+    style_profile: "",
     slice: "",
     max_cost: "",
   };
@@ -502,6 +525,10 @@ export async function render(container, params = {}) {
     if (config.model.trim()) payload.model = config.model.trim();
     if (config.anchor_model.trim()) payload.anchor_model = config.anchor_model.trim();
     if (config.glossary_pack.trim()) payload.glossary_pack = config.glossary_pack.trim();
+    if (config.style_profile.trim()) {
+      payload.style_profile = config.style_profile.trim();
+      payload.profile = config.style_profile.trim();
+    }
     if (config.slice.trim()) payload.slice = config.slice.trim();
     const parsedMaxCost = Number(config.max_cost);
     if (String(config.max_cost || "").trim() && Number.isFinite(parsedMaxCost) && parsedMaxCost > 0) {
@@ -879,6 +906,10 @@ export async function render(container, params = {}) {
     if (aborted) return;
     const modelPlaceholder = PROVIDER_DEFAULT_MODELS[config.provider] || "model-name";
     const anchorPlaceholder = PROVIDER_ANCHOR_MODELS[config.provider] || "anchor-model";
+    const modelSuggestions = PROVIDER_MODEL_SUGGESTIONS[config.provider] || [];
+    const selectedProfileObj = styleProfiles.find(
+      (p) => String(p?.id ?? p?.profile_id ?? p?.name ?? "").trim() === config.style_profile
+    );
     const noBook = !selectedSlug;
     const busy = Boolean(launchingAction);
     const activeQuality = QUALITY_MODES.find((m) => m.id === qualityMode) || null;
@@ -997,6 +1028,30 @@ export async function render(container, params = {}) {
               </select>
             </div>
 
+            <div>
+              <label for="cfg-style-profile">Translation Style Preset</label>
+              <select id="cfg-style-profile" class="select">
+                <option value="">Default (Auto-matched from Story Bible)</option>
+                ${styleProfiles
+                  .map((p) => {
+                    const pid = String(p?.id ?? p?.profile_id ?? p?.name ?? "").trim();
+                    if (!pid) return "";
+                    const label = String(p?.label || p?.name || pid);
+                    return `<option value="${escapeHtml(pid)}" ${
+                      config.style_profile === pid ? "selected" : ""
+                    }>${escapeHtml(label)}</option>`;
+                  })
+                  .join("")}
+              </select>
+              ${
+                selectedProfileObj?.description
+                  ? `<div style="margin-top:0.25rem; font-size:0.76rem; color:var(--text-muted, #94a3b8);">${escapeHtml(
+                      String(selectedProfileObj.description)
+                    )}</div>`
+                  : ""
+              }
+            </div>
+
             <label style="display:flex; align-items:center; gap:0.5rem; cursor:pointer; font-size:0.86rem;">
               <input id="cfg-batch" type="checkbox" ${config.batch ? "checked" : ""} />
               <span>Batch Mode (50% cheaper, runs async)</span>
@@ -1034,9 +1089,22 @@ export async function render(container, params = {}) {
                       id="cfg-model"
                       class="input"
                       type="text"
+                      list="cfg-model-suggestions"
                       value="${escapeHtml(config.model)}"
                       placeholder="${escapeHtml(modelPlaceholder)}"
                     />
+                    <datalist id="cfg-model-suggestions">
+                      ${modelSuggestions
+                        .map((m) => `<option value="${escapeHtml(m)}"></option>`)
+                        .join("")}
+                    </datalist>
+                    ${
+                      modelSuggestions.length > 0
+                        ? `<div style="margin-top:0.2rem; font-size:0.73rem; color:var(--text-muted, #94a3b8);">Suggestions: <code>${escapeHtml(
+                            modelSuggestions.join(", ")
+                          )}</code></div>`
+                        : ""
+                    }
                   </div>
 
                   <div>
@@ -1045,6 +1113,7 @@ export async function render(container, params = {}) {
                       id="cfg-anchor-model"
                       class="input"
                       type="text"
+                      list="cfg-model-suggestions"
                       value="${escapeHtml(config.anchor_model)}"
                       placeholder="${escapeHtml(anchorPlaceholder)}"
                     />
@@ -1098,7 +1167,7 @@ export async function render(container, params = {}) {
                         <span>Subtext &amp; Pun Scout</span>
                       </label>
                       <select id="cfg-scout-provider" class="select" aria-label="Scout Provider">
-                        ${["deepseek", "gemini", "anthropic", "openai", "openrouter"]
+                        ${["deepseek", "gemini", "anthropic", "openai", "openrouter", "local"]
                           .map(
                             (p) =>
                               `<option value="${p}" ${
@@ -1115,7 +1184,7 @@ export async function render(container, params = {}) {
                         <span>Literary Verse Polish</span>
                       </label>
                       <select id="cfg-escalation-provider" class="select" aria-label="Escalation Provider">
-                        ${["anthropic", "gemini", "deepseek", "openai", "openrouter"]
+                        ${["anthropic", "gemini", "deepseek", "openai", "openrouter", "local"]
                           .map(
                             (p) =>
                               `<option value="${p}" ${
@@ -1313,6 +1382,10 @@ export async function render(container, params = {}) {
     container.querySelector("#cfg-glossary-pack")?.addEventListener("change", (e) => {
       config.glossary_pack = e.target.value || "";
     });
+    container.querySelector("#cfg-style-profile")?.addEventListener("change", (e) => {
+      config.style_profile = e.target.value || "";
+      renderView();
+    });
 
     container.querySelector("#cfg-batch")?.addEventListener("change", (e) => {
       config.batch = e.target.checked;
@@ -1410,11 +1483,12 @@ export async function render(container, params = {}) {
   container.innerHTML = `<div class="card">Loading pipeline studio...</div>`;
 
   try {
-    const [booksRes, settingsRes, langsRes, packsRes] = await Promise.all([
+    const [booksRes, settingsRes, langsRes, packsRes, profilesRes] = await Promise.all([
       apiGet("/api/books").catch(() => []),
       apiGet("/api/settings/providers").catch(() => null),
       apiGet("/api/languages").catch(() => null),
       apiGet("/api/glossary-packs").catch(() => ({ packs: [] })),
+      apiGet("/api/profiles").catch(() => ({ profiles: [] })),
     ]);
     if (aborted) {
       container.removeEventListener("toggle", onContainerToggle, true);
@@ -1423,6 +1497,13 @@ export async function render(container, params = {}) {
 
     books = extractBooksList(booksRes);
     glossaryPacks = Array.isArray(packsRes?.packs) ? packsRes.packs : [];
+    styleProfiles = Array.isArray(profilesRes)
+      ? profilesRes
+      : Array.isArray(profilesRes?.profiles)
+      ? profilesRes.profiles
+      : Array.isArray(profilesRes?.items)
+      ? profilesRes.items
+      : [];
     if (langsRes && typeof langsRes === "object") {
       if (Array.isArray(langsRes.source_languages) && langsRes.source_languages.length > 0) {
         sourceLanguages = langsRes.source_languages;

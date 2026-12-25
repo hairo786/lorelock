@@ -1456,6 +1456,7 @@ def _cmd_audiobook(args: argparse.Namespace) -> int:
         intro_chime=bool(getattr(args, "intro_chime", False)),
         loudnorm=not bool(getattr(args, "no_loudnorm", False)),
         instructions=getattr(args, "instructions", None),
+        workers=int(getattr(args, "workers", 1) or 1),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
@@ -1869,9 +1870,13 @@ def _cmd_install_shortcut(_args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the unified LoreLock CLI parser."""
+    try:
+        from _version import __version__ as _cli_version
+    except ImportError:
+        _cli_version = "1.6.0"
     parser = argparse.ArgumentParser(
         prog="lorelock",
-        description="LoreLock Studio v7.1 — Local-First BYO Multi-Language Novel Translation & Reader Suite",
+        description=f"LoreLock Studio v{_cli_version} — Local-First BYO Multi-Language Novel Translation & Reader Suite",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2070,7 +2075,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--slug", default="", help="Book slug in work/<slug>/.")
     p_ab.add_argument(
         "--backend",
-        choices=["edge", "openai", "gemini", "sapi", "silent", "piper", "kokoro", "elevenlabs", "openai_compat", "qwen3_tts"],
+        choices=["edge", "openai", "gemini", "sapi", "silent", "piper", "kokoro", "elevenlabs", "openai_compat", "qwen3_tts", "chatterbox"],
         default="edge",
         help="TTS backend (default: edge).",
     )
@@ -2090,6 +2095,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--intro-chime", action="store_true", default=False, help="Prepend subtle chapter intro chime.")
     p_ab.add_argument("--no-loudnorm", action="store_true", default=False, help="Disable FFmpeg EBU R128 loudness normalization during mastering.")
     p_ab.add_argument("--instructions", default=None, help="Optional voice design / style instructions (e.g. for Qwen3-TTS).")
+    p_ab.add_argument("--workers", type=int, default=1, help="Parallel chapter synthesis workers (1-8, default: 1).")
     p_ab.add_argument("--list-backends", action="store_true", default=False, help="Print available TTS backends and voices.")
 
     # analytics

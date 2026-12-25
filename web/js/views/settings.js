@@ -40,9 +40,17 @@ const PROVIDER_CARDS = [
   },
   {
     id: "openai",
-    name: "OpenAI — GPT-5 / GPT-4o & TTS",
+    name: "OpenAI — GPT-5 / GPT-6 / GPT-4o & TTS",
     envVar: "OPENAI_API_KEY",
-    description: "Powers GPT-5, GPT-5 Mini, and GPT-4o novel translation & Story Bible extraction, plus neural TTS audiobooks (gpt-4o-mini-tts / tts-1).",
+    description: "Powers GPT-5, GPT-6, and GPT-4o novel translation & Story Bible extraction, plus neural TTS audiobooks (gpt-4o-mini-tts / tts-1).",
+  },
+  {
+    id: "local",
+    name: "Local OpenAI-Compatible Server",
+    envVar: "LOCAL_API_KEY",
+    baseUrlEnvVar: "LOCAL_BASE_URL",
+    isLocal: true,
+    description: "Connect to a local llama.cpp, Ollama, LM Studio, or vLLM OpenAI-compatible endpoint (API key optional).",
   },
 ];
 
@@ -83,11 +91,12 @@ function isSafeAuthorizeUrl(url) {
 
 function normalizeProvidersResponse(res) {
   const providerStates = {
-    gemini: { configured: false, masked: "" },
-    anthropic: { configured: false, masked: "" },
-    deepseek: { configured: false, masked: "" },
-    openrouter: { configured: false, masked: "" },
-    openai: { configured: false, masked: "" },
+    gemini: { configured: false, has_key: false, masked: "" },
+    anthropic: { configured: false, has_key: false, masked: "" },
+    deepseek: { configured: false, has_key: false, masked: "" },
+    openrouter: { configured: false, has_key: false, masked: "" },
+    openai: { configured: false, has_key: false, masked: "" },
+    local: { configured: true, has_key: false, masked: "", base_url: "http://127.0.0.1:8080/v1" },
   };
   const defaults = {
     budget_cap_usd: 95.0,
@@ -109,22 +118,33 @@ function normalizeProvidersResponse(res) {
     for (const item of rawProviders) {
       const id = String(item?.id || item?.provider || item?.name || "").toLowerCase();
       if (providerStates[id]) {
+        const masked = item.masked || item.masked_key || "";
+        const hasKey = Boolean(item.has_key ?? masked);
         providerStates[id] = {
-          configured: Boolean(item.configured ?? item.is_configured ?? item.masked),
-          masked: item.masked || item.masked_key || "",
+          ...providerStates[id],
+          configured: Boolean(item.configured ?? item.is_configured ?? hasKey),
+          has_key: hasKey,
+          masked,
+          ...(item.base_url ? { base_url: String(item.base_url) } : {}),
         };
       }
     }
   } else if (rawProviders && typeof rawProviders === "object") {
     for (const id of Object.keys(providerStates)) {
-      const entry = rawProviders[id] || rawProviders[id.toUpperCase()] || rawProviders[PROVIDER_CARDS.find((c) => c.id === id).envVar];
+      const cardMeta = PROVIDER_CARDS.find((c) => c.id === id);
+      const entry = rawProviders[id] || rawProviders[id.toUpperCase()] || (cardMeta ? rawProviders[cardMeta.envVar] : null);
       if (entry && typeof entry === "object") {
+        const masked = entry.masked || entry.masked_key || "";
+        const hasKey = Boolean(entry.has_key ?? masked);
         providerStates[id] = {
-          configured: Boolean(entry.configured ?? entry.is_configured ?? entry.masked),
-          masked: entry.masked || entry.masked_key || "",
+          ...providerStates[id],
+          configured: Boolean(entry.configured ?? entry.is_configured ?? hasKey),
+          has_key: hasKey,
+          masked,
+          ...(entry.base_url ? { base_url: String(entry.base_url) } : {}),
         };
       } else if (typeof entry === "string" && entry) {
-        providerStates[id] = { configured: true, masked: entry };
+        providerStates[id] = { ...providerStates[id], configured: true, has_key: true, masked: entry };
       }
     }
   }
@@ -171,11 +191,12 @@ export async function render(container) {
   window.addEventListener("beforeunload", onBeforeUnload);
 
   let providerStates = {
-    gemini: { configured: false, masked: "" },
-    anthropic: { configured: false, masked: "" },
-    deepseek: { configured: false, masked: "" },
-    openrouter: { configured: false, masked: "" },
-    openai: { configured: false, masked: "" },
+    gemini: { configured: false, has_key: false, masked: "" },
+    anthropic: { configured: false, has_key: false, masked: "" },
+    deepseek: { configured: false, has_key: false, masked: "" },
+    openrouter: { configured: false, has_key: false, masked: "" },
+    openai: { configured: false, has_key: false, masked: "" },
+    local: { configured: true, has_key: false, masked: "", base_url: "http://127.0.0.1:8080/v1" },
   };
   let defaults = {
     budget_cap_usd: 95.0,
@@ -184,8 +205,10 @@ export async function render(container) {
     lookahead_pct: 10,
   };
   let secretStorage = { backend: "", encrypted: false };
-  const keyInputs = { gemini: "", anthropic: "", deepseek: "", openrouter: "", openai: "" };
-  const keyVisible = { gemini: false, anthropic: false, deepseek: false, openrouter: false, openai: false };
+  const keyInputs = { gemini: "", anthropic: "", deepseek: "", openrouter: "", openai: "", local: "" };
+  const keyVisible = { gemini: false, anthropic: false, deepseek: false, openrouter: false, openai: false, local: false };
+  let localBaseUrlInput = "http://127.0.0.1:8080/v1";
+  const providerTestStatus = {}; // id -> { state: "testing"|"pass"|"fail", message: string }
 
   let activeCalqueLang = "zh";
   let calquesWrapped = false;
@@ -218,6 +241,8 @@ export async function render(container) {
   let winSchedulerBusy = false;
   let dbStatus = null;
   let dbSyncBusy = false;
+  let networkShare = null;
+  let networkShareRefreshing = false;
 
   let activeSettingsTab = "ai"; // "ai" | "calques" | "system"
   let calquesLoaded = false;
@@ -350,8 +375,16 @@ export async function render(container) {
   }
 
   async function saveProviderKey(providerId) {
-    const newKey = keyInputs[providerId].trim();
-    if (!newKey) {
+    const newKey = String(keyInputs[providerId] || "").trim();
+    const isLocal = providerId === "local";
+    const localUrl = isLocal ? String(localBaseUrlInput || "").trim() : "";
+
+    if (isLocal) {
+      if (!localUrl && !newKey) {
+        showToast("Enter a LOCAL_BASE_URL (or optional LOCAL_API_KEY) first.", "info");
+        return;
+      }
+    } else if (!newKey) {
       showToast("Enter a new API key first — leaving blank keeps the existing key untouched.", "info");
       return;
     }
@@ -360,12 +393,23 @@ export async function render(container) {
     renderView();
 
     try {
-      const payload = {
-        providers: {
-          [providerId]: newKey,
-        },
-        [providerId]: newKey,
-      };
+      const payload = isLocal
+        ? {
+            providers: {
+              local: {
+                ...(localUrl ? { base_url: localUrl } : {}),
+                ...(newKey ? { api_key: newKey } : {}),
+              },
+            },
+            ...(localUrl ? { LOCAL_BASE_URL: localUrl } : {}),
+            ...(newKey ? { LOCAL_API_KEY: newKey } : {}),
+          }
+        : {
+            providers: {
+              [providerId]: newKey,
+            },
+            [providerId]: newKey,
+          };
       const res = await apiPut("/api/settings/providers", payload);
       if (aborted) return;
 
@@ -374,18 +418,84 @@ export async function render(container) {
         const normalized = normalizeProvidersResponse(res);
         providerStates = normalized.providerStates;
         secretStorage = normalized.secretStorage;
+        if (normalized.providerStates.local?.base_url) {
+          localBaseUrlInput = normalized.providerStates.local.base_url;
+        }
       } else {
         await reloadProviders();
       }
-      showToast(`Saved ${providerId.toUpperCase()} API key.`, "success");
+      showToast(isLocal ? "Saved Local OpenAI-Compatible server settings." : `Saved ${providerId.toUpperCase()} API key.`, "success");
     } catch (err) {
       if (!aborted) {
-        showToast(`Failed to save ${providerId} key: ${err?.message || err}`, "error");
+        showToast(`Failed to save ${providerId} settings: ${err?.message || err}`, "error");
       }
     } finally {
       if (!aborted) {
         savingProviderId = "";
         renderView();
+      }
+    }
+  }
+
+  async function testProviderKeyInline(providerId) {
+    const isLocal = providerId === "local";
+    const rawKey = String(keyInputs[providerId] || "").trim();
+    const baseUrl = isLocal ? String(localBaseUrlInput || providerStates.local?.base_url || "").trim() : "";
+    const statusEl = container.querySelector(`[data-provider-test-status="${providerId}"]`);
+    const testBtn = container.querySelector(`[data-test-provider="${providerId}"]`);
+
+    if (!isLocal && !rawKey && !providerStates[providerId]?.configured) {
+      providerTestStatus[providerId] = { state: "fail", message: "Enter or save an API key first." };
+      if (statusEl) {
+        statusEl.style.color = "var(--status-warn, #f59e0b)";
+        statusEl.textContent = "Enter or save an API key first.";
+      }
+      return;
+    }
+
+    providerTestStatus[providerId] = { state: "testing", message: "Testing connection..." };
+    if (testBtn) {
+      testBtn.disabled = true;
+      testBtn.textContent = "Testing...";
+    }
+    if (statusEl) {
+      statusEl.style.color = "var(--text-muted, #94a3b8)";
+      statusEl.textContent = "Testing connection...";
+    }
+
+    try {
+      const payload = {};
+      if (rawKey) payload.api_key = rawKey;
+      if (isLocal && baseUrl) payload.base_url = baseUrl;
+      const res = await apiPost(`/api/settings/providers/${encodeURIComponent(providerId)}/test`, payload);
+      if (aborted) return;
+      if (res?.ok) {
+        const msg = `✓ ${res.message || "Connected"}`;
+        providerTestStatus[providerId] = { state: "pass", message: msg };
+        if (statusEl) {
+          statusEl.style.color = "var(--status-pass, #22c55e)";
+          statusEl.textContent = msg;
+        }
+      } else {
+        const msg = `✗ ${res?.error || "Connection failed."}`;
+        providerTestStatus[providerId] = { state: "fail", message: msg };
+        if (statusEl) {
+          statusEl.style.color = "var(--status-fail, #ef4444)";
+          statusEl.textContent = msg;
+        }
+      }
+    } catch (err) {
+      if (aborted) return;
+      const msg = `✗ ${err?.message || "Connection test failed."}`;
+      providerTestStatus[providerId] = { state: "fail", message: msg };
+      if (statusEl) {
+        statusEl.style.color = "var(--status-fail, #ef4444)";
+        statusEl.textContent = msg;
+      }
+    } finally {
+      if (!aborted && testBtn) {
+        testBtn.disabled = false;
+        testBtn.textContent = isLocal ? "Test Connection" : "Test Key";
       }
     }
   }
@@ -535,6 +645,9 @@ export async function render(container) {
     const parsed = normalizeProvidersResponse(res);
     providerStates = parsed.providerStates;
     defaults = parsed.defaults;
+    if (parsed.providerStates.local?.base_url) {
+      localBaseUrlInput = parsed.providerStates.local.base_url;
+    }
   }
 
   async function loadCalquesForLang(lang) {
@@ -597,17 +710,41 @@ export async function render(container) {
   }
 
   async function loadV6SystemData() {
-    const [oidcRes, tlsRes, winRes, dbRes] = await Promise.allSettled([
+    const [oidcRes, tlsRes, winRes, dbRes, shareRes] = await Promise.allSettled([
       apiGet("/api/auth/oidc/config"),
       apiGet("/api/security/tls"),
       apiGet("/api/scheduler/windows"),
       apiGet("/api/db/status"),
+      apiGet("/api/network/share"),
     ]);
     if (aborted) return;
     oidcConfig = settleResult(oidcRes);
     tlsState = settleResult(tlsRes);
     winSchedulerState = settleResult(winRes);
     dbStatus = settleResult(dbRes);
+    networkShare = settleResult(shareRes);
+  }
+
+  async function copyTextToClipboard(text, label = "URL") {
+    const val = String(text || "").trim();
+    if (!val) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(val);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = val;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      showToast(`Copied ${label} to clipboard.`, "success");
+    } catch {
+      showToast(`Could not copy ${label}.`, "warning");
+    }
   }
 
   function formatSizeBytes(bytes) {
@@ -1042,8 +1179,106 @@ export async function render(container) {
     `;
   }
 
+  function renderNetworkShareCard() {
+    const err = networkShare?._error;
+    const localUrl = String(networkShare?.local_url || "");
+    const lanUrl = String(networkShare?.lan_url || "");
+    const opdsUrl = String(networkShare?.opds_url || "");
+    const epubCount = Number(networkShare?.epub_count ?? 0);
+    const qrLanUrl = String(networkShare?.qr_lan_url || (lanUrl ? `/api/network/qr?text=${encodeURIComponent(lanUrl)}` : "/api/network/qr"));
+    const qrOpdsUrl = String(networkShare?.qr_opds_url || (opdsUrl ? `/api/network/qr?text=${encodeURIComponent(opdsUrl)}` : ""));
+
+    const renderUrlRow = (id, label, value) => `
+      <div style="display:flex; flex-direction:column; gap:0.2rem;">
+        <span style="font-size:0.75rem; color:var(--text-muted, #94a3b8);">${escapeHtml(label)}</span>
+        <div style="display:flex; gap:0.4rem; align-items:center;">
+          <input
+            id="${escapeHtml(id)}"
+            class="input font-mono"
+            type="text"
+            readonly
+            value="${escapeHtml(value)}"
+            style="flex:1; font-size:0.8rem; padding:0.35rem 0.55rem;"
+          />
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-copy-share-url="${escapeHtml(value)}"
+            data-copy-share-label="${escapeHtml(label)}"
+          >Copy</button>
+        </div>
+      </div>
+    `;
+
+    return `
+      <div class="card" id="settings-lan-share-card" style="display:flex; flex-direction:column; gap:0.85rem; margin-bottom:1rem;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+          <div>
+            <h2 style="margin:0; font-size:1.05rem;">LAN Share, Mobile QR &amp; OPDS Catalog</h2>
+            <p style="margin:0.2rem 0 0; font-size:0.82rem; color:var(--text-muted, #94a3b8);">
+              Read on phones/tablets over local Wi-Fi or subscribe from OPDS e-readers (KOReader, Moon+ Reader, Calibre, KyBook).
+            </p>
+          </div>
+          <div style="display:flex; align-items:center; gap:0.5rem;">
+            ${
+              !err && networkShare
+                ? `<span class="badge badge-pass">${escapeHtml(String(epubCount))} EPUB${epubCount === 1 ? "" : "s"} in OPDS</span>`
+                : ""
+            }
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-network-share" ${networkShareRefreshing ? "disabled" : ""}>
+              ${networkShareRefreshing ? "Refreshing..." : "Refresh"}
+            </button>
+          </div>
+        </div>
+
+        ${
+          err
+            ? renderUnavailableNotice(networkShare, "LAN Share & OPDS info unavailable.")
+            : !networkShare
+            ? `<p style="margin:0; font-size:0.83rem; color:var(--text-muted, #94a3b8);">Loading network share URLs...</p>`
+            : `
+              <div style="display:grid; grid-template-columns: minmax(260px, 1.4fr) auto; gap:1rem; align-items:center;">
+                <div style="display:flex; flex-direction:column; gap:0.65rem;">
+                  ${renderUrlRow("share-local-url", "Local URL (This PC)", localUrl)}
+                  ${renderUrlRow("share-lan-url", "LAN URL (Phone / Tablet PWA)", lanUrl)}
+                  ${renderUrlRow("share-opds-url", "OPDS Catalog URL (/opds)", opdsUrl)}
+                </div>
+                <div style="display:flex; gap:0.85rem; flex-wrap:wrap; justify-content:center;">
+                  <div style="display:flex; flex-direction:column; align-items:center; gap:0.3rem;">
+                    <img
+                      id="share-qr-lan-img"
+                      src="${escapeHtml(qrLanUrl)}"
+                      alt="Mobile LAN Reader QR code"
+                      style="width:128px; height:128px; background:#ffffff; padding:6px; border-radius:8px; border:1px solid var(--border-subtle, #334155); display:block;"
+                    />
+                    <span style="font-size:0.74rem; color:var(--text-muted, #94a3b8);">Scan: Mobile Reader</span>
+                  </div>
+                  ${
+                    qrOpdsUrl
+                      ? `
+                        <div style="display:flex; flex-direction:column; align-items:center; gap:0.3rem;">
+                          <img
+                            id="share-qr-opds-img"
+                            src="${escapeHtml(qrOpdsUrl)}"
+                            alt="OPDS Catalog QR code"
+                            style="width:128px; height:128px; background:#ffffff; padding:6px; border-radius:8px; border:1px solid var(--border-subtle, #334155); display:block;"
+                          />
+                          <span style="font-size:0.74rem; color:var(--text-muted, #94a3b8);">Scan: OPDS Feed</span>
+                        </div>
+                      `
+                      : ""
+                  }
+                </div>
+              </div>
+            `
+        }
+      </div>
+    `;
+  }
+
   function renderV6SystemSection() {
     return `
+      ${renderNetworkShareCard()}
       <div>
         <h2 style="margin:0 0 0.65rem; font-size:1.05rem;">System, Security &amp; Database</h2>
         <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap:1rem;">
@@ -1071,11 +1306,24 @@ export async function render(container) {
           </div>
           <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap:1rem;">
             ${PROVIDER_CARDS.map((card) => {
-              const state = providerStates[card.id] || { configured: false, masked: "" };
-              const badgeClass = state.configured ? "badge-pass" : "badge-muted";
+              const state = providerStates[card.id] || { configured: false, has_key: false, masked: "" };
+              const isLocal = Boolean(card.isLocal);
+              const badgeClass = isLocal
+                ? (state.base_url ? "badge-pass" : "badge-muted")
+                : (state.configured ? "badge-pass" : "badge-muted");
+              const badgeText = isLocal
+                ? (state.base_url ? "Endpoint Set" : "Default")
+                : (state.configured ? "Configured" : "Not Configured");
               const isSaving = savingProviderId === card.id;
               const isRemoving = removingProviderId === card.id;
               const isTesting = runningSmokeFor === card.id;
+              const testInfo = providerTestStatus[card.id] || null;
+              const testColor =
+                testInfo?.state === "pass"
+                  ? "var(--status-pass, #22c55e)"
+                  : testInfo?.state === "fail"
+                  ? "var(--status-fail, #ef4444)"
+                  : "var(--text-muted, #94a3b8)";
 
               return `
                 <div class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:0.75rem;">
@@ -1083,19 +1331,45 @@ export async function render(container) {
                     <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
                       <h3 style="margin:0; font-size:1rem;">${escapeHtml(card.name)}</h3>
                       <span class="badge ${badgeClass}">
-                        ${state.configured ? "Configured" : "Not Configured"}
+                        ${escapeHtml(badgeText)}
                       </span>
                     </div>
                     <div style="font-size:0.76rem; color:var(--text-muted, #94a3b8); margin-top:0.2rem;">
-                      <code>${escapeHtml(card.envVar)}</code> · Current:
-                      <code>${escapeHtml(state.masked || (state.configured ? "••••••" : "Not set"))}</code>
+                      ${
+                        isLocal
+                          ? `<code>LOCAL_BASE_URL</code>: <code>${escapeHtml(state.base_url || "http://127.0.0.1:8080/v1")}</code> · <code>LOCAL_API_KEY</code>: <code>${escapeHtml(state.masked || (state.has_key ? "••••••" : "Optional"))}</code>`
+                          : `<code>${escapeHtml(card.envVar)}</code> · Current: <code>${escapeHtml(state.masked || (state.configured ? "••••••" : "Not set"))}</code>`
+                      }
                     </div>
                     <p style="font-size:0.82rem; color:var(--text-muted, #94a3b8); margin:0.5rem 0 0.75rem;">
                       ${escapeHtml(card.description)}
                     </p>
 
+                    ${
+                      isLocal
+                        ? `
+                          <label for="local-base-url-input" style="font-size:0.82rem; display:block; margin-bottom:0.3rem;">
+                            Server Base URL (<code>LOCAL_BASE_URL</code>)
+                          </label>
+                          <input
+                            id="local-base-url-input"
+                            class="input font-mono"
+                            type="url"
+                            value="${escapeHtml(localBaseUrlInput)}"
+                            autocomplete="off"
+                            placeholder="http://127.0.0.1:8080/v1"
+                            style="width:100%; margin-bottom:0.6rem;"
+                          />
+                        `
+                        : ""
+                    }
+
                     <label for="key-input-${card.id}" style="font-size:0.82rem; display:block; margin-bottom:0.3rem;">
-                      Enter / Rotate Key (leave blank to keep existing)
+                      ${
+                        isLocal
+                          ? "Optional API Key (<code>LOCAL_API_KEY</code> — leave blank if not required)"
+                          : "Enter / Rotate Key (leave blank to keep existing)"
+                      }
                     </label>
                     <div style="display:flex; gap:0.4rem;">
                       <input
@@ -1105,7 +1379,7 @@ export async function render(container) {
                         type="${keyVisible[card.id] ? "text" : "password"}"
                         value="${escapeHtml(keyInputs[card.id])}"
                         autocomplete="off"
-                        placeholder="Leave blank to keep existing key"
+                        placeholder="${isLocal ? "Optional local server bearer key" : "Leave blank to keep existing key"}"
                         style="flex:1;"
                       />
                       <button
@@ -1117,10 +1391,15 @@ export async function render(container) {
                         ${keyVisible[card.id] ? "Hide" : "Show"}
                       </button>
                     </div>
+                    <div
+                      data-provider-test-status="${card.id}"
+                      style="font-size:0.78rem; margin-top:0.4rem; min-height:1.1em; color:${testColor};"
+                    >${testInfo ? escapeHtml(testInfo.message) : ""}</div>
                   </div>
 
                   <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.25rem;">
                     <button
+                      type="button"
                       class="btn btn-primary"
                       data-save-provider="${card.id}"
                       ${isSaving || isRemoving ? "disabled" : ""}
@@ -1128,13 +1407,23 @@ export async function render(container) {
                       ${isSaving ? "Saving..." : "Save"}
                     </button>
                     <button
-                      class="btn btn-danger"
-                      data-remove-provider="${card.id}"
-                      ${!state.configured || isSaving || isRemoving ? "disabled" : ""}
+                      type="button"
+                      class="btn btn-secondary"
+                      data-test-provider="${card.id}"
+                      ${isSaving || isRemoving ? "disabled" : ""}
                     >
-                      ${isRemoving ? "Removing..." : "Remove"}
+                      ${isLocal ? "Test Connection" : "Test Key"}
                     </button>
                     <button
+                      type="button"
+                      class="btn btn-danger"
+                      data-remove-provider="${card.id}"
+                      ${!(isLocal ? state.has_key : state.configured) || isSaving || isRemoving ? "disabled" : ""}
+                    >
+                      ${isRemoving ? "Removing..." : isLocal ? "Clear Key" : "Remove"}
+                    </button>
+                    <button
+                      type="button"
                       class="btn btn-secondary"
                       data-smoke-test="${card.id}"
                       ${runningSmokeFor ? "disabled" : ""}
@@ -1180,8 +1469,9 @@ export async function render(container) {
                   ["anthropic", "Anthropic Claude"],
                   ["gemini", "Google Gemini"],
                   ["deepseek", "DeepSeek"],
-                  ["openai", "OpenAI — GPT-5 / GPT-4o"],
+                  ["openai", "OpenAI — GPT-5 / GPT-6 / GPT-4o"],
                   ["openrouter", "OpenRouter (1-Key All Models)"],
+                  ["local", "Local OpenAI-Compatible Server"],
                 ]
                   .map(
                     ([p, label]) =>
@@ -1336,7 +1626,7 @@ export async function render(container) {
           <div class="tabs" role="tablist" aria-label="Settings Sections" style="margin-top:0.85rem; display:flex; gap:0.45rem; flex-wrap:wrap;">
             <button type="button" role="tab" aria-selected="${activeSettingsTab === "ai" ? "true" : "false"}" class="tab-btn ${activeSettingsTab === "ai" ? "active" : ""}" data-settings-tab="ai">AI &amp; Defaults</button>
             <button type="button" role="tab" aria-selected="${activeSettingsTab === "calques" ? "true" : "false"}" class="tab-btn ${activeSettingsTab === "calques" ? "active" : ""}" data-settings-tab="calques">Anti-Calques</button>
-            <button type="button" role="tab" aria-selected="${activeSettingsTab === "system" ? "true" : "false"}" class="tab-btn ${activeSettingsTab === "system" ? "active" : ""}" data-settings-tab="system">Security &amp; System</button>
+            <button type="button" role="tab" aria-selected="${activeSettingsTab === "system" ? "true" : "false"}" class="tab-btn ${activeSettingsTab === "system" ? "active" : ""}" data-settings-tab="system">Security, LAN &amp; System</button>
           </div>
         </div>
 
@@ -1424,6 +1714,10 @@ export async function render(container) {
       });
     });
 
+    container.querySelector("#local-base-url-input")?.addEventListener("input", (e) => {
+      localBaseUrlInput = e.target.value;
+    });
+
     container.querySelectorAll("[data-provider-key]").forEach((input) => {
       input.addEventListener("input", (e) => {
         const id = e.target.getAttribute("data-provider-key");
@@ -1446,6 +1740,13 @@ export async function render(container) {
       btn.addEventListener("click", () => {
         const id = btn.getAttribute("data-save-provider");
         if (id) saveProviderKey(id);
+      });
+    });
+
+    container.querySelectorAll("[data-test-provider]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-test-provider");
+        if (id) testProviderKeyInline(id);
       });
     });
 
@@ -1913,6 +2214,28 @@ export async function render(container) {
       );
     });
 
+    container.querySelectorAll("[data-copy-share-url]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.getAttribute("data-copy-share-url") || "";
+        const lbl = btn.getAttribute("data-copy-share-label") || "URL";
+        copyTextToClipboard(val, lbl);
+      });
+    });
+
+    container.querySelector("#btn-refresh-network-share")?.addEventListener("click", async () => {
+      if (networkShareRefreshing) return;
+      networkShareRefreshing = true;
+      renderView();
+      try {
+        networkShare = await apiGet("/api/network/share");
+      } catch (err) {
+        networkShare = { _error: err?.message || "Unavailable", _status: err?.status || 0 };
+      } finally {
+        networkShareRefreshing = false;
+        if (!aborted) renderView();
+      }
+    });
+
     container.querySelector("#v6-db-sync-btn")?.addEventListener("click", async () => {
       dbSyncBusy = true;
       renderView();
@@ -1951,6 +2274,9 @@ export async function render(container) {
     providerStates = parsedProviders.providerStates;
     defaults = parsedProviders.defaults;
     secretStorage = parsedProviders.secretStorage;
+    if (parsedProviders.providerStates.local?.base_url) {
+      localBaseUrlInput = parsedProviders.providerStates.local.base_url;
+    }
 
     renderView();
   } catch (err) {

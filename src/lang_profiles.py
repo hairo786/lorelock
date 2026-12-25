@@ -1062,6 +1062,91 @@ def get_language_profile(lang: str | None) -> LanguageProfile:
     return LANGUAGE_PROFILES[normalized]
 
 
+_CJK_LANG_CODES = frozenset({"zh", "ja", "ko"})
+_DENSE_WORD_TARGET_LANGS = frozenset({"de", "ru", "ar"})
+_LATIN_SOURCE_LANGS = frozenset({"en", "es", "fr", "de", "pt", "it", "id", "vi"})
+_NON_LATIN_TARGET_LANGS = frozenset({"zh", "ja", "ko", "ru", "ar"})
+_CJK_TO_CJK_TARGET_SCALE: dict[str, float] = {
+    "zh": 1.30,
+    "ja": 1.90,
+    "ko": 1.55,
+}
+_NON_CJK_TO_CJK_TARGET_SCALE: dict[str, float] = {
+    "zh": 1.80,
+    "ja": 2.40,
+    "ko": 2.00,
+}
+
+_LATIN_LEAK_SPAN_RE = re.compile(
+    r"[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]"
+    r"[A-Za-z0-9\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF \t,;:.!?'\"“”‘’()—–\-]*"
+    r"[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]"
+)
+_LATIN_LEAK_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]+"
+    r"(?:['’-][A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u1E00-\u1EFF]+)*(?![A-Za-z0-9])"
+)
+LATIN_LEAK_MIN_CONSECUTIVE_WORDS = 8
+
+
+def _target_completeness_scale(source_code: str, target_code: str) -> float:
+    """Compute multiplier adjusting English-baseline completeness ratio for target_code."""
+    if target_code == "en":
+        return 1.0
+    if target_code in _CJK_LANG_CODES:
+        if source_code in _CJK_LANG_CODES:
+            return _CJK_TO_CJK_TARGET_SCALE[target_code]
+        return _NON_CJK_TO_CJK_TARGET_SCALE[target_code]
+    if target_code in _DENSE_WORD_TARGET_LANGS:
+        return 0.85
+    return 1.0
+
+
+def get_completeness_min_ratio(source_lang: str, target_lang: str = "en") -> float:
+    """Return target-language-aware minimum completeness ratio for normal chapters."""
+    profile = get_language_profile(source_lang)
+    target_norm = normalize_target_lang(target_lang)
+    if target_norm == "en":
+        return profile.completeness_min_ratio
+    scale = _target_completeness_scale(profile.code, target_norm)
+    return round(profile.completeness_min_ratio * scale, 4)
+
+
+def get_completeness_short_min_ratio(source_lang: str, target_lang: str = "en") -> float:
+    """Return target-language-aware minimum completeness ratio for short chapters."""
+    profile = get_language_profile(source_lang)
+    target_norm = normalize_target_lang(target_lang)
+    if target_norm == "en":
+        return profile.completeness_short_min_ratio
+    scale = _target_completeness_scale(profile.code, target_norm)
+    return round(profile.completeness_short_min_ratio * scale, 4)
+
+
+def get_completeness_severe_ratio(source_lang: str, target_lang: str = "en") -> float:
+    """Return target-language-aware severe completeness threshold."""
+    profile = get_language_profile(source_lang)
+    target_norm = normalize_target_lang(target_lang)
+    if target_norm == "en":
+        return profile.completeness_severe_ratio
+    scale = _target_completeness_scale(profile.code, target_norm)
+    return round(profile.completeness_severe_ratio * scale, 4)
+
+
+def _find_latin_leak_runs(
+    text: str, *, min_words: int = LATIN_LEAK_MIN_CONSECUTIVE_WORDS
+) -> list[str]:
+    """Detect untranslated Latin-script sentence/paragraph runs (>= min_words consecutive words)."""
+    runs: list[str] = []
+    for match in _LATIN_LEAK_SPAN_RE.finditer(text):
+        span = match.group(0).strip()
+        if not span:
+            continue
+        words = _LATIN_LEAK_WORD_RE.findall(span)
+        if len(words) >= min_words:
+            runs.append(span)
+    return runs
+
+
 def count_source_chars(text: str, source_lang: str = "zh") -> int:
     """Count source-language script characters in text."""
     if not text:
@@ -1072,11 +1157,20 @@ def count_source_chars(text: str, source_lang: str = "zh") -> int:
     return len(profile.source_char_re.findall(text))
 
 
-def find_leaked_source_chars(text: str, source_lang: str = "zh") -> list[str]:
-    """Return genuine leftover source-script characters while ignoring kaomoji and riddle diagrams."""
+def find_leaked_source_chars(
+    text: str, source_lang: str = "zh", target_lang: str = "en"
+) -> list[str]:
+    """Return genuine leftover source characters (or Latin runs on non-Latin targets)."""
     if not text:
         return []
     profile = get_language_profile(source_lang)
+    target_norm = normalize_target_lang(target_lang)
+    if (
+        profile.code in _LATIN_SOURCE_LANGS
+        and target_norm in _NON_LATIN_TARGET_LANGS
+    ):
+        return _find_latin_leak_runs(text)
+
     leak_re = profile.leak_char_re
     allowed_face_chars = KAOMOJI_HANZI_CHARS | (
         KAOMOJI_KANA_FACE_CHARS if profile.code == "ja" else set()

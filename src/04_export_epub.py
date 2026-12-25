@@ -10,6 +10,7 @@ import sys
 import threading
 import urllib.parse
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -594,9 +595,12 @@ def load_illustrations_manifest(
             or entry.get("path")
             or ""
         ).strip()
-        if not rel_file:
+        if not rel_file or "\x00" in rel_file:
             continue
-        img_path = (cand_dir / rel_file).resolve()
+        try:
+            img_path = (cand_dir / rel_file).resolve()
+        except (OSError, ValueError):
+            continue
         if not img_path.is_relative_to(cand_resolved) or not img_path.is_file():
             continue
         ext = img_path.suffix.lower()
@@ -611,6 +615,7 @@ def load_illustrations_manifest(
                 "path": img_path,
                 "media_type": media_type,
                 "caption": caption,
+                "alt": str(entry.get("alt") or "").strip(),
             }
         )
     return by_chapter
@@ -752,6 +757,14 @@ def _render_epub_illustrations(illustrations: list[dict[str, Any]] | None) -> st
     return "\n".join(blocks)
 
 
+def _verify_xhtml_well_formed(xhtml: str, *, label: str = "chapter") -> None:
+    """Validate that a generated XHTML document parses as well-formed XML."""
+    try:
+        ET.fromstring(xhtml.encode("utf-8"))
+    except ET.ParseError as exc:
+        raise ValueError(f"Generated malformed XHTML for {label}: {exc}") from exc
+
+
 def format_chapter_xhtml(
     chapter: dict[str, Any],
     *,
@@ -790,6 +803,7 @@ def format_chapter_xhtml(
   </body>
 </html>
 """
+    _verify_xhtml_well_formed(xhtml, label=f"chapter {chapter.get('index', '?')}")
     return heading, xhtml
 
 

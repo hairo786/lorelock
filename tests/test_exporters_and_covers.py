@@ -277,8 +277,12 @@ class TestExporters(unittest.TestCase):
 
             html_diff = bi_html_diff.read_text(encoding="utf-8")
             self.assertIn("Paragraph count differs (ZH 3 / EN 2)", html_diff)
-            self.assertIn('<p class="empty-p">—</p>', html_diff)
+            # Gale-Church length-weighted DP merges the two short ZH paragraphs cleanly against EN para 1
+            self.assertIn("第一段。", html_diff)
+            self.assertIn("第二段。", html_diff)
             self.assertIn("第三段多余中文段落。", html_diff)
+            self.assertIn("First English paragraph.", html_diff)
+            self.assertIn("Second English paragraph.", html_diff)
 
             md_diff = bi_md_diff.read_text(encoding="utf-8")
             self.assertIn("> 第三段多余中文段落。", md_diff)

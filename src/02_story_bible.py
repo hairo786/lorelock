@@ -928,11 +928,11 @@ def _clean_evolution_notes(raw_notes: Any) -> list[EvolutionNote]:
 
 
 def _clean_relationships(raw_rels: Any) -> list[RelationshipEntry]:
-    """Normalize and deduplicate dyadic relationship entries by (source, target)."""
+    """Normalize and deduplicate chapter-versioned relationships by (source, target, chapter)."""
     if not isinstance(raw_rels, list):
         return []
     merged: list[RelationshipEntry] = []
-    index_by_pair: dict[tuple[str, str], int] = {}
+    index_by_key: dict[tuple[str, str, int], int] = {}
     for item in raw_rels:
         if isinstance(item, RelationshipEntry):
             src = item.source.strip()
@@ -953,22 +953,20 @@ def _clean_relationships(raw_rels: Any) -> list[RelationshipEntry]:
         if not src or not tgt:
             continue
         try:
-            ch_num = max(1, int(raw_ch))
+            ch_num = max(1, int(raw_ch or 1))
         except (TypeError, ValueError):
             ch_num = 1
-        pair_key = (src.lower(), tgt.lower())
-        if pair_key in index_by_pair:
-            existing = merged[index_by_pair[pair_key]]
+        triple_key = (src.lower(), tgt.lower(), ch_num)
+        if triple_key in index_by_key:
+            existing = merged[index_by_key[triple_key]]
             if not existing.relation and rel:
                 existing.relation = rel
             if addr and (not existing.address_form or len(addr) > len(existing.address_form)):
                 existing.address_form = addr
             if reg and (not existing.register or len(reg) > len(existing.register)):
                 existing.register = reg
-            if ch_num < existing.chapter:
-                existing.chapter = ch_num
         else:
-            index_by_pair[pair_key] = len(merged)
+            index_by_key[triple_key] = len(merged)
             merged.append(
                 RelationshipEntry(
                     source=src,
@@ -979,6 +977,7 @@ def _clean_relationships(raw_rels: Any) -> list[RelationshipEntry]:
                     chapter=ch_num,
                 )
             )
+    merged.sort(key=lambda r: (r.chapter, r.source, r.target))
     return merged
 
 
@@ -1631,18 +1630,24 @@ def merge_story_bible_delta(
             merged.lore_entries.append(new_lore)
             lore_by_zh[zh] = new_lore
 
-    # 5. Relationships (dedupe by (source, target), enrich address_form/register when richer)
-    rel_by_pair: dict[tuple[str, str], RelationshipEntry] = {
-        (r.source.strip().lower(), r.target.strip().lower()): r
-        for r in merged.relationships
-        if r.source.strip() and r.target.strip()
-    }
+    # 5. Relationships (preserve chapter-versioned evolution; dedupe by (source, target, chapter))
+    rel_by_key: dict[tuple[str, str, int], RelationshipEntry] = {}
+    for r in merged.relationships:
+        src_clean = r.source.strip()
+        tgt_clean = r.target.strip()
+        if not src_clean or not tgt_clean:
+            continue
+        try:
+            r_ch = max(1, int(r.chapter or 1))
+        except (TypeError, ValueError):
+            r_ch = 1
+        rel_by_key[(src_clean.lower(), tgt_clean.lower(), r_ch)] = r
+
     for rel in delta.relationships:
         src = rel.source.strip()
         tgt = rel.target.strip()
         if not src or not tgt:
             continue
-        pair_key = (src.lower(), tgt.lower())
         relation = rel.relation.strip()
         addr = rel.address_form.strip()
         reg = rel.register.strip()
@@ -1650,8 +1655,9 @@ def merge_story_bible_delta(
             rel.chapter,
             batch_start=inferred_batch_start,
         )
-        if pair_key in rel_by_pair:
-            existing_rel = rel_by_pair[pair_key]
+        triple_key = (src.lower(), tgt.lower(), rel_ch)
+        if triple_key in rel_by_key:
+            existing_rel = rel_by_key[triple_key]
             if not existing_rel.relation.strip() and relation:
                 existing_rel.relation = relation
             if addr and (
@@ -1664,8 +1670,6 @@ def merge_story_bible_delta(
                 or len(reg) > len(existing_rel.register.strip())
             ):
                 existing_rel.register = reg
-            if rel_ch < existing_rel.chapter:
-                existing_rel.chapter = rel_ch
         else:
             new_rel = RelationshipEntry(
                 source=src,
@@ -1676,7 +1680,8 @@ def merge_story_bible_delta(
                 chapter=rel_ch,
             )
             merged.relationships.append(new_rel)
-            rel_by_pair[pair_key] = new_rel
+            rel_by_key[triple_key] = new_rel
+    merged.relationships.sort(key=lambda r: (r.chapter, r.source, r.target))
 
     # 6. Chapter recaps (deduplicate by index, sort by index)
     recaps_by_index = {r.index: r for r in merged.chapter_recaps}
@@ -1858,9 +1863,10 @@ def build_spoiler_safe_tooltips(
                     char_first_by_token[tok.lower()] = first_ch
         char_records.append((char, first_ch, tokens))
 
-    # Filter relationships strictly to chapter <= ch_limit AND both known endpoints <= ch_limit
-    safe_relationships: list[dict[str, Any]] = []
-    for rel in data.get("relationships") or []:
+    # Filter relationships strictly to chapter <= ch_limit AND both known endpoints <= ch_limit,
+    # keeping only the latest chapter state per (source, target) pair up to ch_limit.
+    latest_rel_by_pair: dict[tuple[str, str], tuple[int, int, dict[str, Any]]] = {}
+    for pos, rel in enumerate(data.get("relationships") or []):
         if not isinstance(rel, dict):
             continue
         src = str(rel.get("source") or "").strip()
@@ -1868,7 +1874,7 @@ def build_spoiler_safe_tooltips(
         if not src or not tgt:
             continue
         try:
-            rel_ch = max(1, int(rel.get("chapter", 1)))
+            rel_ch = max(1, int(rel.get("chapter", 1) or 1))
         except (TypeError, ValueError):
             rel_ch = 1
         if rel_ch > ch_limit:
@@ -1879,16 +1885,26 @@ def build_spoiler_safe_tooltips(
             tgt_first is not None and tgt_first > ch_limit
         ):
             continue
-        safe_relationships.append(
-            {
-                "source": src,
-                "target": tgt,
-                "relation": str(rel.get("relation") or "").strip(),
-                "address_form": str(rel.get("address_form") or "").strip(),
-                "register": str(rel.get("register") or "").strip(),
-                "chapter": rel_ch,
-            }
+        rel_obj = {
+            "source": src,
+            "target": tgt,
+            "relation": str(rel.get("relation") or "").strip(),
+            "address_form": str(rel.get("address_form") or "").strip(),
+            "register": str(rel.get("register") or "").strip(),
+            "chapter": rel_ch,
+        }
+        pair_key = (src.lower(), tgt.lower())
+        prev = latest_rel_by_pair.get(pair_key)
+        if prev is None or rel_ch > prev[0] or (rel_ch == prev[0] and pos >= prev[1]):
+            latest_rel_by_pair[pair_key] = (rel_ch, pos, rel_obj)
+
+    safe_relationships: list[dict[str, Any]] = [
+        item[2]
+        for item in sorted(
+            latest_rel_by_pair.values(),
+            key=lambda x: (x[0], x[2]["source"], x[2]["target"]),
         )
+    ]
 
     terms_out: list[dict[str, Any]] = []
 
@@ -2053,11 +2069,19 @@ def _extract_address_form_snippet(clause: str) -> str:
     return cleaned[:80]
 
 
-def build_relationship_graph(bible: dict[str, Any]) -> dict[str, Any]:
-    """Build character graph (nodes, dyadic edges with address_notes fallback, and chapter timeline)."""
-    data = _as_bible_dict(bible)
+def build_relationship_graph(
+    bible: dict[str, Any],
+    current_chapter: int | None = None,
+) -> dict[str, Any]:
+    """Build character graph (nodes, dyadic edges with address_notes fallback, and chapter timeline).
 
-    nodes: list[dict[str, Any]] = []
+    When `current_chapter` is provided, filters nodes, edges, and timeline to `chapter <= current_chapter`
+    and selects the latest state per `(source, target)` pair up to `current_chapter`.
+    """
+    data = _as_bible_dict(bible)
+    ch_limit = int(current_chapter) if current_chapter is not None else None
+
+    all_nodes: list[dict[str, Any]] = []
     seen_node_ids: set[str] = set()
     char_lookup: dict[str, str] = {}
     node_meta_by_id: dict[str, dict[str, Any]] = {}
@@ -2088,12 +2112,18 @@ def build_relationship_graph(bible: dict[str, Any]) -> dict[str, Any]:
             "speech_style": str(char.get("speech_style") or "").strip(),
             "pronunciation": str(char.get("pronunciation") or "").strip(),
         }
-        nodes.append(node)
+        all_nodes.append(node)
         node_meta_by_id[node_id] = node
         char_raw_by_id[node_id] = char
         for tok in (zh, en, *aliases):
             if tok:
                 char_lookup.setdefault(tok.lower(), node_id)
+
+    nodes = (
+        [n for n in all_nodes if n["first_appearance_chapter"] <= ch_limit]
+        if ch_limit is not None
+        else all_nodes
+    )
 
     edges: list[dict[str, Any]] = []
     seen_edges: set[tuple[str, str, int]] = set()
@@ -2102,23 +2132,28 @@ def build_relationship_graph(bible: dict[str, Any]) -> dict[str, Any]:
     ]
 
     if raw_relationships:
-        for rel in raw_relationships:
-            raw_src = str(rel.get("source") or "").strip()
-            raw_tgt = str(rel.get("target") or "").strip()
-            if not raw_src or not raw_tgt:
-                continue
-            src_id = char_lookup.get(raw_src.lower(), raw_src)
-            tgt_id = char_lookup.get(raw_tgt.lower(), raw_tgt)
-            try:
-                ch_num = max(1, int(rel.get("chapter", 1) or 1))
-            except (TypeError, ValueError):
-                ch_num = 1
-            edge_key = (src_id.lower(), tgt_id.lower(), ch_num)
-            if edge_key in seen_edges:
-                continue
-            seen_edges.add(edge_key)
-            edges.append(
-                {
+        if ch_limit is not None:
+            latest_by_pair: dict[tuple[str, str], tuple[int, int, dict[str, Any]]] = {}
+            for pos, rel in enumerate(raw_relationships):
+                raw_src = str(rel.get("source") or "").strip()
+                raw_tgt = str(rel.get("target") or "").strip()
+                if not raw_src or not raw_tgt:
+                    continue
+                src_id = char_lookup.get(raw_src.lower(), raw_src)
+                tgt_id = char_lookup.get(raw_tgt.lower(), raw_tgt)
+                try:
+                    ch_num = max(1, int(rel.get("chapter", 1) or 1))
+                except (TypeError, ValueError):
+                    ch_num = 1
+                if ch_num > ch_limit:
+                    continue
+                src_meta = node_meta_by_id.get(src_id)
+                tgt_meta = node_meta_by_id.get(tgt_id)
+                if (src_meta and src_meta["first_appearance_chapter"] > ch_limit) or (
+                    tgt_meta and tgt_meta["first_appearance_chapter"] > ch_limit
+                ):
+                    continue
+                edge_obj = {
                     "source": src_id,
                     "target": tgt_id,
                     "relation": str(rel.get("relation") or "").strip(),
@@ -2126,7 +2161,44 @@ def build_relationship_graph(bible: dict[str, Any]) -> dict[str, Any]:
                     "register": str(rel.get("register") or "").strip(),
                     "chapter": ch_num,
                 }
-            )
+                pair_key = (src_id.lower(), tgt_id.lower())
+                prev = latest_by_pair.get(pair_key)
+                if prev is None or ch_num > prev[0] or (ch_num == prev[0] and pos >= prev[1]):
+                    latest_by_pair[pair_key] = (ch_num, pos, edge_obj)
+            edges = [
+                item[2]
+                for item in sorted(
+                    latest_by_pair.values(),
+                    key=lambda x: (x[0], x[2]["source"], x[2]["target"]),
+                )
+            ]
+        else:
+            for rel in raw_relationships:
+                raw_src = str(rel.get("source") or "").strip()
+                raw_tgt = str(rel.get("target") or "").strip()
+                if not raw_src or not raw_tgt:
+                    continue
+                src_id = char_lookup.get(raw_src.lower(), raw_src)
+                tgt_id = char_lookup.get(raw_tgt.lower(), raw_tgt)
+                try:
+                    ch_num = max(1, int(rel.get("chapter", 1) or 1))
+                except (TypeError, ValueError):
+                    ch_num = 1
+                edge_key = (src_id.lower(), tgt_id.lower(), ch_num)
+                if edge_key in seen_edges:
+                    continue
+                seen_edges.add(edge_key)
+                edges.append(
+                    {
+                        "source": src_id,
+                        "target": tgt_id,
+                        "relation": str(rel.get("relation") or "").strip(),
+                        "address_form": str(rel.get("address_form") or "").strip(),
+                        "register": str(rel.get("register") or "").strip(),
+                        "chapter": ch_num,
+                    }
+                )
+            edges.sort(key=lambda e: (e["chapter"], e["source"], e["target"]))
     else:
         # Fallback: infer dyadic edges from character address_notes so existing Story Bibles render rich graphs
         inferred_pairs: set[tuple[str, str]] = set()
@@ -2222,13 +2294,18 @@ def build_relationship_graph(bible: dict[str, Any]) -> dict[str, Any]:
             idx = int(recap["index"])
         except (TypeError, ValueError):
             continue
+        if ch_limit is not None and idx > ch_limit:
+            continue
         recap_by_chapter[idx] = str(recap.get("recap") or "").strip()
 
     milestones_by_chapter: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for node in nodes:
         raw_char = char_raw_by_id[node["id"]]
         for ev in _clean_evolution_notes(raw_char.get("evolution_notes") or []):
-            milestones_by_chapter[int(ev["chapter"])].append(
+            ev_ch = int(ev["chapter"])
+            if ch_limit is not None and ev_ch > ch_limit:
+                continue
+            milestones_by_chapter[ev_ch].append(
                 {
                     "character": node["label"],
                     "character_id": node["id"],
@@ -2926,6 +3003,21 @@ def _compute_pass1_cost_usd(
     u_in = max(0, int(in_tok) - c_in)
     if provider == "deepseek":
         # OpenAI/DeepSeek completion_tokens (`out_tok`) already includes reasoning_tokens (`thought_tok`).
+        ds_est = getattr(llm_client, "estimate_deepseek_cost", None)
+        if callable(ds_est):
+            return round(
+                float(
+                    ds_est(
+                        model,
+                        {
+                            "input": in_tok,
+                            "output": out_tok,
+                            "cached_input": c_in,
+                        },
+                    )
+                ),
+                6,
+            )
         return round(
             (u_in / 1_000_000) * llm_client.DEEPSEEK_INPUT_COST_PER_M
             + (c_in / 1_000_000) * llm_client.DEEPSEEK_CACHED_INPUT_COST_PER_M

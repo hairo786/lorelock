@@ -446,9 +446,97 @@ def _term_matches_normalized_blob(
     return norm_term in norm_blob
 
 
+def _parse_chapter_num(raw_val: Any, default: int = 1) -> int:
+    """Parse a positive 1-based chapter index, falling back to `default`."""
+    try:
+        val = int(raw_val) if raw_val is not None else default
+        return max(1, val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _filter_temporal_relationships(
+    relationships: list[Any],
+    current_chapter_index: int | None,
+) -> list[dict[str, Any]]:
+    """Filter relationships to chapter <= current_chapter_index, picking latest state per (source, target)."""
+    if current_chapter_index is None:
+        out: list[dict[str, Any]] = []
+        for raw_rel in relationships or []:
+            rel = raw_rel.model_dump() if hasattr(raw_rel, "model_dump") else raw_rel
+            if isinstance(rel, dict):
+                out.append(rel)
+        return out
+
+    limit = int(current_chapter_index)
+    best_by_pair: dict[tuple[str, str], tuple[int, int, dict[str, Any]]] = {}
+    for pos, raw_rel in enumerate(relationships or []):
+        rel = raw_rel.model_dump() if hasattr(raw_rel, "model_dump") else raw_rel
+        if not isinstance(rel, dict):
+            continue
+        src = str(rel.get("source") or "").strip()
+        tgt = str(rel.get("target") or "").strip()
+        if not src or not tgt:
+            continue
+        rel_ch = _parse_chapter_num(rel.get("chapter", 1), default=1)
+        if rel_ch > limit:
+            continue
+        pair_key = (src.lower(), tgt.lower())
+        prev = best_by_pair.get(pair_key)
+        if prev is None or rel_ch > prev[0] or (rel_ch == prev[0] and pos >= prev[1]):
+            best_by_pair[pair_key] = (rel_ch, pos, rel)
+    return [
+        entry
+        for _, _, entry in sorted(
+            best_by_pair.values(),
+            key=lambda item: (
+                item[0],
+                str(item[2].get("source") or ""),
+                str(item[2].get("target") or ""),
+            ),
+        )
+    ]
+
+
+def _filter_character_evolution_notes(
+    char: dict[str, Any],
+    current_chapter_index: int | None,
+    *,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """Return up to `limit` most recent character evolution notes with chapter <= current_chapter_index."""
+    raw_notes = char.get("evolution_notes") or []
+    if not isinstance(raw_notes, list) or not raw_notes:
+        return []
+    cleaned: list[dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    for item in raw_notes:
+        if isinstance(item, dict):
+            raw_ch = item.get("chapter", 1)
+            raw_note = item.get("note", "")
+        else:
+            raw_ch = getattr(item, "chapter", 1)
+            raw_note = getattr(item, "note", "")
+        note_text = str(raw_note or "").strip()
+        if not note_text:
+            continue
+        ch_num = _parse_chapter_num(raw_ch, default=1)
+        if current_chapter_index is not None and ch_num > int(current_chapter_index):
+            continue
+        dedup_key = (ch_num, note_text.lower())
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        cleaned.append({"chapter": ch_num, "note": note_text})
+    cleaned.sort(key=lambda n: n["chapter"])
+    return cleaned[-limit:] if limit > 0 else cleaned
+
+
 def match_bible_entries(
     source_blob: str,
     bible: dict[str, Any],
+    *,
+    current_chapter_index: int | None = None,
 ) -> dict[str, Any]:
     """Match Story Bible entries using NFKC normalization, word boundaries, and longest-match-first masking."""
     norm_blob = unicodedata.normalize("NFKC", source_blob or "")
@@ -604,6 +692,11 @@ def match_bible_entries(
         seen_rel_keys.add(dedup)
         matched_relationships.append(rel)
 
+    if current_chapter_index is not None:
+        matched_relationships = _filter_temporal_relationships(
+            matched_relationships, current_chapter_index
+        )
+
     return {
         "characters": matched_characters,
         "hierarchies": matched_hierarchies,
@@ -633,8 +726,43 @@ def build_chapter_context(
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
 
     world_profile = bible.get("world_profile", {})
-    prev_recap = recap_by_index.get(index - 1)
-    matched = match_bible_entries(source_blob, bible)
+    rolling_recaps: list[dict[str, Any]] = []
+    for prev_idx in (index - 3, index - 2, index - 1):
+        if prev_idx >= 1:
+            recap_text = str(recap_by_index.get(prev_idx) or "").strip()
+            if recap_text:
+                rolling_recaps.append({"index": prev_idx, "recap": recap_text})
+
+    if len(rolling_recaps) > 1:
+        prev_recap: str | None = "\n".join(
+            f"Ch. {item['index']}: {item['recap']}" for item in rolling_recaps
+        )
+    elif len(rolling_recaps) == 1:
+        prev_recap = (
+            rolling_recaps[0]["recap"]
+            if rolling_recaps[0]["index"] == index - 1
+            else f"Ch. {rolling_recaps[0]['index']}: {rolling_recaps[0]['recap']}"
+        )
+    else:
+        prev_recap = None
+
+    matched = match_bible_entries(
+        source_blob, bible, current_chapter_index=index
+    )
+    scoped_characters: list[dict[str, Any]] = []
+    for char in matched["characters"]:
+        if isinstance(char, dict) and char.get("evolution_notes"):
+            scoped_characters.append(
+                {
+                    **char,
+                    "evolution_notes": _filter_character_evolution_notes(
+                        char, index, limit=3
+                    ),
+                }
+            )
+        else:
+            scoped_characters.append(char)
+
     if calques is not None:
         calque_map = calques
     elif resolved_target == "en":
@@ -643,7 +771,7 @@ def build_chapter_context(
         calque_map = {}
 
     locked_source_keys: set[str] = set()
-    for char in matched["characters"]:
+    for char in scoped_characters:
         ck = _term_match_key(str(char.get("zh", "")))
         if ck:
             locked_source_keys.add(ck)
@@ -668,6 +796,30 @@ def build_chapter_context(
         and _term_match_key(zh) not in locked_source_keys
         and _term_matches_normalized_blob(zh, norm_blob, norm_blob_lower)
     ]
+
+    matched_tm_entries: list[dict[str, str]] = []
+    seen_tm_keys: set[str] = set()
+    for raw_tm in (bible.get("translation_memory") or []) if isinstance(bible, dict) else []:
+        if not isinstance(raw_tm, dict):
+            continue
+        tm_src = str(raw_tm.get("source") or "").strip()
+        tm_tgt = str(raw_tm.get("target") or "").strip()
+        if not tm_src or not tm_tgt:
+            continue
+        tm_key = _term_match_key(tm_src)
+        if not tm_key or tm_key in seen_tm_keys:
+            continue
+        if _term_matches_normalized_blob(tm_src, norm_blob, norm_blob_lower):
+            seen_tm_keys.add(tm_key)
+            tm_note = str(
+                raw_tm.get("note")
+                if raw_tm.get("note") is not None
+                else (raw_tm.get("notes") or "")
+            ).strip()
+            matched_tm_entries.append(
+                {"source": tm_src, "target": tm_tgt, "note": tm_note}
+            )
+
     cleaned_preview = (
         re.sub(r"\s+", " ", str(next_chapter_preview)).strip() or None
         if next_chapter_preview
@@ -691,12 +843,14 @@ def build_chapter_context(
             "naming_rules": world_profile.get("naming_rules", ""),
         },
         "prev_recap": prev_recap,
+        "prev_recaps": rolling_recaps,
         "next_chapter_preview": cleaned_preview,
-        "characters": matched["characters"],
+        "characters": scoped_characters,
         "matched_relationships": matched["matched_relationships"],
         "hierarchies": matched["hierarchies"],
         "lore_entries": matched["lore_entries"],
         "required_glossary": matched["required_glossary"],
+        "tm_entries": matched_tm_entries,
         "calques": matched_calques,
         "scout_notes": [dict(n) for n in (scout_notes or []) if isinstance(n, dict)],
     }
@@ -853,22 +1007,46 @@ def build_translation_prompt(
     *,
     target_lang: str = "en",
     style_guidance: str = "",
+    cached_prefix: str = "",
 ) -> str:
-    """Format chapter source text and filtered Story Bible context into a prompt."""
+    """Format chapter source text and filtered Story Bible context into a prompt.
+
+    When `cached_prefix` is non-empty, omits static World Profile and already-cached
+    hierarchy/lore definitions verbatim and emits only the active-chapter delta.
+    """
     wp = context["world_profile"]
     resolved_target = lang_profiles.normalize_target_lang(target_lang)
-    sections: list[str] = [
-        "=== WORLD PROFILE ===",
-        f"Genre: {wp['genre']}",
-        f"Tone: {wp['tone']}",
-        f"Naming Rules: {wp['naming_rules']}",
-    ]
-    if resolved_target != "en":
-        t_profile = lang_profiles.get_target_language_profile(resolved_target)
-        sections.append(
-            f"Target Language: {t_profile.name} ({t_profile.native_name})"
-        )
-    sections.append("")
+    eff_cached_prefix = str(cached_prefix or "").strip()
+    current_chapter_index: int | None = (
+        int(chapter["index"])
+        if isinstance(chapter, dict) and chapter.get("index") is not None
+        else None
+    )
+
+    if eff_cached_prefix:
+        sections: list[str] = [
+            "[Static World Profile & Locked Book Glossary provided in cached system prefix]",
+        ]
+        if resolved_target != "en":
+            t_profile = lang_profiles.get_target_language_profile(resolved_target)
+            if f"Target Language: {t_profile.name}" not in eff_cached_prefix:
+                sections.append(
+                    f"Target Language: {t_profile.name} ({t_profile.native_name})"
+                )
+        sections.append("")
+    else:
+        sections = [
+            "=== WORLD PROFILE ===",
+            f"Genre: {wp['genre']}",
+            f"Tone: {wp['tone']}",
+            f"Naming Rules: {wp['naming_rules']}",
+        ]
+        if resolved_target != "en":
+            t_profile = lang_profiles.get_target_language_profile(resolved_target)
+            sections.append(
+                f"Target Language: {t_profile.name} ({t_profile.native_name})"
+            )
+        sections.append("")
 
     eff_style = str(style_guidance or context.get("style_guidance") or "").strip()
     if eff_style:
@@ -880,30 +1058,128 @@ def build_translation_prompt(
             ]
         )
 
-    if context["prev_recap"]:
+    recap_suppressed = "prev_recap" in context and not context.get("prev_recap")
+    rolling_recaps = (
+        []
+        if recap_suppressed
+        else [
+            r
+            for r in (context.get("prev_recaps") or [])
+            if isinstance(r, dict)
+            and r.get("index") is not None
+            and str(r.get("recap") or "").strip()
+        ]
+    )
+    if rolling_recaps:
+        if len(rolling_recaps) == 1:
+            recap_ch = int(rolling_recaps[0]["index"])
+            recap_body = str(rolling_recaps[0]["recap"]).strip()
+            if current_chapter_index is None or recap_ch == current_chapter_index - 1:
+                rendered_recap = recap_body
+            else:
+                rendered_recap = f"Ch. {recap_ch}: {recap_body}"
+            sections.extend(
+                [
+                    f"=== PREVIOUS CHAPTER RECAP (Chapter {recap_ch}) ===",
+                    rendered_recap,
+                    "",
+                ]
+            )
+        else:
+            first_ch = int(rolling_recaps[0]["index"])
+            last_ch = int(rolling_recaps[-1]["index"])
+            sections.append(
+                f"=== PREVIOUS CHAPTER RECAPS (Chapters {first_ch}–{last_ch}) ==="
+            )
+            for item in rolling_recaps:
+                sections.append(
+                    f"Ch. {int(item['index'])}: {str(item['recap']).strip()}"
+                )
+            sections.append("")
+    elif context.get("prev_recap"):
+        prev_ch_label = (
+            current_chapter_index - 1 if current_chapter_index is not None else 0
+        )
         sections.extend(
             [
-                f"=== PREVIOUS CHAPTER RECAP (Chapter {int(chapter['index']) - 1}) ===",
-                context["prev_recap"],
+                f"=== PREVIOUS CHAPTER RECAP (Chapter {prev_ch_label}) ===",
+                str(context["prev_recap"]),
                 "",
             ]
         )
 
     if context["characters"]:
-        sections.append("=== LOCKED CHARACTERS (USE EXACT NAMES & GENDERS) ===")
-        for char in context["characters"]:
-            aliases = ", ".join(char.get("aliases", [])) or "none"
-            speech_style = str(char.get("speech_style", "")).strip()
-            style_part = f" | speech_style: {speech_style}" if speech_style else ""
-            char_en = qa_utils.normalize_brackets(str(char.get("en", ""))).strip()
-            ref_tag = "" if _is_strict_entry(char) else " [reference]"
-            sections.append(
-                f"- {char['zh']} -> {char_en}{ref_tag} | gender: {char.get('gender', 'unknown')} | "
-                f"aliases: {aliases} | role: {char.get('role', '')}{style_part} | address: {char.get('address_notes', '')}"
-            )
-        sections.append("")
+        if eff_cached_prefix:
+            char_delta_lines: list[str] = []
+            for char in context["characters"]:
+                char_zh = str(char.get("zh", "")).strip()
+                char_en = qa_utils.normalize_brackets(str(char.get("en", ""))).strip()
+                ref_tag = "" if _is_strict_entry(char) else " [reference]"
+                speech_style = str(char.get("speech_style", "")).strip()
+                role = str(char.get("role", "")).strip()
+                address_notes = str(char.get("address_notes", "")).strip()
+                recent_evo = _filter_character_evolution_notes(
+                    char, current_chapter_index, limit=3
+                )
+                evo_str = "; ".join(
+                    f"Ch. {n['chapter']}: {n['note']}" for n in recent_evo
+                )
+                in_cache = bool(
+                    char_zh and char_en and f"- {char_zh} -> {char_en}" in eff_cached_prefix
+                )
+                if in_cache:
+                    delta_parts = [f"- {char_zh} -> {char_en}{ref_tag}"]
+                    if role:
+                        delta_parts.append(f"role: {role}")
+                    if speech_style:
+                        delta_parts.append(f"speech_style: {speech_style}")
+                    if address_notes:
+                        delta_parts.append(f"address: {address_notes}")
+                    if evo_str:
+                        delta_parts.append(f"evolution: {evo_str}")
+                    if len(delta_parts) > 1:
+                        char_delta_lines.append(" | ".join(delta_parts))
+                else:
+                    aliases = ", ".join(char.get("aliases", [])) or "none"
+                    style_part = f" | speech_style: {speech_style}" if speech_style else ""
+                    evo_part = f" | evolution: {evo_str}" if evo_str else ""
+                    char_delta_lines.append(
+                        f"- {char['zh']} -> {char_en}{ref_tag} | gender: {char.get('gender', 'unknown')} | "
+                        f"aliases: {aliases} | role: {role}{style_part} | address: {address_notes}{evo_part}"
+                    )
+            if char_delta_lines:
+                sections.append("=== ACTIVE CHAPTER CHARACTER NOTES ===")
+                sections.extend(char_delta_lines)
+                sections.append("")
+        else:
+            sections.append("=== LOCKED CHARACTERS (USE EXACT NAMES & GENDERS) ===")
+            for char in context["characters"]:
+                aliases = ", ".join(char.get("aliases", [])) or "none"
+                speech_style = str(char.get("speech_style", "")).strip()
+                style_part = f" | speech_style: {speech_style}" if speech_style else ""
+                char_en = qa_utils.normalize_brackets(str(char.get("en", ""))).strip()
+                ref_tag = "" if _is_strict_entry(char) else " [reference]"
+                recent_evo = _filter_character_evolution_notes(
+                    char, current_chapter_index, limit=3
+                )
+                evo_part = (
+                    " | evolution: "
+                    + "; ".join(f"Ch. {n['chapter']}: {n['note']}" for n in recent_evo)
+                    if recent_evo
+                    else ""
+                )
+                sections.append(
+                    f"- {char['zh']} -> {char_en}{ref_tag} | gender: {char.get('gender', 'unknown')} | "
+                    f"aliases: {aliases} | role: {char.get('role', '')}{style_part} | address: {char.get('address_notes', '')}{evo_part}"
+                )
+            sections.append("")
 
-    matched_rels = context.get("matched_relationships") or context.get("relationships") or []
+    raw_matched_rels = (
+        context.get("matched_relationships") or context.get("relationships") or []
+    )
+    matched_rels = _filter_temporal_relationships(
+        raw_matched_rels, current_chapter_index
+    )
     if matched_rels:
         char_display: dict[str, str] = {}
         for char in context.get("characters") or []:
@@ -952,26 +1228,86 @@ def build_translation_prompt(
             sections.append("")
 
     if context["hierarchies"]:
-        sections.append("=== LOCKED HIERARCHY LADDERS (LOWEST TO HIGHEST) ===")
-        for ladder in context["hierarchies"]:
-            ladder_strict = _is_strict_entry(ladder)
-            tiers_str = " -> ".join(
-                f"{tier.get('order', 0)}. {tier['zh']} = {qa_utils.normalize_brackets(str(tier.get('en', ''))).strip()}"
-                + ("" if (ladder_strict and _is_strict_entry(tier)) else " [reference]")
-                for tier in ladder["tiers"]
-            )
-            sections.append(f"- {ladder['name']}: {tiers_str}")
-        sections.append("")
+        hierarchies_to_render = context["hierarchies"]
+        if eff_cached_prefix:
+            uncached_hierarchies: list[dict[str, Any]] = []
+            for ladder in context["hierarchies"]:
+                tiers = ladder.get("tiers") or []
+                tier_checks = [
+                    (
+                        str(t.get("zh", "")).strip(),
+                        qa_utils.normalize_brackets(str(t.get("en", ""))).strip(),
+                    )
+                    for t in tiers
+                    if str(t.get("zh", "")).strip()
+                ]
+                all_cached = bool(tier_checks) and all(
+                    (
+                        f"{t_zh}={t_en}" in eff_cached_prefix
+                        or f"{t_zh} -> {t_en}" in eff_cached_prefix
+                    )
+                    for t_zh, t_en in tier_checks
+                )
+                if not all_cached:
+                    uncached_hierarchies.append(ladder)
+            hierarchies_to_render = uncached_hierarchies
+        if hierarchies_to_render:
+            sections.append("=== LOCKED HIERARCHY LADDERS (LOWEST TO HIGHEST) ===")
+            for ladder in hierarchies_to_render:
+                ladder_strict = _is_strict_entry(ladder)
+                tiers_str = " -> ".join(
+                    f"{tier.get('order', 0)}. {tier['zh']} = {qa_utils.normalize_brackets(str(tier.get('en', ''))).strip()}"
+                    + ("" if (ladder_strict and _is_strict_entry(tier)) else " [reference]")
+                    for tier in ladder["tiers"]
+                )
+                sections.append(f"- {ladder['name']}: {tiers_str}")
+            sections.append("")
 
     if context["lore_entries"]:
-        sections.append("=== LOCKED LORE TERMS ===")
-        for entry in context["lore_entries"]:
-            entry_en = qa_utils.normalize_brackets(str(entry.get("en", ""))).strip()
-            ref_tag = "" if _is_strict_entry(entry) else " [reference]"
-            sections.append(
-                f"- {entry['zh']} -> {entry_en}{ref_tag} [{entry.get('topic', 'lore')}]: {entry.get('usage_note', '')}"
-            )
-        sections.append("")
+        lore_to_render = context["lore_entries"]
+        if eff_cached_prefix:
+            uncached_lore: list[dict[str, Any]] = []
+            for entry in context["lore_entries"]:
+                entry_zh = str(entry.get("zh", "")).strip()
+                entry_en = qa_utils.normalize_brackets(str(entry.get("en", ""))).strip()
+                if not (
+                    entry_zh
+                    and entry_en
+                    and f"- {entry_zh} -> {entry_en}" in eff_cached_prefix
+                ):
+                    uncached_lore.append(entry)
+            lore_to_render = uncached_lore
+        if lore_to_render:
+            sections.append("=== LOCKED LORE TERMS ===")
+            for entry in lore_to_render:
+                entry_en = qa_utils.normalize_brackets(str(entry.get("en", ""))).strip()
+                ref_tag = "" if _is_strict_entry(entry) else " [reference]"
+                sections.append(
+                    f"- {entry['zh']} -> {entry_en}{ref_tag} [{entry.get('topic', 'lore')}]: {entry.get('usage_note', '')}"
+                )
+            sections.append("")
+
+    tm_entries = context.get("tm_entries") or []
+    if tm_entries:
+        tm_lines: list[str] = []
+        for tm in tm_entries:
+            if not isinstance(tm, dict):
+                continue
+            tm_src = str(tm.get("source") or "").strip()
+            tm_tgt = qa_utils.normalize_brackets(str(tm.get("target") or "")).strip()
+            if not tm_src or not tm_tgt:
+                continue
+            tm_note = str(
+                tm.get("note")
+                if tm.get("note") is not None
+                else (tm.get("notes") or "")
+            ).strip()
+            note_part = f" ({tm_note})" if tm_note else ""
+            tm_lines.append(f"- {tm_src} -> {tm_tgt}{note_part}")
+        if tm_lines:
+            sections.append("=== SERIES TRANSLATION MEMORY (LOCKED PHRASES) ===")
+            sections.extend(tm_lines)
+            sections.append("")
 
     if context.get("scout_notes"):
         sections.append("=== SUBTEXT, PUNS & CULTURAL NOTES (THIS CHAPTER) ===")
@@ -1036,6 +1372,7 @@ def build_chapter_prompt_preview(
     target_lang: str = "en",
     lookahead_pct: float = DEFAULT_LOOKAHEAD_PCT,
     style_guidance: str = "",
+    cached_prefix: str = "",
 ) -> dict[str, Any]:
     """Build a zero-cost preview of system_instruction, user_prompt, context, and prompt stats."""
     resolved_lang = _resolve_chapter_source_lang(chapter, source_lang)
@@ -1062,6 +1399,7 @@ def build_chapter_prompt_preview(
         qa_feedback=None,
         target_lang=resolved_target,
         style_guidance=style_guidance,
+        cached_prefix=cached_prefix,
     )
     total_chars = len(system_instruction) + len(user_prompt)
     stats = {
@@ -1070,6 +1408,7 @@ def build_chapter_prompt_preview(
         "hierarchies": len(context["hierarchies"]),
         "lore_entries": len(context["lore_entries"]),
         "required_glossary": len(context["required_glossary"]),
+        "tm_entries": len(context.get("tm_entries") or []),
         "calques": len(context["calques"]),
         "scout_notes": len(context["scout_notes"]),
         "has_prev_recap": bool(context.get("prev_recap")),

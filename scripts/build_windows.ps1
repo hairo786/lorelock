@@ -4,7 +4,7 @@ Builds LoreLockStudio.exe via PyInstaller and packages a clean portable Windows 
 #>
 
 param(
-    [string]$Version = "1.5.0",
+    [string]$Version = "1.6.0",
     [string]$PythonExe = "",
     [switch]$SkipZip,
     [switch]$ZipOnly
