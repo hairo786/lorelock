@@ -1,6 +1,6 @@
-# LoreLock Studio v1.5 — User Help Guide
+# LoreLock Studio v1.6 — User Help Guide
 
-Welcome to **LoreLock Studio**! This plain-English guide walks you through installing the app on Windows, trying the built-in sample book (no API key required), setting up an AI key, translating your first book with automatic prompt-caching discounts, reading offline or exporting to e-readers / Anki / Read-Along audiobooks, and keeping your library safe.
+Welcome to **LoreLock Studio**! This plain-English guide walks you through installing the app on Windows, trying the built-in sample book (no API key required), setting up an AI key, translating your first book with automatic prompt-caching discounts, reading offline or exporting to e-readers / Anki / Read-Along audiobooks, and keeping your library safe. See **[CHANGELOG.md](../CHANGELOG.md)** for the full release history.
 
 ---
 
@@ -22,11 +22,11 @@ Welcome to **LoreLock Studio**! This plain-English guide walks you through insta
 ## 1. Installing LoreLock on Windows
 
 ### Option A: Windows Setup Installer (Fastest)
-1. Go to the [GitHub Releases](https://github.com/hairo786/lorelock/releases) page and download **`LoreLockStudio-v1.5.0-Setup.exe`** (when provided in the release).
+1. Go to the [GitHub Releases](https://github.com/hairo786/lorelock/releases) page and download **`LoreLockStudio-v1.6.0-Setup.exe`** (when provided in the release).
 2. Double-click the installer to install per-user into `%LOCALAPPDATA%\LoreLock\App` (no Windows admin password required). It adds **LoreLock Studio** to your Desktop and Start Menu while keeping your personal books, covers, and encrypted keys safe in `%LOCALAPPDATA%\LoreLock`.
 
 ### Option B: Portable Windows ZIP
-1. Download **`LoreLockStudio-v1.5.0-Windows.zip`** from the [GitHub Releases](https://github.com/hairo786/lorelock/releases) page.
+1. Download **`LoreLockStudio-v1.6.0-Windows.zip`** from the [GitHub Releases](https://github.com/hairo786/lorelock/releases) page.
 2. Right-click the downloaded ZIP file and choose **Extract All…** (do **not** run files directly from inside the compressed ZIP preview).
 3. Open the extracted folder and double-click **`Install-LoreLock.bat`**.
    - Copies the app into `%LOCALAPPDATA%\LoreLock\App` and creates **LoreLock Studio** shortcuts on your **Desktop** and **Start Menu**.
@@ -34,13 +34,13 @@ Welcome to **LoreLock Studio**! This plain-English guide walks you through insta
 4. Double-click **LoreLock Studio** on your Desktop to open it.
 
 ### Windows SmartScreen ("Windows protected your PC")
-When running an unsigned community build on Windows, SmartScreen may pop up the first time you launch `LoreLockStudio-v1.5.0-Setup.exe`, `Install-LoreLock.bat`, or `LoreLockStudio.exe`:
+When running an unsigned community build on Windows, SmartScreen may pop up the first time you launch `LoreLockStudio-v1.6.0-Setup.exe`, `Install-LoreLock.bat`, or `LoreLockStudio.exe`:
 - Click **More info** → **Run anyway**.
 - Want to double-check your download wasn't altered? Download the `.sha256` file from the same release and run in PowerShell:
   ```powershell
-  Get-FileHash .\LoreLockStudio-v1.5.0-Windows.zip -Algorithm SHA256
+  Get-FileHash .\LoreLockStudio-v1.6.0-Windows.zip -Algorithm SHA256
   ```
-  Compare the printed hash with the contents of `LoreLockStudio-v1.5.0-Windows.zip.sha256`.
+  Compare the printed hash with the contents of `LoreLockStudio-v1.6.0-Windows.zip.sha256`.
 
 ---
 
@@ -141,11 +141,11 @@ Open **Translate & Export** (Simple Mode) or **Tools & Export ▾** (Advanced Re
 - **Bilingual EPUB 3 (Language Learners):** Choose **Interleaved** (source paragraph above translation) or **Tap-to-Reveal** (`<details>` collapsible original text), complete with automatic **Pinyin / Furigana `<ruby>`** pronunciation marks and spoiler-safe Story Bible footnotes.
 - **Anki Flashcards (`.tsv`):** Exports a ready-to-import UTF-8 tab-separated deck (`Front`, `Back`, `Reading`, `Context`, `Tags`) combining your Story Bible vocabulary and saved reader highlights.
 - **Synchronized EPUB 3 Read-Along (SMIL):** Combines your chapter text with synthesized audio and SMIL 3.0 Media Overlays so Apple Books, Thorium Reader, and PocketBook highlight each sentence in sync with narration. When chapter audio exists, LoreLock's own web Reader also displays a **Live Read-Along** bar with clickable sentence jump-to-seek!
-- **Multi-Voice Neural Audiobooks (`M4B` / `MP3 ZIP`) — 9 TTS Backends:**
+- **Multi-Voice Neural Audiobooks (`M4B` / `MP3 ZIP`) — 10 TTS Backends:**
   - **Bundled free Microsoft Edge Neural TTS** (included directly in the Windows release — works out of the box with no extra install).
-  - **Offline / Local engines:** **Qwen3-TTS** (local voice design), **Piper**, **Kokoro**, and **Windows SAPI**.
-  - **Cloud / Self-Hosted:** **OpenAI**, **Gemini**, **ElevenLabs**, and OpenAI-compatible servers (Fish Speech, XTTS, Chatterbox).
-  - Includes automatic **Story Bible character casting**, dialogue speaker attribution, **`loudnorm` loudness mastering**, and resumable per-chapter segment caching. *(If cloning a real person's voice, ensure you have their consent.)*
+  - **Offline / Local engines:** **Chatterbox** (local zero-shot voice cloning), **Qwen3-TTS** (local voice design), **Piper**, **Kokoro**, and **Windows SAPI**.
+  - **Cloud / Self-Hosted:** **OpenAI**, **Gemini**, **ElevenLabs**, and OpenAI-compatible servers (Fish Speech, XTTS, custom endpoints).
+  - Includes **parallel chapter synthesis** (`1–4` workers in UI), automatic **Story Bible character casting**, dialogue speaker attribution, **`loudnorm` loudness mastering**, and resumable per-chapter segment caching. *(If cloning a real person's voice, ensure you have their consent.)*
 
 ---
 
@@ -217,7 +217,7 @@ All your personal data is stored in one folder:
 Back up `%LOCALAPPDATA%\LoreLock` anytime by copying that folder to an external drive or cloud folder.
 
 ### Updating to a newer version
-Run the new **`LoreLockStudio-v1.5.0-Setup.exe`** installer (or extract the new ZIP and run **`Install-LoreLock.bat`**). Both replace only the `App/` folder and **preserve all your books, translations, Story Bibles, and saved API keys** in `%LOCALAPPDATA%\LoreLock`.
+Run the new **`LoreLockStudio-v1.6.0-Setup.exe`** installer (or extract the new ZIP and run **`Install-LoreLock.bat`**). Both replace only the `App/` folder and **preserve all your books, translations, Story Bibles, and saved API keys** in `%LOCALAPPDATA%\LoreLock`.
 
 ### Uninstalling cleanly
 - If installed via **Setup.exe**, uninstall normally via **Windows Settings → Apps → Installed apps → LoreLock Studio** (your personal books in `%LOCALAPPDATA%\LoreLock` stay safe unless you delete them manually).
