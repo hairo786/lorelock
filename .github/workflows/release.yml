@@ -102,7 +102,7 @@ jobs:
 
       - name: Sign bundle binaries with Azure Trusted Signing (when configured)
         if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' }}
-        uses: azure/trusted-signing-action@v0.5.1
+        uses: azure/trusted-signing-action@v2.0.0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -145,7 +145,7 @@ jobs:
 
       - name: Sign Windows Setup installer with Azure Trusted Signing (when configured)
         if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' && steps.inno.outputs.built == 'true' }}
-        uses: azure/trusted-signing-action@v0.5.1
+        uses: azure/trusted-signing-action@v2.0.0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
